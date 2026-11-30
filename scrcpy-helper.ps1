@@ -3445,11 +3445,11 @@ function Show-Settings {
     $tt.SetToolTip($chkAudio, '适用于普通投屏和屏幕录制。需要 Android 11+。Android 11 请先解锁手机再开始。')
     $tt.SetToolTip($chkStay, '投屏时防止手机因长时间没操作而休眠。手机仍可手动锁屏。')
     $tt.SetToolTip($chkScreenOff, '开始投屏时熄灭手机屏幕，电脑画面继续显示。按手机电源键或在投屏窗口按左 Alt+Shift+O 点亮。')
-    $tt.SetToolTip($chkReconnect, '打开助手时尝试连回记住的手机。手机掉线后也会尝试重连。')
+    $tt.SetToolTip($chkReconnect, '打开助手时尝试连接已记住的无线设备；使用中若无设备在线，会尝试重连上次的无线设备（跳过标记「不自动连」的设备）。只恢复连接，连上后再点「开始投屏」。')
     $tt.SetToolTip($chkDisconnect, '想在退出时顺便断开助手记住或使用过的无线设备，就勾选这项。')
     $tt.SetToolTip($chkShowConsole, '保存后重新投屏，就能看到日志窗口。投屏打不开时可在这里看报错。')
     $tabCommon.Controls.AddRange(@(
-        (New-Lbl '清晰度：' 14 16), $nudSize, (New-Caption '像素，0=不限制' 210 19),
+        (New-Lbl '清晰度：' 14 16), $nudSize, (New-Caption '最长边像素，0=不限制' 210 19),
         $chkAudio, $chkStay, $chkScreenOff, $chkReconnect, $chkDisconnect, $chkShowConsole))
 
     # ===== 画面 =====
@@ -3469,7 +3469,7 @@ function Show-Settings {
     $tt.SetToolTip($txtCrop, '按设备的自然方向填写宽:高:左:上（像素）。手机通常以竖屏为准，例如 1080:1080:0:300。不填=投整屏。')
     $tabVideo.Controls.AddRange(@(
         (New-Lbl '帧率：' 14 19), $nudFps, (New-Caption '帧/秒，0=不限制' 210 21),
-        (New-Lbl '画质：' 14 55), $nudBit, (New-Caption '越高越占网速，0=用默认' 210 57),
+        (New-Lbl '视频码率：' 14 55), $nudBit, (New-Caption 'Mbps，0=默认 8' 210 57),
         (New-Lbl '视频编码：' 14 91), $cbVCodec,
         (New-Lbl '裁剪画面：' 14 127), $txtCrop,
         (New-Caption '宽:高:左:上，不填=投整屏。例 1080:1080:0:300' 110 156),
@@ -3619,6 +3619,8 @@ function Show-Settings {
     }.GetNewClosure())
     $capRecDir = New-Caption '填好后点「录制屏幕」直接保存到这里；不填=每次弹窗选择。' 110 202
     $capRecDir.MaximumSize = New-Object System.Drawing.Size(294, 0)
+    $capRecVideo = New-Caption '录制沿用普通投屏的画面设置（清晰度、帧率、视频码率、编码）。' 14 248
+    $capRecVideo.MaximumSize = New-Object System.Drawing.Size(384, 0)
     $tt.SetToolTip($nudTime, '到达指定秒数自动停止录制。0=不限时。后台录制可在主界面点「停止录制」或上方「■ 停止」结束。')
     $tt.SetToolTip($cbRecFmt, 'mp4 通用好打开；mkv 更稳——录制中途若被强退，mp4 可能整段丢失，mkv 一般能保住已录部分。')
     $tt.SetToolTip($chkRecBg, '录制时电脑不显示画面、不播放声音。已开启且能采集的声音仍会写入录屏文件。开始后可在主界面、托盘菜单或「设备管理」停止。')
@@ -3628,7 +3630,7 @@ function Show-Settings {
         (New-Caption 'mp4 好打开；担心中途被强退丢整段，选 mkv 更稳' 110 46),
         (New-Lbl '录制时长：' 14 80), $nudTime, (New-Caption '秒，0=不限时长' 210 82),
         $chkRecBg, $capRecBg,
-        (New-Lbl '保存目录：' 14 176), $txtRecDir, $btnRecDirBrowse, $capRecDir))
+        (New-Lbl '保存目录：' 14 176), $txtRecDir, $btnRecDirBrowse, $capRecDir, $capRecVideo))
 
     # ===== 通用 =====
     $tabGen = New-Object System.Windows.Forms.Panel
@@ -7412,19 +7414,19 @@ try {
     $tt.SetToolTip($btnGh, '在 GitHub 查看源码 / 反馈问题')
     $tt.SetToolTip($btnCastHero, '直接投屏当前选中的手机。')
     $tt.SetToolTip($btnWirelessHero, '有线设备可一键切到无线；未连接时支持配对码或输入 IP 连接。')
-    $tt.SetToolTip($btnCamera, '在电脑窗口显示手机摄像头画面（Android 12+）。供会议软件使用时，请用 OBS 捕获窗口并启动虚拟摄像头。')
-    $tt.SetToolTip($btnRecord, '把手机屏幕录制成视频文件（可边投边录或后台静默录）。带预览的录制支持「显示触摸点」、默认或模拟实体键鼠模式，以及手柄。')
+    $tt.SetToolTip($btnCamera, '在电脑窗口显示手机摄像头画面（Android 12+）。用于视频会议时，在 OBS 添加「窗口捕获」，选中预览窗口，启动虚拟摄像头，再到会议软件选择 OBS Virtual Camera。')
+    $tt.SetToolTip($btnRecord, '把手机屏幕录制成视频文件（可边投边录或后台静默录）。录制沿用普通投屏的画面设置（清晰度、帧率、视频码率、编码）。带预览的录制支持「显示触摸点」、默认或模拟实体键鼠模式，以及手柄。')
     $tt.SetToolTip($btnNd, '在电脑上单开一块屏运行某个 App，不影响手机（需 Android 11+）。')
     $tt.SetToolTip($btnShortcuts, 'scrcpy 常用快捷键速查（全屏、息屏、旋转、复制粘贴、拖文件装 APK 等）。')
-    $tt.SetToolTip($btnSettings, '画质、声音、控制、窗口、独立窗口、录制等都可在这里自定义。')
+    $tt.SetToolTip($btnSettings, '画面、声音、控制、窗口、独立窗口、录制等都可在这里自定义。')
     $tt.SetToolTip($btnFiles, '浏览手机上的文件：上传、下载、新建文件夹、重命名、删除（直接走 ADB，不用装 App）。')
     $tt.SetToolTip($btnDevices, '管理多台设备：切换、断开、设默认、忘记，或输入 IP 直连。')
-    $tt.SetToolTip($btnCapAudio, '开关「把手机声音也传到电脑」（需要 Android 11+）。点一下立即保存。')
-    $tt.SetToolTip($btnCapScreenOff, '开关「开始投屏时熄灭手机屏幕」，省电防打扰。点一下立即保存。')
-    $tt.SetToolTip($btnCapOnTop, '开关「投屏窗口总在最前」。点一下立即保存。')
+    $tt.SetToolTip($btnCapAudio, '开关「把手机声音也传到电脑」（需要 Android 11+）。点一下自动保存，新投屏生效。')
+    $tt.SetToolTip($btnCapScreenOff, '开关「开始投屏时熄灭手机屏幕」，省电防打扰。点一下自动保存，新投屏生效。')
+    $tt.SetToolTip($btnCapOnTop, '开关「投屏窗口总在最前」。点一下自动保存，新投屏生效。')
     $borderlessHelp = Get-BorderlessWindowHelp
-    $tt.SetToolTip($btnCapBorderless, "开关普通投屏与带预览录制的「无边框窗口」。$($borderlessHelp.Tip)点一下立即保存。")
-    $tt.SetToolTip($btnCapRes, '快速调整投屏最长边清晰度上限。点一下可挑常用档位并自动保存。')
+    $tt.SetToolTip($btnCapBorderless, "开关普通投屏与带预览录制的「无边框窗口」。$($borderlessHelp.Tip)点一下自动保存，新投屏生效。")
+    $tt.SetToolTip($btnCapRes, '快速调整投屏最长边清晰度上限。点一下可挑常用档位并自动保存，新投屏生效。')
 
     # ---------------- 状态与交互同步 ----------------
     $syncCapsules = {
@@ -7545,7 +7547,7 @@ try {
                 $btnRecord.CardData.Glyph = 'record'
                 $btnRecord.CardData.Accent = $false
                 $btnRecord.Text = '录制屏幕'
-                $tt.SetToolTip($btnRecord, '把手机屏幕录制成视频文件（可边投边录或后台静默录）。带预览的录制支持「显示触摸点」、默认或模拟实体键鼠模式，以及手柄。')
+                $tt.SetToolTip($btnRecord, '把手机屏幕录制成视频文件（可边投边录或后台静默录）。录制沿用普通投屏的画面设置（清晰度、帧率、视频码率、编码）。带预览的录制支持「显示触摸点」、默认或模拟实体键鼠模式，以及手柄。')
             }
             $btnRecord.Invalidate()
         }
