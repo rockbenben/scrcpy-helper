@@ -538,8 +538,9 @@ function Invoke-Hidden {
 
 # worker 只使用快照和取消标志，绝不读写控件或实时设置。
 function Invoke-DeviceScan {
-    param($AdbPath, [string[]]$Candidates, [bool]$ConnectAlways, $InfoCache, $Control, [int]$BudgetMs = 15000, [bool]$RetryDeviceList = $false)
-    $scan = [pscustomobject]@{ Success = $false; Cancelled = $false; Devices = @(); UnavailableStates = @(); Connected = @(); Info = @{}; Error = '' }
+    param($AdbPath, [string[]]$Candidates, [bool]$ConnectAlways, $InfoCache, $Control,
+          [int]$BudgetMs = 15000, [bool]$RetryDeviceList = $false, [bool]$IncludeIdentity = $false)
+    $scan = [pscustomobject]@{ Success = $false; Cancelled = $false; Devices = @(); UnavailableStates = @(); Connected = @(); Info = @{}; Identities = @{}; Error = '' }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     function Run-Adb {
         param([string[]]$Arguments, [int]$Limit = 3000)
@@ -581,6 +582,19 @@ function Invoke-DeviceScan {
         $scan.Connected = @($Candidates | Where-Object { $scan.Devices -contains $_ })
     }
     $scan.Success = $true
+    if ($IncludeIdentity -and $scan.Devices.Count -gt 1) {
+        # IP 可能重新分配给另一台手机，每次使用当前连接读出的序列号。
+        foreach ($serial in $scan.Devices) {
+            if ($Control.Cancelled -or $clock.ElapsedMilliseconds -ge $BudgetMs) { break }
+            $r = Run-Adb @('-s',$serial,'shell','getprop','ro.serialno') 1500
+            if (-not $r.Started -or $r.ExitCode -ne 0 -or $r.TimedOut -or $r.Cancelled) { continue }
+            $id = ([string]$r.Stdout).Trim()
+            if ($id -match '^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$' -and
+                $id -notmatch '^(unknown|none|null|default|0123456789(?:abcdef)?|1234567890|(.)\2+)$') {
+                $scan.Identities[$serial] = $id
+            }
+        }
+    }
     foreach ($serial in $scan.Devices) {
         if ($Control.Cancelled -or $clock.ElapsedMilliseconds -ge $BudgetMs) { break }
         if ($InfoCache.ContainsKey($serial)) { $scan.Info[$serial] = $InfoCache[$serial]; continue }
@@ -753,9 +767,9 @@ function Wait-UiTask {
 }
 # 手动刷新只查询当前设备，保留等待框的取消结果和后台扫描的错误信息。
 function Wait-DeviceScan {
-    param($Owner)
-    return (Wait-UiTask -Owner $Owner -StatusText '正在读取设备列表…' -Inputs @{ Adb=$adb } -Work {
-        Invoke-DeviceScan -AdbPath $Inputs.Adb -Candidates @() -ConnectAlways $false -InfoCache $InfoCache -Control $Control
+    param($Owner, [switch]$IncludeIdentity)
+    return (Wait-UiTask -Owner $Owner -StatusText '正在读取设备列表…' -Inputs @{ Adb=$adb; IncludeIdentity=[bool]$IncludeIdentity } -Work {
+        Invoke-DeviceScan -AdbPath $Inputs.Adb -Candidates @() -ConnectAlways $false -InfoCache $InfoCache -Control $Control -IncludeIdentity $Inputs.IncludeIdentity
     })
 }
 function Invoke-UiCommand {
@@ -2613,6 +2627,40 @@ function Test-MdnsSerial {
 function Test-Wireless {
     param([string]$s)
     return ((Test-TcpAddress $s) -or (Test-MdnsSerial $s))
+}
+
+function Get-DeviceConnectionGroups {
+    param([string[]]$Connections, [hashtable]$Identities = @{})
+    $buckets = $Connections | Group-Object -CaseSensitive -Property {
+        if ($Identities -and $Identities[$_]) { "phone:$($Identities[$_])" } else { "adb:$_" }
+    }
+    foreach ($bucket in $buckets) {
+        $members = @($bucket.Group)
+        # 重复的 USB 硬件序列号无法证明无线地址属于哪一台。
+        if ($members.Count -gt 1 -and @($members | Where-Object { -not (Test-Wireless $_) }).Count -le 1) {
+            @{ Key = $bucket.Name; Connections = $members }
+        } else {
+            foreach ($serial in $members) { @{ Key = "adb:$serial"; Connections = @($serial) } }
+        }
+    }
+}
+
+function Select-CurrentDeviceConnection {
+    param([string]$Serial)
+    $script:uiState.SelectedSerial = $Serial
+    $script:uiState.PreferredSerials = @($Serial) + @($script:uiState.PreferredSerials | Where-Object { $_ -and $_ -ne $Serial })
+}
+
+function Get-DeviceMirrorTargets {
+    param($Groups, [string[]]$Active)
+    foreach ($group in $Groups) {
+        $members = $group.Connections
+        if (@($members | Where-Object { $Active -contains $_ }).Count) { continue }
+        $target = $script:uiState.PreferredSerials | Where-Object { $members -contains $_ } | Select-Object -First 1
+        if (-not $target -and $members -contains $settings.defaultDevice) { $target = $settings.defaultDevice }
+        if (-not $target) { $target = $members | Where-Object { -not (Test-Wireless $_) } | Select-Object -First 1 }
+        if ($target) { $target } else { $members[0] }
+    }
 }
 
 # 设备信息（安卓大版本 + 型号），按序列号缓存：同一台只读一次 adb，状态栏显示和版本门控共用
@@ -4994,6 +5042,7 @@ function Show-DeviceManager {
     $lv.Location = New-Object System.Drawing.Point(4, 4); $lv.Size = New-Object System.Drawing.Size(512, 190)
     $lv.BorderStyle = 'None'
     $lv.View = 'Details'; $lv.FullRowSelect = $true; $lv.MultiSelect = $true; $lv.HideSelection = $false
+    $lv.ShowItemToolTips = $true
     $lv.HeaderStyle = 'Nonclickable'; $lv.BackColor = $cWhite
     $lv.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
     # 透明占位图拉高行距，视觉更舒展
@@ -5041,19 +5090,24 @@ function Show-DeviceManager {
     $dlgTip.SetToolTip($btnConnect, '连接选中的已记住设备。连好后点「投屏」打开窗口。')
     $dlgTip.SetToolTip($btnCast, '为选中的已连设备开一个镜像窗口。')
     $dlgTip.SetToolTip($btnStop, '停止所选设备的投屏、录屏（含后台录制）和摄像头。')
-    $dlgTip.SetToolTip($btnAll, '给每台已连接、还没开窗的设备各开一个窗口。')
+    $groupTip = '同一台手机的连接合在一行，点击展开后可单独选择。'
+    $dlgTip.SetToolTip($btnAll, '「全部投屏」每台手机只开一个窗口，优先使用已选连接，其次用 USB，已经在投的手机会跳过。')
     $dlgTip.SetToolTip($btnDefault, '这台设备在功能的候选列表中时优先使用。再点一次取消默认。')
     $dlgTip.SetToolTip($btnDisc, '断开这台的无线连接，并先关掉它的投屏窗口（其它设备不受影响）。它仍留在「已记住」里。要让助手跳过这台设备的自动连接，请用「不自动连」。USB 设备请直接拔数据线。')
     $dlgTip.SetToolTip($btnRename, '起个好认的名字，窗口标题和设备列表都会用。')
     $dlgTip.SetToolTip($btnForget, '从「已记住」里去掉，这台设备的自定义名字和「默认设备」标记也一并清掉；以后连上会重新记住。设备还连着时点不动——要先「断开」（或拔掉数据线），否则它会立刻被重新记住。')
     $dlgTip.SetToolTip($btnAuto, '开启「不自动连」后，助手会跳过这台手机。已经配对的手机仍可能自己连上。要取消配对，请在手机的「无线调试」里忘记这台电脑。')
 
-    # refresh 把「已连接设备」「正在投屏的序列号」算一次塞进 $state；updateButtons 只读它，不再每次点都跑 adb
-    $state = @{ Active = @(); Connected = @(); SnapshotReady=$false }
+    # 展开和选择在本地重绘，只有刷新才查 ADB。
+    $state = @{
+        Active = @(); Groups = @()
+        Expanded = [Collections.Generic.Dictionary[string,bool]]::new([StringComparer]::Ordinal)
+        SnapshotReady = $false; Rebuilding = $false
+    }
 
     # 按选中项启用/禁用：连接=有选中的未连设备；投屏=有选中的已连且未在投；停止=有选中的在投；管理类仅单选有效
     $updateButtons = {
-        $items = @($lv.SelectedItems | Where-Object { $_.Tag })
+        $items = @($lv.SelectedItems | Where-Object { $_.Tag.Serial })
         $one = if ($items.Count -eq 1) { $items[0].Tag } else { $null }
         $ready = $state.SnapshotReady
         # ADB 读不到时仍可停止正在运行的本地进程。
@@ -5061,7 +5115,7 @@ function Show-DeviceManager {
         $btnConnect.Enabled = $ready -and @($items | Where-Object { -not $_.Tag.Connected }).Count -gt 0
         $btnCast.Enabled    = $ready -and @($items | Where-Object { $_.Tag.Connected -and ($active -notcontains $_.Tag.Serial) }).Count -gt 0
         $btnStop.Enabled    = @($items | Where-Object { $active -contains $_.Tag.Serial }).Count -gt 0
-        $btnAll.Enabled     = $ready -and @($state.Connected | Where-Object { $active -notcontains $_ }).Count -gt 0
+        $btnAll.Enabled     = $ready -and @(Get-DeviceMirrorTargets $state.Groups $active).Count -gt 0
         # 设为默认 ↔ 取消默认：选中的就是当前默认时，按钮变「取消默认」，让人知道再点是取消
         if ($ready -and $one -and $one.Connected) {
             $btnDefault.Enabled = $true
@@ -5077,10 +5131,91 @@ function Show-DeviceManager {
             $btnAuto.Text = if (Test-AutoConnectExcluded $one.Serial) { '恢复自动连' } else { '不自动连' }
         } else { $btnAuto.Enabled = $false; $btnAuto.Text = '不自动连' }
     }
+    $renderDevices = {
+        $selectedSerials = @($lv.SelectedItems | ForEach-Object { $_.Tag.Serial } | Where-Object { $_ })
+        $selectedGroups = @($lv.SelectedItems | ForEach-Object { $_.Tag.GroupKey } | Where-Object { $_ })
+        $state.Rebuilding = $true
+        $lv.BeginUpdate()
+        try {
+            $lv.Items.Clear()
+            $connected = @($state.Groups | ForEach-Object { $_.Connections })
+            foreach ($group in $state.Groups) {
+                $grouped = $group.Connections.Count -gt 1
+                if ($grouped) {
+                    $expanded = $state.Expanded.ContainsKey($group.Key)
+                    $arrow = if ($expanded) { '▾' } else { '▸' }
+                    $named = $group.Connections | Where-Object { $script:deviceNames[$_] } | Select-Object -First 1
+                    $groupName = Get-FriendlyName $(if ($named) { $named } else { $group.Connections[0] }) -CachedOnly
+                    $parent = New-Object System.Windows.Forms.ListViewItem("$arrow  $groupName")
+                    $parent.Group = $grpConn; $parent.ForeColor = $cGreen
+                    $parent.Tag = @{ GroupKey = $group.Key }
+                    $parent.ToolTipText = $groupTip
+                    [void]$parent.SubItems.Add('')
+                    $connectionStatus = foreach ($wireless in @($false, $true)) {
+                        $members = @($group.Connections | Where-Object { (Test-Wireless $_) -eq $wireless })
+                        if (-not $members.Count) { continue }
+                        $type = if ($wireless) { 'Wi-Fi' } else { 'USB' }
+                        if (@($members | Where-Object { $state.Active -contains $_ }).Count) { $type += ' ▶ 投屏中' }
+                        $type
+                    }
+                    [void]$parent.SubItems.Add($connectionStatus -join ' / ')
+                    [void]$lv.Items.Add($parent)
+                    if (-not $expanded) { continue }
+                }
+                foreach ($s in $group.Connections) {
+                    $info = Get-DevInfo $s -CachedOnly; $wl = Test-Wireless $s
+                    $tag = if ($settings.defaultDevice -eq $s) { '  ★默认' } else { '' }
+                    $name = Get-FriendlyName $s -CachedOnly
+                    $label = if ($grouped) {
+                        $type = if ($wl) { 'Wi-Fi' } else { 'USB' }
+                        if ($name -ne $groupName -and $name -ne $s) { "　$type · $name" } else { "　$type" }
+                    } else { "●  $name" }
+                    $it = New-Object System.Windows.Forms.ListViewItem(($label + $tag))
+                    $it.Group = $grpConn; $it.ForeColor = $cGreen
+                    [void]$it.SubItems.Add($s)
+                    $sys = if ($info.Ver -gt 0) { "Android $($info.Ver)" } else { '' }
+                    $typ = $(if ($wl) { '无线' } else { 'USB' }) + $(if ($sys) { " · $sys" } else { '' })
+                    if ($state.Active -contains $s) { $typ += '  ▶ 投屏中' }
+                    if (Test-AutoConnectExcluded $s) { $typ += '  ⊘ 不自动连' }
+                    [void]$it.SubItems.Add($typ)
+                    $it.Tag = @{ Serial = $s; Connected = $true; Wireless = $wl }
+                    [void]$lv.Items.Add($it)
+                }
+            }
+            foreach ($addr in $script:knownDevices.Keys) {
+                if ($connected -contains $addr) { continue }
+                $it = New-Object System.Windows.Forms.ListViewItem(('○  ' + (Get-FriendlyName $addr -CachedOnly)))
+                $it.Group = $grpKnown; $it.ForeColor = $cMuted
+                [void]$it.SubItems.Add($addr)
+                $typ2 = '无线 · 未连接'; if (Test-AutoConnectExcluded $addr) { $typ2 += '  ⊘ 不自动连' }
+                [void]$it.SubItems.Add($typ2)
+                $it.Tag = @{ Serial = $addr; Connected = $false; Wireless = $true }
+                [void]$lv.Items.Add($it)
+            }
+            if ($lv.Items.Count -eq 0) {
+                $empty = New-Object System.Windows.Forms.ListViewItem('（还没有设备）')
+                $empty.Group = $grpConn   # 不挂组会冒出英文组头 Default
+                [void]$lv.Items.Add($empty)
+            }
+            $capNoDev.Text = $noDeviceHint
+            $capNoDev.Visible = ($lv.Items.Count -eq 1 -and -not $lv.Items[0].Tag)
+            foreach ($it in $lv.Items) {
+                if (($it.Tag.Serial -and $selectedSerials -contains $it.Tag.Serial) -or
+                    ($it.Tag.GroupKey -and $selectedGroups -ccontains $it.Tag.GroupKey)) {
+                    $it.Selected = $true
+                    $it.Focused = $true
+                }
+            }
+        } finally {
+            $lv.EndUpdate()
+            $state.Rebuilding = $false
+        }
+        & $updateButtons
+    }
     $refresh = {
         $state.SnapshotReady=$false
         & $updateButtons
-        $snapshot=Wait-DeviceScan $dlg
+        $snapshot=Wait-DeviceScan $dlg -IncludeIdentity
         if ($snapshot.Cancelled -or -not $snapshot.Success) {
             $capNoDev.Text = '连接状态待确认，请点击「刷新」重试。'
             $capNoDev.Visible = $true
@@ -5091,50 +5226,15 @@ function Show-DeviceManager {
             return
         }
         foreach ($key in $snapshot.Info.Keys) { $script:devInfo[$key]=$snapshot.Info[$key] }
-        $active = Get-ActiveSerials; $state.Active = $active
-        $selSerials = @($lv.SelectedItems | Where-Object { $_.Tag } | ForEach-Object { $_.Tag.Serial })   # 刷新前记住选中项
-        $lv.BeginUpdate(); $lv.Items.Clear()
-        $connected = @($snapshot.Devices); $state.Connected = $connected
-        foreach ($s in $connected) {
-            $info = Get-DevInfo $s -CachedOnly; $wl = Test-Wireless $s
-            $tag = if ($settings.defaultDevice -eq $s) { '  ★默认' } else { '' }
-            $it = New-Object System.Windows.Forms.ListViewItem(('●  ' + (Get-FriendlyName $s -CachedOnly) + $tag))
-            $it.Group = $grpConn; $it.ForeColor = $cGreen
-            [void]$it.SubItems.Add($s)
-            $sys = if ($info.Ver -gt 0) { "Android $($info.Ver)" } else { '' }
-            $typ = $(if ($wl) { '无线' } else { 'USB' }) + $(if ($sys) { " · $sys" } else { '' })
-            if ($active -contains $s) { $typ += '  ▶ 投屏中' }   # 正在投屏的标注出来（与整行同为绿色）
-            if (Test-AutoConnectExcluded $s) { $typ += '  ⊘ 不自动连' }
-            [void]$it.SubItems.Add($typ)
-            $it.Tag = @{ Serial = $s; Connected = $true; Wireless = $wl }
-            [void]$lv.Items.Add($it)
-        }
-        foreach ($addr in $script:knownDevices.Keys) {
-            if ($connected -contains $addr) { continue }
-            $it = New-Object System.Windows.Forms.ListViewItem(('○  ' + (Get-FriendlyName $addr -CachedOnly)))
-            $it.Group = $grpKnown; $it.ForeColor = $cMuted
-            [void]$it.SubItems.Add($addr)
-            $typ2 = '无线 · 未连接'; if (Test-AutoConnectExcluded $addr) { $typ2 += '  ⊘ 不自动连' }
-            [void]$it.SubItems.Add($typ2)
-            $it.Tag = @{ Serial = $addr; Connected = $false; Wireless = $true }
-            [void]$lv.Items.Add($it)
-        }
-        if ($lv.Items.Count -eq 0) {
-            $empty = New-Object System.Windows.Forms.ListViewItem('（还没有设备）')
-            $empty.Group = $grpConn   # 不挂组会冒出英文组头 Default
-            $empty.ForeColor = $cMuted; [void]$lv.Items.Add($empty)
-        }
-        $capNoDev.Text = $noDeviceHint
-        $capNoDev.Visible = ($lv.Items.Count -eq 1 -and $lv.Items[0].Text -eq '（还没有设备）')
-        foreach ($it in $lv.Items) { if ($it.Tag -and ($selSerials -contains $it.Tag.Serial)) { $it.Selected = $true } }   # 还原选中
-        $lv.EndUpdate()
+        $state.Active = @(Get-ActiveSerials)
+        $state.Groups = @(Get-DeviceConnectionGroups $snapshot.Devices $snapshot.Identities)
         $state.SnapshotReady=$true
-        & $updateButtons
+        & $renderDevices
     }
 
     # 连接选中的未连设备（只连，不投）：连成功后它会进到「已连接」组，再点「投屏」即可
     $connectSelected = {
-        $items = @($lv.SelectedItems | Where-Object { $_.Tag -and -not $_.Tag.Connected })
+        $items = @($lv.SelectedItems | Where-Object { $_.Tag.Serial -and -not $_.Tag.Connected })
         if ($items.Count -eq 0) { return }
         $connection=Connect-DevicesUi $dlg @($items | ForEach-Object { $_.Tag.Serial })
         if ($connection.Cancelled) { return }
@@ -5155,32 +5255,58 @@ function Show-DeviceManager {
         }
         & $refresh
     }
-    # 全部投屏：把所有已连、尚未投屏的设备各开一个窗口
     $castAll = {
         & $refresh
         if (-not $state.SnapshotReady) { return }
-        $active = Get-ActiveSerials
-        foreach ($s in @($state.Connected)) {
-            if ($active -contains $s) { continue }
+        foreach ($s in @(Get-DeviceMirrorTargets $state.Groups @(Get-ActiveSerials))) {
             Start-Scrcpy (@('-s', $s) + (Get-MirrorArgs -Wireless:(Test-Wireless $s)))
         }
         & $refresh
     }
     # 停止投屏：只关掉选中设备的投屏窗口，不影响其它台
     $stopSelected = {
-        [void](Stop-DevicesUi $dlg @($lv.SelectedItems | Where-Object { $_.Tag } | ForEach-Object { $_.Tag.Serial }))
+        [void](Stop-DevicesUi $dlg @($lv.SelectedItems | Where-Object { $_.Tag.Serial } | ForEach-Object { $_.Tag.Serial }))
         & $refresh
     }
     # 双击某行＝对它做最顺手的那一步：未连就连、已连未投就投（不关窗口，方便接着操作）
     $rowDouble = {
-        if (-not $state.SnapshotReady) { return }
-        $items = @($lv.SelectedItems | Where-Object { $_.Tag }); if ($items.Count -ne 1) { return }
+        if (-not $state.SnapshotReady -or $lv.SelectedItems.Count -ne 1) { return }
+        $items = @($lv.SelectedItems | Where-Object { $_.Tag.Serial }); if ($items.Count -ne 1) { return }
         $tag = $items[0].Tag
         if (-not $tag.Connected) { & $connectSelected }
         elseif ($state.Active -notcontains $tag.Serial) { & $castSelected }
     }
 
-    $lv.Add_SelectedIndexChanged($updateButtons)
+    $selectConnection = {
+        if ($state.Rebuilding) { return }
+        if ($state.SnapshotReady -and $lv.SelectedItems.Count -eq 1) {
+            $tag = $lv.SelectedItems[0].Tag
+            if ($tag.Serial -and $tag.Connected) { Select-CurrentDeviceConnection $tag.Serial }
+        }
+        & $updateButtons
+    }
+    $toggleGroup = {
+        param($item)
+        $key = $item.Tag.GroupKey
+        if (-not $state.SnapshotReady -or -not $key) { return }
+        if ($state.Expanded.ContainsKey($key)) { [void]$state.Expanded.Remove($key) }
+        else { $state.Expanded[$key] = $true }
+        & $renderDevices
+    }
+    $lv.Add_SelectedIndexChanged($selectConnection)
+    $lv.Add_MouseClick({
+        param($sender, $e)
+        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+            & $toggleGroup ($sender.GetItemAt($e.X, $e.Y))
+        }
+    })
+    $lv.Add_KeyDown({
+        param($sender, $e)
+        if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Space -and $sender.FocusedItem.Tag.GroupKey) {
+            $e.SuppressKeyPress = $true
+            & $toggleGroup $sender.FocusedItem
+        }
+    })
     $lv.Add_DoubleClick({ Invoke-MainFlow ({ & $rowDouble }) $dlg $script:dmFlow })
     $btnConnect.Add_Click({ Invoke-MainFlow ({ & $connectSelected }) $dlg $script:dmFlow })
     $btnCast.Add_Click({ Invoke-MainFlow ({ & $castSelected }) $dlg $script:dmFlow })
@@ -5197,7 +5323,7 @@ function Show-DeviceManager {
     })
     $btnAll.Add_Click({ Invoke-MainFlow ({ & $castAll }) $dlg $script:dmFlow })
     $btnDisc.Add_Click({ Invoke-MainFlow ({
-        $items = @($lv.SelectedItems | Where-Object { $_.Tag }); if ($items.Count -ne 1) { return }
+        $items = @($lv.SelectedItems | Where-Object { $_.Tag.Serial }); if ($items.Count -ne 1) { return }
         $addr = $items[0].Tag.Serial
         $stopped=Stop-DevicesUi $dlg @($addr) -Disconnect
         if ($stopped.Cancelled -or -not $stopped.Success) { & $refresh; return }
@@ -5210,13 +5336,13 @@ function Show-DeviceManager {
         & $refresh
     }) $dlg $script:dmFlow })
     $btnDefault.Add_Click({ Invoke-MainFlow ({
-        $items = @($lv.SelectedItems | Where-Object { $_.Tag }); if ($items.Count -ne 1) { return }
+        $items = @($lv.SelectedItems | Where-Object { $_.Tag.Serial }); if ($items.Count -ne 1) { return }
         $s = $items[0].Tag.Serial
         $settings.defaultDevice = if ($settings.defaultDevice -eq $s) { '' } else { $s }   # 再点一次取消默认
         Save-Settings; & $refresh
     }) $dlg $script:dmFlow })
     $btnRename.Add_Click({ Invoke-MainFlow ({
-        $items = @($lv.SelectedItems | Where-Object { $_.Tag }); if ($items.Count -ne 1) { return }
+        $items = @($lv.SelectedItems | Where-Object { $_.Tag.Serial }); if ($items.Count -ne 1) { return }
         $s = $items[0].Tag.Serial
         $name = Show-InputDialog $dlg '重命名设备' '给这台设备起个名字（如 客厅电视）：' (Get-FriendlyName $s -CachedOnly)
         if ($null -eq $name) { return }
@@ -5224,7 +5350,7 @@ function Show-DeviceManager {
         if ($name -and $name -ne (Get-FriendlyName $s -CachedOnly)) { $script:deviceNames[$s] = $name; Save-Settings; & $refresh }
     }) $dlg $script:dmFlow })
     $btnForget.Add_Click({ Invoke-MainFlow ({
-        $items = @($lv.SelectedItems | Where-Object { $_.Tag }); if ($items.Count -ne 1) { return }
+        $items = @($lv.SelectedItems | Where-Object { $_.Tag.Serial }); if ($items.Count -ne 1) { return }
         $addr = $items[0].Tag.Serial
         if ($script:knownDevices.Contains($addr)) { $script:knownDevices.Remove($addr) }
         if ($script:deviceNames.Contains($addr)) { $script:deviceNames.Remove($addr) }   # 忘记设备时一并清掉它的自定义名
@@ -5234,7 +5360,7 @@ function Show-DeviceManager {
         Save-Settings; & $refresh
     }) $dlg $script:dmFlow })
     $btnAuto.Add_Click({ Invoke-MainFlow ({
-        $items = @($lv.SelectedItems | Where-Object { $_.Tag }); if ($items.Count -ne 1) { return }
+        $items = @($lv.SelectedItems | Where-Object { $_.Tag.Serial }); if ($items.Count -ne 1) { return }
         $addr = $items[0].Tag.Serial
         if (-not (Test-Wireless $addr)) { return }
         Set-AutoConnectExcluded $addr (-not (Test-AutoConnectExcluded $addr))
@@ -7140,6 +7266,7 @@ try {
 
     $script:uiState = @{
         SelectedSerial = ''
+        PreferredSerials = @()
         OnlineDevices  = @()
         LastResult     = $null
         DotColor       = $cMuted
@@ -7885,7 +8012,7 @@ try {
             $mi.Add_Click({
                 param($sender, $eventArgs)
                 $serial = $sender.Tag
-                $script:uiState.SelectedSerial = $serial
+                Select-CurrentDeviceConnection $serial
                 if ($script:uiState.LastResult) { & $syncDeviceCard $script:uiState.LastResult }
                 & $script:showTempHint "已切换当前设备：$(Get-FriendlyName $serial -CachedOnly)" $cText2 4000
             })
@@ -7900,7 +8027,7 @@ try {
 
     $selectWirelessDevice = {
         param([string]$Serial)
-        $script:uiState.SelectedSerial = $Serial
+        Select-CurrentDeviceConnection $Serial
         & $updateStatus
     }
     $btnGuidePair.Add_Click({ Invoke-MainFlow ({

@@ -9,6 +9,7 @@ $definitions = @(
     'Invoke-UsbWirelessConnection','Invoke-ConnectDevices','Invoke-DeviceScan','Wait-DeviceScan','Get-AdbDeviceState',
     'Test-CommandSuccess','Get-CommandDetail','Test-TcpAddress','Test-MdnsSerial','Test-Wireless',
     'Start-WirelessMirror','Start-Scrcpy','Split-WindowsArguments','Fm-WinArg','Get-MirrorArgs','Get-VideoArgs',
+    'Get-DeviceConnectionGroups','Get-DeviceMirrorTargets',
     'Get-DisplayCompatibilityArgs','Get-HwDecArgs','Get-AudioArgs',
     'Get-ControlArgs','Get-WindowArgs','Get-FriendlyName','Touch-KnownDevice','Test-AutoConnectExcluded',
     'Get-ActiveSerials','Stop-DevicesUi','Invoke-StopItems','Test-ProcessExited','Wait-ScrcpyExit',
@@ -52,6 +53,7 @@ $lv | Add-Member ScriptMethod BeginUpdate {}
 $lv | Add-Member ScriptMethod EndUpdate {}
 $updateButtons = Get-ManagerAction 'updateButtons'
 $refresh = Get-ManagerAction 'refresh'
+$renderDevices = Get-ManagerAction 'renderDevices'
 $stopSelected = Get-ManagerAction 'stopSelected'
 $btnConnect = @{}; $btnCast = @{}; $btnStop = @{}; $btnAll = @{}
 $btnDefault = @{}; $btnDisc = @{}; $btnRename = @{}; $btnForget = @{}; $btnAuto = @{}
@@ -93,6 +95,9 @@ function Invoke-ShortCommand {
         "-s $usbSerial tcpip 5555" {
             $fixture.Restarted = $true
         }
+        "-s $usbSerial shell getprop ro.serialno" { $result.Stdout = 'USB-PHONE-1' }
+        "-s $($fixture.Address) shell getprop ro.serialno" { $result.Stdout = 'USB-PHONE-1' }
+        "-s $otherAddress shell getprop ro.serialno" { $result.Stdout = 'USB-PHONE-2' }
         "connect $($fixture.Address)" {
             Assert-Equal $fixture.Port $fixture.ExpectedPort 'Connected before adbd enabled the requested port'
             $fixture.Connected = $true
@@ -165,7 +170,7 @@ foreach ($case in @('enable-tcpip', 'existing-port', 'no-wifi', 'cancel', 'unaut
     $fixture.Unplugged = $true
     $lv.SelectedItems = @()
     & $refresh
-    Assert-Equal ($state.Connected -contains $usbSerial) $false 'Fixture still sees the unplugged USB device'
+    Assert-Equal (@($state.Groups | ForEach-Object { $_.Connections }) -contains $usbSerial) $false 'Fixture still sees the unplugged USB device'
     $row = $lv.Items | Where-Object { $_.Tag.Serial -ceq $fixture.Address }
     Assert-Equal $row.SubItems[2].Text '无线 · Android 13  ▶ 投屏中' 'Wireless row did not show active mirroring after unplug'
     $lv.SelectedItems = @($row)

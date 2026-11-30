@@ -5,7 +5,8 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path $PSScriptRoot) 'scrcpy-helper.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors.Message -join "`n") }
 foreach ($name in @('Start-DeviceScan','Start-UiTask','Complete-MainFlow','Reconnect-LastAsync','Wait-DeviceScan','Invoke-DeviceScan',
-        'Test-Wireless','Test-TcpAddress','Test-MdnsSerial','Update-FmDeviceList','Update-FmButtons',
+        'Test-Wireless','Test-TcpAddress','Test-MdnsSerial','Get-DeviceConnectionGroups','Get-DeviceMirrorTargets',
+        'Select-CurrentDeviceConnection','Update-FmDeviceList','Update-FmButtons',
         'Start-WirelessMirror','Resolve-Target','Get-RecordingExtension','Get-RecordingArgs','Get-MirrorArgs',
         'Get-VideoArgs','Get-DisplayCompatibilityArgs','Get-HwDecArgs','Get-AudioArgs','Get-ControlArgs','Get-WindowArgs')) {
     $definition = $ast.Find({ param($node)
@@ -92,9 +93,14 @@ function Wait-UiTask {
 }
 function Invoke-ShortCommand {
     param($FilePath, [string[]]$ArgumentList, [int]$TimeoutMs, $Control)
-    Check ($FilePath -ceq $adb -and ($ArgumentList -join ' ') -ceq 'devices') 'Unexpected ADB command'
+    Check ($FilePath -ceq $adb) 'Unexpected ADB executable'
     $result = @{ Started=$true; ExitCode=0; TimedOut=$false; Cancelled=$false; Stdout=''; Stderr=''; Error='' }
-    $command = if ($fixture.Commands) { $fixture.Commands.Dequeue() } else { $fixture.Command }
+    $command = if ($ArgumentList[0] -eq 'devices') {
+        if ($fixture.Commands) { $fixture.Commands.Dequeue() } else { $fixture.Command }
+    } else {
+        Check (($ArgumentList[2..4] -join ' ') -ceq 'shell getprop ro.serialno') 'Unexpected ADB command'
+        $fixture.Identities[$ArgumentList[1]]
+    }
     if ($command.ReadyAfterMs -gt $TimeoutMs) {
         return [pscustomobject]@{ Started=$true; TimedOut=$true; Cancelled=$false; ExitCode=$null; Stdout=''; Stderr=''; Error='' }
     }
@@ -199,6 +205,7 @@ function Fm-ListDir {
 
 & {
     $refresh = Get-Action $deviceManager 'refresh'
+    $renderDevices = Get-Action $deviceManager 'renderDevices'
     $updateButtons = Get-Action $deviceManager 'updateButtons'
     $rowDouble = Get-Action $deviceManager 'rowDouble'
     function Get-ActiveSerials { $fixture.LocalProcesses }
@@ -209,7 +216,7 @@ function Fm-ListDir {
     $serial = '192.0.2.20:5555'
     $script:devInfo[$serial] = @{}
     $script:knownDevices = @{}
-    $state = @{ Active=@(); Connected=@($serial); SnapshotReady=$true }
+    $state = @{ Active=@(); Groups=@(Get-DeviceConnectionGroups @($serial)); Expanded=@{}; SnapshotReady=$true }
     $row = [System.Windows.Forms.ListViewItem]::new('old device')
     $row.Tag = @{ Serial=$serial; Connected=$true; Wireless=$true }
     $row.ForeColor = $cGreen
@@ -414,6 +421,77 @@ foreach ($case in $results) {
     if ($case.Outcome -ceq 'failed') {
         Check ($fixture.Detail -ceq $case.Detail) "File manager lost the ADB failure diagnostic for $label"
     }
+}
+
+& {
+    $refresh = Get-Action $deviceManager 'refresh'
+    $renderDevices = Get-Action $deviceManager 'renderDevices'
+    $updateButtons = Get-Action $deviceManager 'updateButtons'
+    $selectConnection = Get-Action $deviceManager 'selectConnection'
+    $toggleGroup = Get-Action $deviceManager 'toggleGroup'
+    $castAll = Get-Action $deviceManager 'castAll'
+    $clickAll = Get-ClickAction 'btnAll'
+    $wifi = '192.0.2.20:5555'
+    $usb = 'phone-one-usb'
+    $script:uiState = @{ SelectedSerial=$wifi; PreferredSerials=@() }
+    $script:knownDevices = @{}
+    $script:deviceNames = @{}
+    $script:devInfo = @{ $wifi=@{}; $usb=@{} }
+    $fixture = @{
+        Command=@{ Stdout="${header}$wifi`tdevice`r`n$usb`tdevice`r`n" }
+        Identities=@{ $wifi=@{ Stdout='PHONE-ONE' }; $usb=@{ Stdout='PHONE-ONE' } }
+        Casts=[Collections.ArrayList]::new()
+    }
+    $lv = [pscustomobject]@{ Items=[Collections.ArrayList]::new(); SelectedItems=@() }
+    $lv | Add-Member ScriptMethod BeginUpdate {}
+    $lv | Add-Member ScriptMethod EndUpdate {}
+    $capNoDev = @{}
+    $groupTip = 'Expand connections'
+    $grpConn = [System.Windows.Forms.ListViewGroup]::new('Connected')
+    $state = @{ Active=@(); Groups=@(); Expanded=@{}; SnapshotReady=$false; Rebuilding=$false }
+    foreach ($name in @('btnConnect','btnCast','btnStop','btnAll','btnDisc','btnDefault','btnRename','btnForget','btnAuto')) {
+        Set-Variable -Name $name -Value @{ Enabled=$false; Text='' }
+    }
+    function Get-FriendlyName { return 'Same model' }
+    function Get-ActiveSerials { $fixture.LocalProcesses }
+    function Test-AutoConnectExcluded { return $false }
+    function Start-Scrcpy { param($Arguments) [void]$fixture.Casts.Add($Arguments) }
+
+    & $refresh
+    Check ($lv.Items.Count -eq 1 -and $lv.Items[0].Tag.GroupKey -and $lv.Items[0].SubItems[2].Text -ceq 'USB / Wi-Fi') 'Verified connections were not collapsed under one phone'
+    & $clickAll
+    Check ($fixture.Casts.Count -eq 1 -and $fixture.Casts[0][1] -ceq $usb) 'Cast all did not prefer USB over an automatic Wi-Fi selection'
+    $fixture.Casts.Clear()
+
+    $lv.SelectedItems = @($lv.Items[0])
+    & $toggleGroup $lv.Items[0]
+    Check ($lv.Items.Count -eq 3 -and $lv.Items[0].Selected) 'Expanding did not show both connections or preserve group selection'
+    $wirelessRow = $lv.Items | Where-Object { $_.Tag.Serial -ceq $wifi }
+    $lv.SelectedItems = @($wirelessRow)
+    & $selectConnection
+    & $clickAll
+    Check ($fixture.Casts.Count -eq 1 -and $fixture.Casts[0][1] -ceq $wifi) 'Cast all ignored the manually selected Wi-Fi row'
+    Check (($lv.Items | Where-Object { $_.Tag.Serial -ceq $wifi }).Selected) 'A refresh lost the expanded state or selected connection'
+
+    $fixture.Casts.Clear()
+    $fixture.LocalProcesses = @($usb)
+    & $clickAll
+    Check ($fixture.Casts.Count -eq 0 -and -not $btnAll.Enabled -and $lv.Items[0].SubItems[2].Text.Contains('USB ▶ 投屏中')) 'Cast all did not skip a phone already casting on its other connection'
+
+    $fixture.Identities[$wifi] = @{ Stdout='PHONE-TWO' }
+    & $clickAll
+    Check ($fixture.Casts.Count -eq 1 -and $fixture.Casts[0][1] -ceq $wifi -and $lv.Items.Count -eq 2) 'A reused wireless address or identical model name caused an incorrect merge'
+
+    foreach ($command in @(@{ Stdout='unknown' }, @{ Stdout='PHONE-ONE'; TimedOut=$true })) {
+        $fixture.Identities[$wifi] = $command
+        $fixture.Identities[$usb] = @{ Stdout=$command.Stdout }
+        & $refresh
+        Check ($lv.Items.Count -eq 2 -and @($lv.Items | Where-Object { $_.Tag.GroupKey }).Count -eq 0) 'Unavailable identity was treated as proof that connections share a phone'
+    }
+    $ambiguous = @(Get-DeviceConnectionGroups @($usb, 'phone-two-usb', $wifi) @{
+        $usb='PHONE-ONE'; 'phone-two-usb'='PHONE-ONE'; $wifi='PHONE-ONE'
+    })
+    Check ($ambiguous.Count -eq 3) 'A duplicated hardware serial on multiple USB devices grouped an ambiguous wireless connection'
 }
 
 'PASS device query status regression on PowerShell ' + $PSVersionTable.PSVersion
