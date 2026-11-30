@@ -137,6 +137,13 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
     Check ($fixture.FrameEntry -eq $scrcpyProcs[0]) 'The mirror did not register a resizable frame'
     $settings.extraArgs = ''
 
+    $settings.keyboard = 'aoa'
+    $settings.mouse = 'aoa'
+    Assert-Arguments @(Get-ControlArgs -Wireless $false) @('--keyboard=aoa','--mouse=aoa','--turn-screen-off','-w') 'USB mirror with USB-only input'
+    Assert-Arguments @(Get-ControlArgs -Wireless $true) @('--turn-screen-off','--keep-active') 'Wireless mirror with saved USB-only input'
+    $settings.mouse = 'uhid'
+    Assert-Arguments @(Get-ControlArgs -Wireless $true) @('--mouse=uhid','--turn-screen-off','--keep-active') 'Wireless mirror with mixed input settings'
+
     $settings.keyboard = 'uhid'
     $settings.mouse = 'uhid'
     $settings.gamepad = $true

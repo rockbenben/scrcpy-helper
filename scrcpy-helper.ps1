@@ -1847,9 +1847,10 @@ function Get-ControlArgs {
     $a = @()
     $hasWindow = -not ($Recording -and $settings.recBackground)
     if ($hasWindow) {
-        # AOA 在 Windows 上可能与 ADB 争用 USB 设备，沿用录制原来的默认键鼠模式。
-        if ($settings.keyboard -and (-not $Recording -or $settings.keyboard -ne 'aoa')) { $a += "--keyboard=$($settings.keyboard)" }
-        if ($settings.mouse -and (-not $Recording -or $settings.mouse -ne 'aoa')) { $a += "--mouse=$($settings.mouse)" }
+        # AOA 只能经 USB 发送输入，录制时也要避免在 Windows 上与 ADB 争用设备。
+        $allowUsbInput = -not ($Wireless -or $Recording)
+        if ($settings.keyboard -and ($allowUsbInput -or $settings.keyboard -ne 'aoa')) { $a += "--keyboard=$($settings.keyboard)" }
+        if ($settings.mouse -and ($allowUsbInput -or $settings.mouse -ne 'aoa')) { $a += "--mouse=$($settings.mouse)" }
         if ($settings.gamepad) { $a += '--gamepad=uhid' }
     }
     # scrcpy 会在退出时恢复由本会话关闭的屏幕。同机投屏已请求息屏时，录制沿用屏幕状态。
@@ -3420,18 +3421,45 @@ function Show-Settings {
 
     # ===== 控制 =====
     $tabCtrl = New-Object System.Windows.Forms.Panel
-    $cbKb = New-Combo @('默认（推荐）', '模拟实体键盘', 'USB 直连（只控制）') @('', 'uhid', 'aoa') $settings.keyboard 110 13 300
-    $cbMouse = New-Combo @('默认（推荐）', '模拟实体鼠标', 'USB 直连（只控制）') @('', 'uhid', 'aoa') $settings.mouse 110 89 300
-    $capMouse = New-Caption '选「模拟实体鼠标」后，按左 Alt 或左 Win 可把鼠标切回电脑。' 14 120
+    $cbKb = New-Combo @('默认（推荐）', '模拟实体键盘', 'USB 直连（仅有线）') @('', 'uhid', 'aoa') $settings.keyboard 110 13 300
+    $cbMouse = New-Combo @('默认（推荐）', '模拟实体鼠标', 'USB 直连（仅有线）') @('', 'uhid', 'aoa') $settings.mouse 110 89 300
+    $releaseMouseTip = '实体鼠标可单按左 Alt 或左 Win 切回电脑，再点画面继续。'
+    $usbInputTip = 'USB 直连用于普通有线投屏，可能与 Windows 上的 ADB 争用设备。无线投屏和带预览的录制会将选了 USB 直连的那一项改用默认模式。'
+    $capMouse = New-Caption $releaseMouseTip 14 120
     $capMouse.MaximumSize = New-Object System.Drawing.Size(396, 0)
     # 顺序按使用度：键鼠模式在前，常用的「只投屏」「关窗息屏」次之，niche 的触摸点 / 手柄沉底
     $chkNoCtrl = New-Chk '只投屏，不允许控制手机' $settings.noControl 14 148
     $chkPowerOff = New-Chk '结束投屏后熄灭手机屏幕' $settings.powerOffOnClose 14 176
     $chkTouches = New-Chk '显示触摸点' $settings.showTouches 14 204
-    $chkGamepad = New-Chk '启用手柄（把电脑手柄映射到手机）' $settings.gamepad 14 232
+    $chkGamepad = New-Chk '启用手柄（把电脑手柄映射到手机）' $settings.gamepad 14 229
+    $capControlPreset = New-Caption '' 14 260
+    $btnControlPreset = New-SecondaryBtn '' 282 253 128 26
+    $syncControlPreset = {
+        if ($cbKb.Vals[$cbKb.SelectedIndex] -eq 'uhid' -and $cbMouse.Vals[$cbMouse.SelectedIndex] -eq 'uhid') {
+            $btnControlPreset.Tag = ''
+            $btnControlPreset.Text = '改用默认键鼠'
+            $capControlPreset.Text = '默认鼠标移出窗口就能用电脑'
+            $tt.SetToolTip($btnControlPreset, '将键盘和鼠标都选回「默认（推荐）」。点「保存」后重新投屏。')
+        } else {
+            $btnControlPreset.Tag = 'uhid'
+            $btnControlPreset.Text = '改用实体键鼠'
+            $capControlPreset.Text = '关闭「USB 调试（安全设置）」时可试用'
+            $tt.SetToolTip($btnControlPreset, '选中「模拟实体键盘」和「模拟实体鼠标」，并关闭「只投屏，不允许控制手机」。点「保存」后重新投屏。')
+        }
+    }.GetNewClosure()
+    $cbKb.Add_SelectedIndexChanged($syncControlPreset)
+    $cbMouse.Add_SelectedIndexChanged($syncControlPreset)
+    & $syncControlPreset
+    $btnControlPreset.Add_Click({
+        # 选中第一项后按钮会刷新，先记下本次要应用的模式。
+        $mode = [string]$btnControlPreset.Tag
+        $cbKb.SelectedIndex = [array]::IndexOf($cbKb.Vals, $mode)
+        $cbMouse.SelectedIndex = [array]::IndexOf($cbMouse.Vals, $mode)
+        if ($mode -eq 'uhid') { $chkNoCtrl.Checked = $false }
+    }.GetNewClosure())
     $tt.SetToolTip($chkTouches, '普通投屏和带预览的录制支持「显示触摸点」。只标出手指实际触摸手机的位置。')
-    $tt.SetToolTip($cbKb, '中文可以用 Ctrl+V 粘贴。想用手机输入法打字，可选「模拟实体键盘」。投屏时请选前两项。')
-    $tt.SetToolTip($cbMouse, '平时选「默认」。使用「模拟实体鼠标」后，按左 Alt 或左 Win 可把鼠标指针切回电脑。投屏时请选前两项。')
+    $tt.SetToolTip($cbKb, "默认键盘通过安卓接口发送输入，可用 Ctrl+V 粘贴中文。模拟实体键盘可用手机输入法。`n$usbInputTip")
+    $tt.SetToolTip($cbMouse, "默认鼠标可直接点画面，移出窗口就能用电脑。`n$releaseMouseTip`n$usbInputTip")
     $tt.SetToolTip($chkNoCtrl, '只看画面、禁止鼠标键盘操作手机；保持唤醒、投屏关屏、显示触摸点和关窗息屏暂不生效。开启「只投屏，不允许控制手机」时，独立窗口不可用。')
     $tt.SetToolTip($chkPowerOff, '结束投屏（关掉投屏窗口）时，顺手把手机屏幕熄灭，省电、防亮屏。')
     $tt.SetToolTip($chkGamepad, '把接到电脑的手柄用在手机上。游戏也得支持手柄。')
@@ -3441,7 +3469,7 @@ function Show-Settings {
     $tabCtrl.Controls.AddRange(@(
         (New-Lbl '键盘模式：' 14 16), $cbKb,
         (New-Lbl '鼠标模式：' 14 92), $cbMouse, $capMouse,
-        $chkNoCtrl, $chkPowerOff, $chkTouches, $chkGamepad, $capKbCn))
+        $chkNoCtrl, $chkPowerOff, $chkTouches, $chkGamepad, $capKbCn, $capControlPreset, $btnControlPreset))
 
     # ===== 窗口 =====
     $tabWin = New-Object System.Windows.Forms.Panel
@@ -4524,6 +4552,7 @@ function Show-Shortcuts {
 
     $groups = @(
         @{ Title = '窗口与显示'; Rows = @(
+            @('实体鼠标切回电脑', '单按左 Alt / 左 Win'),
             @('全屏 / 退出全屏', 'Alt + F / F11'),
             @('退出投屏窗口', 'Alt + Q'),
             @('移动无边框窗口', '左 Alt + 左键拖动'),
@@ -4531,9 +4560,10 @@ function Show-Shortcuts {
             @('显示帧率', 'Alt + I')
         ) },
         @{ Title = '手机操控'; Rows = @(
-            @('回到桌面', 'Alt + H / 中键'),
-            @('返回上一页', 'Alt + B / 右键'),
-            @('实体鼠标模式快捷键', 'Shift + 中/右键'),
+            @('回到桌面', 'Alt + H'),
+            @('返回上一页', 'Alt + B'),
+            @('默认鼠标回桌面 / 返回', '中键 / 右键'),
+            @('实体鼠标回桌面 / 返回', 'Shift + 中键 / 右键'),
             @('多任务 / 菜单', 'Alt + S / Alt + M'),
             @('音量 加 / 减', 'Alt + ↑ / ↓'),
             @('锁屏 / 点亮 · 息屏继续投', 'Alt + P · Alt + O'),
