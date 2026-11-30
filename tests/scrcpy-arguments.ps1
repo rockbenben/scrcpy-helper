@@ -47,6 +47,7 @@ $exe = 'fixture-scrcpy'
 $form = @{}
 function Get-FriendlyName { return 'Test phone' }
 function Wait-ScrcpyWindow { param($Proc, $Title) $fixture.Title = $Title; return 'shown' }
+function Update-ScrcpyResizableFrame { param($Entry) $fixture.FrameEntry = $Entry }
 function Start-Process {
     param($FilePath, [string]$ArgumentList, $WorkingDirectory, [switch]$PassThru, $WindowStyle)
     $process = $null
@@ -93,6 +94,10 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
                 '--record=C:\My Videos\clip.mp4','--push-target=C:\Phone Files\','')
         },
         @{
+            Extra='--window-borderless'; Title='Test-phone'; Rec=$false; RecBg=$false
+            Values=@('-s','test-device','--window-borderless','--window-title=Test-phone')
+        },
+        @{
             Extra='--record="C:\My Videos\bg.mp4" --no-window --no-playback'
             Title=$null; Rec=$true; RecBg=$true; BuiltInTitle=''
             Values=@('-s','test-device','--record=C:\My Videos\bg.mp4','--no-window','--no-playback','--window-title=Test-phone · 录制')
@@ -108,6 +113,7 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
         if ($null -ne $case.Title) { Check ($fixture.Title -ceq $case.Title) 'Startup used the wrong window title' }
         else { Check (-not $fixture.ContainsKey('Title')) 'Background playback unexpectedly waited for a window' }
         Check ($scrcpyProcs.Count -eq 1 -and $scrcpyProcs[0].Rec -eq $case.Rec -and $scrcpyProcs[0].RecBg -eq $case.RecBg) 'Process registration did not use the parsed options'
+        Check (-not $fixture.FrameEntry) 'Custom arguments alone opted the session into helper resizing'
     }
 
     $settings = @{
@@ -123,17 +129,22 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
 
     $fixture.Clear()
     $scrcpyProcs = [Collections.ArrayList]::new()
+    $settings.extraArgs = '--window-borderless'
     Start-Scrcpy (@('-s','usb-1') + @(Get-MirrorArgs -Wireless $false))
     Check (-not $fixture.LaunchError) "Argument spy failed: $($fixture.LaunchError)"
     Check ($fixture.Actual -ccontains '--turn-screen-off') 'The mirror did not request screen off'
+    Check ($fixture.Actual -cnotcontains '--window-borderless') 'The mirror retained native borderless mode'
+    Check ($fixture.FrameEntry -eq $scrcpyProcs[0]) 'The mirror did not register a resizable frame'
+    $settings.extraArgs = ''
 
     $recordingArgs = @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\a.mp4' -Wireless $false)
     Start-Scrcpy $recordingArgs -Recording
     Check (-not $fixture.LaunchError) "Argument spy failed: $($fixture.LaunchError)"
     Assert-Arguments $fixture.Actual @(
-        '-s','usb-1','-r','C:\rec\a.mp4','-w','--no-power-on','--time-limit=120','--always-on-top','--window-borderless',
+        '-s','usb-1','-r','C:\rec\a.mp4','-w','--no-power-on','--time-limit=120','--always-on-top',
         '--window-title=Test-phone · 录制'
     ) 'Recording alongside a screen-off mirror'
+    Check ($fixture.FrameEntry -eq $scrcpyProcs[1]) 'Recording preview did not register a resizable frame'
     $scrcpyProcs[1].Proc.HasExited = $true
 
     Assert-Arguments @(Get-RecordingArgs -Serial '192.0.2.5:5555' -Path 'C:\rec\b.mp4' -Wireless $true) @(
@@ -156,6 +167,16 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
     Assert-Arguments @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\d.mp4' -Wireless $false) @(
         '-s','usb-1','-r','C:\rec\d.mp4','--no-control','--time-limit=120','--no-window','--no-playback'
     ) 'No-control recording arguments'
+
+    $fixture.Clear()
+    Start-Scrcpy @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\d.mp4' -Wireless $false) -Recording
+    Check (-not $fixture.LaunchError -and $scrcpyProcs[2].RecBg) 'Background recording did not start in background mode'
+    Check (-not $fixture.FrameEntry -and -not $fixture.Title) 'Background recording registered or waited for a resizable frame'
+
+    $fixture.Clear()
+    $settings.borderless = $false
+    Start-Scrcpy (@('-s','usb-1') + @(Get-MirrorArgs -Wireless $false))
+    Check (-not $fixture.LaunchError -and -not $fixture.FrameEntry) 'The mirror did not honor the unchecked borderless setting'
 
     $promptTarget = Resolve-RecordingPath 'mp4' '20261128-053000'
     Check ($promptTarget.Mode -ceq 'prompt') 'Empty recDir did not prompt'

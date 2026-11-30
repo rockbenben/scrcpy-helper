@@ -122,6 +122,242 @@ public delegate bool EnumWinProc(System.IntPtr h, System.IntPtr l);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool EnumWindows(EnumWinProc cb, System.IntPtr l);
 [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true)] public static extern int GetWindowTextW(System.IntPtr h, System.Text.StringBuilder s, int n);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint pid);
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true)] public static extern int GetClassNameW(System.IntPtr h, System.Text.StringBuilder s, int n);
+[System.Runtime.InteropServices.DllImport("user32.dll", ExactSpelling = true)] private static extern int SetWindowLongW(System.IntPtr h, int index, int value);
+[System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool SetWindowPos(System.IntPtr h, System.IntPtr after, int x, int y, int w, int height, uint flags);
+[System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool GetWindowInfo(System.IntPtr h, ref WindowInfo info);
+[System.Runtime.InteropServices.DllImport("user32.dll")] private static extern uint GetDpiForWindow(System.IntPtr h);
+[System.Runtime.InteropServices.DllImport("user32.dll")] private static extern System.IntPtr GetWindowDpiAwarenessContext(System.IntPtr h);
+[System.Runtime.InteropServices.DllImport("user32.dll")] private static extern System.IntPtr SetThreadDpiAwarenessContext(System.IntPtr context);
+[System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool AdjustWindowRectExForDpi(ref Rect rect, int style, bool menu, int exStyle, uint dpi);
+[System.Runtime.InteropServices.DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(System.IntPtr h, int attr, ref uint value, int size);
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+private struct Rect { public int Left, Top, Right, Bottom; }
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+private struct Point { public int X, Y; }
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+private struct Message {
+    public System.IntPtr Hwnd;
+    public uint Id;
+    public System.IntPtr WParam, LParam;
+    public uint Time;
+    public Point Cursor;
+    public uint Private;
+}
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+private struct WindowInfo {
+    public uint Size;
+    public Rect Window, Client;
+    public int Style, ExStyle;
+    public uint Status, BorderX, BorderY;
+    public ushort Type, Version;
+}
+private const int WS_CAPTION = 0x00C00000, WS_THICKFRAME = 0x00040000;
+private const int WS_MINIMIZE = 0x20000000, WS_MAXIMIZE = 0x01000000;
+private const uint SWP_NOSIZE = 0x0001, SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_ASYNCWINDOWPOS = 0x4000;
+public static void RemoveCaptionKeepResizeFrame(System.IntPtr h) {
+    const int GWL_STYLE = -16;
+    const uint SWP_NOMOVE = 0x0002, SWP_FRAMECHANGED = 0x0020;
+    var info = new WindowInfo();
+    info.Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(WindowInfo));
+    if (!GetWindowInfo(h, ref info) || (info.Style & WS_CAPTION) == 0 ||
+        (info.Style & WS_THICKFRAME) == 0 || (info.Style & (WS_MINIMIZE | WS_MAXIMIZE)) != 0) return;
+    // scrcpy 和助手的 DPI 感知模式不同，计算并应用外框时要用同一套坐标。
+    var previousContext = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(h));
+    if (previousContext == System.IntPtr.Zero) return;
+    try {
+        if (!GetWindowInfo(h, ref info) || (info.Style & WS_CAPTION) == 0 ||
+            (info.Style & WS_THICKFRAME) == 0 || (info.Style & (WS_MINIMIZE | WS_MAXIMIZE)) != 0) return;
+        int style = info.Style & ~WS_CAPTION;
+        // 保持画面尺寸，避免灵活分辨率的安卓虚拟屏因去掉标题栏额外重排。
+        var outer = new Rect { Right = info.Client.Right - info.Client.Left, Bottom = info.Client.Bottom - info.Client.Top };
+        if (!AdjustWindowRectExForDpi(ref outer, style, false, info.ExStyle, GetDpiForWindow(h))) return;
+        // 保留原生拖边区域，Windows 才会继续把缩放事件交给 scrcpy。
+        if (SetWindowLongW(h, GWL_STYLE, style) == 0) return;
+        SetWindowPos(h, System.IntPtr.Zero, 0, 0, outer.Right - outer.Left, outer.Bottom - outer.Top,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
+        // Windows 11 可以独立隐藏可见描边，同时保留命中区。
+        const int DWMWA_BORDER_COLOR = 34;
+        uint noBorder = 0xFFFFFFFE;
+        DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, ref noBorder, sizeof(uint));
+    } finally {
+        SetThreadDpiAwarenessContext(previousContext);
+    }
+}
+private delegate System.IntPtr InputHookProc(int code, System.IntPtr message, System.IntPtr data);
+[System.Runtime.InteropServices.DllImport("user32.dll", ExactSpelling = true)] private static extern System.IntPtr SetWindowsHookExW(int type, InputHookProc callback, System.IntPtr module, uint thread);
+[System.Runtime.InteropServices.DllImport("user32.dll", ExactSpelling = true)] private static extern bool PostMessageW(System.IntPtr window, uint message, System.IntPtr wParam, System.IntPtr lParam);
+[System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(System.IntPtr hook);
+[System.Runtime.InteropServices.DllImport("user32.dll")] private static extern System.IntPtr CallNextHookEx(System.IntPtr hook, int code, System.IntPtr message, System.IntPtr data);
+[System.Runtime.InteropServices.DllImport("user32.dll", ExactSpelling = true)] private static extern bool PeekMessageW(out Message message, System.IntPtr hwnd, uint first, uint last, uint remove);
+[System.Runtime.InteropServices.DllImport("user32.dll", ExactSpelling = true)] private static extern int GetMessageW(out Message message, System.IntPtr hwnd, uint first, uint last);
+[System.Runtime.InteropServices.DllImport("user32.dll", ExactSpelling = true)] private static extern bool PostThreadMessageW(uint thread, uint message, System.IntPtr wParam, System.IntPtr lParam);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling = true)] private static extern System.IntPtr GetModuleHandleW(System.IntPtr name);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+[System.Runtime.InteropServices.DllImport("user32.dll")] private static extern System.IntPtr WindowFromPhysicalPoint(Point point);
+[System.Runtime.InteropServices.DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+
+private const uint WM_QUIT = 0x0012, WM_REFRESH_MOVE_HOOK = 0x8001;
+private static readonly System.Collections.Generic.Dictionary<System.IntPtr, uint> moveWindows =
+    new System.Collections.Generic.Dictionary<System.IntPtr, uint>();
+private static readonly InputHookProc moveCallback = HandleMoveGesture;
+private static readonly InputHookProc closeCallback = HandleBorderlessClose;
+private const int VK_LMENU = 0xA4;
+private static bool leftAltDown, closeKeyDown;
+private static System.Threading.Thread moveThread;
+private static uint moveThreadId;
+private static bool moveStopping;
+private static System.IntPtr dragWindow;
+private static uint dragProcess;
+private static Point dragOffset;
+private static readonly System.IntPtr consumed = new System.IntPtr(1);
+
+public static void TrackBorderlessMove(System.IntPtr window, uint process) {
+    lock (moveWindows) {
+        uint previous;
+        if (moveStopping || (moveWindows.TryGetValue(window, out previous) && previous == process)) return;
+        moveWindows[window] = process;
+        if (moveThread == null) {
+            moveThread = new System.Threading.Thread(RunMoveHook) { IsBackground = true };
+            moveThread.Start();
+        }
+        else if (moveThreadId != 0) {
+            PostThreadMessageW(moveThreadId, WM_REFRESH_MOVE_HOOK, System.IntPtr.Zero, System.IntPtr.Zero);
+        }
+    }
+}
+public static void UntrackBorderlessMove(System.IntPtr window) {
+    lock (moveWindows) {
+        if (moveWindows.Remove(window) && moveWindows.Count == 0 && moveThreadId != 0) {
+            PostThreadMessageW(moveThreadId, WM_REFRESH_MOVE_HOOK, System.IntPtr.Zero, System.IntPtr.Zero);
+        }
+    }
+}
+public static void StopBorderlessMove() {
+    lock (moveWindows) {
+        moveStopping = true;
+        moveWindows.Clear();
+        if (moveThreadId != 0) PostThreadMessageW(moveThreadId, WM_QUIT, System.IntPtr.Zero, System.IntPtr.Zero);
+    }
+}
+private static void RunMoveHook() {
+    const int WH_KEYBOARD_LL = 13, WH_MOUSE_LL = 14;
+    var mouseHook = System.IntPtr.Zero;
+    var keyboardHook = System.IntPtr.Zero;
+    try {
+        // 钩子要独立于助手的 UI 等待。用每显示器 DPI 感知，让鼠标和窗口坐标都按物理像素处理。
+        if (SetThreadDpiAwarenessContext(new System.IntPtr(-4)) == System.IntPtr.Zero &&
+            SetThreadDpiAwarenessContext(new System.IntPtr(-3)) == System.IntPtr.Zero) return;
+        Message message;
+        PeekMessageW(out message, System.IntPtr.Zero, 0, 0, 0);
+        lock (moveWindows) {
+            if (moveStopping) return;
+            moveThreadId = GetCurrentThreadId();
+        }
+        do {
+            bool needed;
+            lock (moveWindows) { needed = moveWindows.Count != 0 || dragWindow != System.IntPtr.Zero || closeKeyDown; }
+            if (needed) {
+                var module = GetModuleHandleW(System.IntPtr.Zero);
+                if (mouseHook == System.IntPtr.Zero) mouseHook = SetWindowsHookExW(WH_MOUSE_LL, moveCallback, module, 0);
+                if (keyboardHook == System.IntPtr.Zero) keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, closeCallback, module, 0);
+            } else {
+                if (mouseHook != System.IntPtr.Zero) UnhookWindowsHookEx(mouseHook);
+                if (keyboardHook != System.IntPtr.Zero) UnhookWindowsHookEx(keyboardHook);
+                mouseHook = keyboardHook = System.IntPtr.Zero;
+                leftAltDown = false;
+            }
+        } while (GetMessageW(out message, System.IntPtr.Zero, 0, 0) > 0);
+    } catch (System.EntryPointNotFoundException) {
+        // 老版本 Windows 缺少 DPI API 时仍可使用原来的投屏操作。
+    } finally {
+        if (mouseHook != System.IntPtr.Zero) UnhookWindowsHookEx(mouseHook);
+        if (keyboardHook != System.IntPtr.Zero) UnhookWindowsHookEx(keyboardHook);
+        lock (moveWindows) { moveThreadId = 0; moveThread = null; }
+    }
+}
+private static bool IsLeftAltDown() {
+    return leftAltDown || GetAsyncKeyState(VK_LMENU) < 0;
+}
+private static uint GetTrackedWindowProcess(System.IntPtr window) {
+    uint registeredProcess;
+    lock (moveWindows) { moveWindows.TryGetValue(window, out registeredProcess); }
+    if (registeredProcess == 0) return 0;
+    uint actualProcess;
+    GetWindowThreadProcessId(window, out actualProcess);
+    return actualProcess == registeredProcess ? actualProcess : 0;
+}
+private static System.IntPtr HandleBorderlessClose(int code, System.IntPtr message, System.IntPtr data) {
+    const int WM_KEYDOWN = 0x0100, WM_SYSKEYDOWN = 0x0104, VK_Q = 0x51, VK_MENU = 0x12;
+    const uint WM_CLOSE = 0x0010;
+    if (code == 0) {
+        int id = message.ToInt32();
+        bool down = id == WM_KEYDOWN || id == WM_SYSKEYDOWN;
+        int key = System.Runtime.InteropServices.Marshal.ReadInt32(data);
+        // 直接跟踪 Alt 的按键事件，避免合键太快时 SDL 没读到修饰键状态。
+        if (key == VK_LMENU || (key == VK_MENU && (System.Runtime.InteropServices.Marshal.ReadInt32(data, 8) & 1) == 0)) {
+            leftAltDown = down;
+        } else if (key == VK_Q) {
+            if (closeKeyDown) {
+                if (!down) {
+                    closeKeyDown = false;
+                    PostThreadMessageW(GetCurrentThreadId(), WM_REFRESH_MOVE_HOOK, System.IntPtr.Zero, System.IntPtr.Zero);
+                }
+                return consumed;
+            }
+            if (down && IsLeftAltDown()) {
+                var window = GetForegroundWindow();
+                // WM_CLOSE 走 scrcpy 原来的退出流程，录制才能正常写完文件。
+                if (GetTrackedWindowProcess(window) != 0 &&
+                    PostMessageW(window, WM_CLOSE, System.IntPtr.Zero, System.IntPtr.Zero)) {
+                    closeKeyDown = true;
+                    return consumed;
+                }
+            }
+        }
+    }
+    return CallNextHookEx(System.IntPtr.Zero, code, message, data);
+}
+private static System.IntPtr HandleMoveGesture(int code, System.IntPtr message, System.IntPtr data) {
+    const int WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202;
+    if (code == 0) {
+        int id = message.ToInt32();
+        if (dragWindow != System.IntPtr.Zero) {
+            if (id == WM_LBUTTONUP) {
+                dragWindow = System.IntPtr.Zero;
+                PostThreadMessageW(GetCurrentThreadId(), WM_REFRESH_MOVE_HOOK, System.IntPtr.Zero, System.IntPtr.Zero);
+                return consumed;
+            }
+            if (id == WM_MOUSEMOVE) {
+                uint process;
+                GetWindowThreadProcessId(dragWindow, out process);
+                if (process == dragProcess) {
+                    var point = (Point)System.Runtime.InteropServices.Marshal.PtrToStructure(data, typeof(Point));
+                    SetWindowPos(dragWindow, System.IntPtr.Zero, point.X - dragOffset.X, point.Y - dragOffset.Y, 0, 0,
+                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                }
+                // 只拦截按下与松开，指针本身仍须跟随鼠标移动。
+            }
+        }
+        if (id == WM_LBUTTONDOWN && IsLeftAltDown()) {
+            var point = (Point)System.Runtime.InteropServices.Marshal.PtrToStructure(data, typeof(Point));
+            var target = WindowFromPhysicalPoint(point);
+            uint process = GetTrackedWindowProcess(target);
+            var info = new WindowInfo { Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(WindowInfo)) };
+            // 只接管画面上的修饰键拖动，原生拖边、全屏与普通触摸操作继续走 scrcpy。
+            if (process != 0 && GetWindowInfo(target, ref info) &&
+                (info.Style & WS_THICKFRAME) != 0 && (info.Style & (WS_CAPTION | WS_MINIMIZE | WS_MAXIMIZE)) == 0 &&
+                point.X >= info.Client.Left && point.X < info.Client.Right &&
+                point.Y >= info.Client.Top && point.Y < info.Client.Bottom) {
+                dragWindow = target;
+                dragProcess = process;
+                dragOffset = new Point { X = point.X - info.Window.Left, Y = point.Y - info.Window.Top };
+                return consumed;
+            }
+        }
+    }
+    return CallNextHookEx(System.IntPtr.Zero, code, message, data);
+}
 '@
 } catch {}
 $script:isFirstInstance = $true
@@ -1328,7 +1564,7 @@ $defaults = [ordered]@{
     # 窗口
     fullscreen = $false; onTop = $false; borderless = $false; minToTray = $false
     # 独立窗口
-    ndSize = ''; ndDpi = ''; ndNoDecor = $false; ndMode = 'portrait'; ndFixed = $true; ndAudio = 'auto'
+    ndSize = ''; ndDpi = ''; ndNoDecor = $false; ndMode = 'portrait'; ndFixed = $true; ndBorderless = $false; ndAudio = 'auto'
     # 录制
     recFormat = 'mp4'; recTimeLimit = 0; recBackground = $false; recDir = ''; lastRecDir = ''
     # 通用
@@ -1639,13 +1875,15 @@ function Get-MirrorArgs {
     return @(Get-VideoArgs) + @(Get-AudioArgs) + @(Get-ControlArgs -Wireless:$Wireless) + @(Get-WindowArgs)
 }
 function Get-NewDisplayArgs {
-    param($sz = $settings.ndSize, $dpi = $settings.ndDpi, [bool]$fixed = $settings.ndFixed, [bool]$noDecor = $settings.ndNoDecor)
+    param($sz = $settings.ndSize, $dpi = $settings.ndDpi, [bool]$fixed = $settings.ndFixed, [bool]$noDecor = $settings.ndNoDecor,
+        [bool]$borderless = $settings.ndBorderless)
     $nd = if ($sz -and $dpi) { "--new-display=$sz/$dpi" } elseif ($sz) { "--new-display=$sz" } elseif ($dpi) { "--new-display=/$dpi" } else { '--new-display' }
     $a = @($nd)
     # 固定分辨率时不加 --flex-display，避免调整电脑窗口大小时安卓应用重新排版。
     if (-not $fixed) { $a += '--flex-display' }
     if ($noDecor) { $a += '--no-vd-system-decorations' }
-    return $a
+    if ($borderless) { $a += '--window-borderless' }
+    return @($a)
 }
 # 按摄像头画面比例限制初始窗口大小（--window-width/height），避免竖屏预览超出工作区。
 # 尺寸未知（非 WxH）或放得下时返回 @() —— 交给 scrcpy 默认，不强行定窗口。
@@ -1860,7 +2098,12 @@ function Start-Scrcpy {
         [ValidateSet('Auto', 'On', 'Off')][string]$AudioMode = 'Auto',
         [string]$ReconnectCameraZoom
     )
+    $resizableBorderless = $Options -ccontains '--window-borderless'
     $clean = @($Options | Where-Object { $_ -ne '' -and $null -ne $_ }) + @(Split-WindowsArguments $settings.extraArgs)
+    if ($resizableBorderless) {
+        # SDL 的无边框模式会把拖边区域吃掉。助手的开关统一以普通窗口启动，再去掉标题栏。
+        $clean = @($clean | Where-Object { $_ -cne '--window-borderless' })
+    }
     if ($ReconnectCameraZoom) {
         # scrcpy 以最后一个 --camera-zoom 为准，恢复值放在面板和自定义参数之后才会生效。
         $clean += "--camera-zoom=$ReconnectCameraZoom"
@@ -1963,6 +2206,9 @@ function Start-Scrcpy {
     # Audio=本会话是否在电脑上出声（被自动静音的新会话记 false，供后续同设备会话判定「是否已有出声窗口」）
     if (-not $p) { return }
     $entry=[pscustomobject]@{ Proc=$p; Rec=[bool]$Recording; RecBg=[bool]($Recording -and (@($clean | Where-Object { $_ -eq '--no-window' }).Count -gt 0)); Serial=$serial; Audio=[bool]$playsAudio; TurnsScreenOff=$turnsScreenOff; Starting=$true; StopInProgress=$false; StopSignalSent=$false; Forced=$false; ExitReported=$false }
+    if ($resizableBorderless -and $clean -cnotcontains '--no-window' -and $clean -cnotcontains '--no-playback') {
+        $entry | Add-Member ResizableFrame @{ Handle=[IntPtr]::Zero }
+    }
     [void]$scrcpyProcs.Add($entry)
     try {
         if ($PassThru) { $p }
@@ -1974,7 +2220,10 @@ function Start-Scrcpy {
         if ((Wait-ScrcpyWindow $p $winTitle) -ne 'exited') { return }
         $code = try { $p.ExitCode } catch { '未知' }
         [void](Show-ResultDialog $form '投屏' '投屏窗口没能打开' '投屏在窗口打开前就结束了。到「设置 > 常用」勾选「显示投屏日志窗口」，保存后再投一次，就能看到报错。' ("命令：scrcpy.exe $cmd`r`n退出码：$code") @('ok'))
-    } finally { $entry.Starting=$false }
+    } finally {
+        $entry.Starting=$false
+        if ($entry.PSObject.Properties['ResizableFrame']) { Update-ScrcpyResizableFrame $entry }
+    }
 }
 
 # 进程起来 ≠ 画面出来：实测 scrcpy 从启动到窗口可见还要 0.9~1.5 秒（无线更慢），
@@ -1984,24 +2233,56 @@ function Start-Scrcpy {
 # 两个代理方案实测都不行：Process.MainWindowHandle 对秒退的 cmd、隐藏控制台的 powershell 也立刻报"有窗口"；
 # FindWindow 按标题找在部分宿主里恒返回 0（本脚本开头「单实例」那一段的兜底激活就吃过这个亏）。
 # 同一台手机已经开着同名窗口时不等——那一屏本来就看得见，硬等还会把旧窗口误判成本次的成功。
-function Test-WindowShown {
-    param([string]$Title, [int]$ProcId)
+function Find-ScrcpyWindow {
+    param([string]$Title, [int]$ProcId, [switch]$MatchSdlClass)
     # 回调里只能读 \$script: 变量：EnumWindows 是从原生代码反过来调这个 scriptblock，
     # 它看不到本函数的局部 \$Title/\$ProcId/\$hit（实测恒不匹配、还静默抛异常）。
-    $script:twTitle = $Title; $script:twPid = $ProcId
-    $script:twHit = New-Object System.Collections.ArrayList
+    $script:twTitle = $Title; $script:twPid = $ProcId; $script:twMatchSdlClass = $MatchSdlClass
+    $script:twHit = [IntPtr]::Zero
     $cb = [Native.Win+EnumWinProc]{ param($h, $l)
+        if (-not [Native.Win]::IsWindowVisible($h)) { return $true }
+        [uint32]$p = 0
+        [void][Native.Win]::GetWindowThreadProcessId($h, [ref]$p)
+        if ($p -ne $script:twPid) { return $true }
         $sb = New-Object System.Text.StringBuilder 512
-        [void][Native.Win]::GetWindowTextW($h, $sb, 512)
-        if ($sb.ToString() -eq $script:twTitle -and [Native.Win]::IsWindowVisible($h)) {
-            $p = 0
-            [void][Native.Win]::GetWindowThreadProcessId($h, [ref]$p)
-            if ([int]$p -eq $script:twPid) { [void]$script:twHit.Add($h) }
+        if ($script:twMatchSdlClass) {
+            [void][Native.Win]::GetClassNameW($h, $sb, 512)
+            if ($sb.ToString() -cne 'SDL_app') { return $true }
+        } else {
+            [void][Native.Win]::GetWindowTextW($h, $sb, 512)
+            if ($sb.ToString() -ne $script:twTitle) { return $true }
         }
-        return $true
+        $script:twHit = $h
+        return $false
     }
     [void][Native.Win]::EnumWindows($cb, [IntPtr]::Zero)
-    return $script:twHit.Count -gt 0
+    return $script:twHit
+}
+function Test-WindowShown {
+    param([string]$Title, [int]$ProcId)
+    return (Find-ScrcpyWindow $Title $ProcId) -ne [IntPtr]::Zero
+}
+function Update-ScrcpyResizableFrame {
+    param($Entry)
+    if (-not ('Native.Win' -as [type])) { return }
+    $frame = $Entry.ResizableFrame
+    try {
+        [uint32]$windowPid = 0
+        if ($frame.Handle -ne [IntPtr]::Zero) {
+            [void][Native.Win]::GetWindowThreadProcessId($frame.Handle, [ref]$windowPid)
+        }
+        $processId = $Entry.Proc.Id
+        if ($windowPid -ne $processId) {
+            $oldHandle = $frame.Handle
+            $frame.Handle = Find-ScrcpyWindow -ProcId $processId -MatchSdlClass
+            if ($oldHandle -ne [IntPtr]::Zero) { [Native.Win]::UntrackBorderlessMove($oldHandle) }
+            if ($frame.Handle -ne [IntPtr]::Zero) { [Native.Win]::TrackBorderlessMove($frame.Handle, $processId) }
+        }
+        if ($frame.Handle -ne [IntPtr]::Zero) {
+            # SDL 退出全屏时会恢复原样式，继续跟踪本会话才能再次去掉标题栏。
+            [Native.Win]::RemoveCaptionKeepResizeFrame($frame.Handle)
+        }
+    } catch {}
 }
 function Wait-ScrcpyWindow {
     param($Proc, [string]$Title, [int]$TimeoutSec = 6)
@@ -2073,6 +2354,9 @@ function Release-ExitedProcess {
                 & $script:showTempHint '录屏异常结束，请检查视频文件。' $cRed 12000
             }
         }
+        if ($entry.PSObject.Properties['ResizableFrame'] -and $entry.ResizableFrame.Handle -ne [IntPtr]::Zero) {
+            try { [Native.Win]::UntrackBorderlessMove($entry.ResizableFrame.Handle) } catch {}
+        }
         [void]$scrcpyProcs.Remove($entry)
     }
     $Process.Dispose()
@@ -2084,6 +2368,7 @@ function Update-ProcessLifecycle {
     }
     foreach ($entry in @($scrcpyProcs)) {
         if (Test-ProcessExited $entry.Proc) { Release-ExitedProcess $entry.Proc }
+        elseif ($entry.PSObject.Properties['ResizableFrame']) { Update-ScrcpyResizableFrame $entry }
     }
 }
 # 摘掉一个摄像头看门狗会话并清掉它的临时日志。所有结束路径（用户关窗 / 助手主动停 / 看门狗放弃）都过这里，
@@ -3156,11 +3441,11 @@ function Show-Settings {
     $chkFull = New-Chk '启动即全屏' $settings.fullscreen 14 18
     $chkTop = New-Chk '窗口总在最前' $settings.onTop 14 46
     $chkBorderless = New-Chk '无边框窗口' $settings.borderless 14 74
-    $capBorderless = New-Caption '去掉标题栏与边框，关窗按左 Alt+Q，也可在主界面点「■ 停止」。' 32 99
-    $chkMinTray = New-Chk '最小化时收起到系统托盘（不在任务栏占位）' $settings.minToTray 14 126
+    $capBorderless = New-Caption "拖动窗口边缘或角落等比例缩放。`n按住左 Alt，用鼠标左键拖动画面移动窗口。" 32 95
+    $chkMinTray = New-Chk '最小化时收起到系统托盘（不在任务栏占位）' $settings.minToTray 14 145
     $tt.SetToolTip($chkFull, '投屏后画面直接铺满整个屏幕；在投屏窗口按 左 Alt+f（或 F11）可退出全屏。')
     $tt.SetToolTip($chkTop, '投屏窗口始终浮在其它窗口上方，边看手机边操作电脑很方便。')
-    $tt.SetToolTip($chkBorderless, '去掉投屏窗口的标题栏和边框，像把手机屏幕贴在桌面上。关窗用 左 Alt+q。')
+    $tt.SetToolTip($chkBorderless, '适用于普通投屏和带预览的录制。拖动窗口边缘或角落等比例缩放。按住左 Alt，用鼠标左键拖动画面移动窗口。窗口有焦点时按左 Alt+Q 关闭，也可在主界面点「■ 停止」。')
     $tt.SetToolTip($chkMinTray, '勾上后点标题栏最小化，助手窗口会收起到右下角托盘区，任务栏不再占位；单击/双击托盘图标还原，右键菜单可退出或停止会话。投屏、录制等功能在托盘下照常运行。')
     $tabWin.Controls.AddRange(@($chkFull, $chkTop, $chkBorderless, $capBorderless, $chkMinTray))
 
@@ -3910,7 +4195,7 @@ function Show-NewDisplay {
     param($owner, $serial)
     $useCards = [bool](Get-Command Set-CardStyle -ErrorAction SilentlyContinue)
     $useSeg = [bool](Get-Command New-SegSwitch -ErrorAction SilentlyContinue)
-    $dlg = New-Dialog '独立窗口' 340 $(if ($useCards -and $useSeg) { 410 } else { 360 }) $owner
+    $dlg = New-Dialog '独立窗口' 340 $(if ($useCards -and $useSeg) { 438 } else { 388 }) $owner
     $ndAudioState = @{ Val = $(if ($settings.ndAudio -in @('auto', 'on', 'off')) { [string]$settings.ndAudio } else { 'auto' }) }
 
     $cb = New-Object System.Windows.Forms.ComboBox
@@ -3980,6 +4265,9 @@ function Show-NewDisplay {
     $customLabel = if ($settings.ndSize) { "自定义 $($settings.ndSize)" } else { '自定义…' }
     $cbMode = New-Combo @('竖屏·手机版面（推荐微信/QQ）', '横屏·平板版面', '跟随「设置」里的尺寸', $customLabel) @('portrait', 'landscape', 'settings', 'custom') $settings.ndMode 16 140 284
 
+    $chkNdBorderless = New-Chk '无边框窗口' $settings.ndBorderless 12 92
+    $capNdMove = New-Caption '左 Alt + 左键拖动可移动窗口' 122 95
+    if ($tt) { $tt.SetToolTip($chkNdBorderless, '按住左 Alt，用鼠标左键拖动画面移动窗口。拖动窗口边缘或角落时，勾选「固定分辨率」会等比例缩放，取消勾选后安卓虚拟屏随窗口改变大小。窗口有焦点时按左 Alt+Q 关闭。') }
     if ($useCards -and $useSeg) {
         $cardApp = New-Object System.Windows.Forms.Panel
         $cardApp.Location = New-Object System.Drawing.Point(16, 12); $cardApp.Size = New-Object System.Drawing.Size(308, 100)
@@ -3990,15 +4278,15 @@ function Show-NewDisplay {
         $cardApp.Controls.AddRange(@($lApp, $cb, $btnMore, $btnManual))
 
         $cardMode = New-Object System.Windows.Forms.Panel
-        $cardMode.Location = New-Object System.Drawing.Point(16, 122); $cardMode.Size = New-Object System.Drawing.Size(308, 96)
+        $cardMode.Location = New-Object System.Drawing.Point(16, 122); $cardMode.Size = New-Object System.Drawing.Size(308, 124)
         Set-CardStyle $cardMode 10 $cWhite $cLine
         $lblMode = New-Lbl '窗口比例' 12 10; $lblMode.ForeColor = $cText2; $lblMode.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
         $cbMode.Location = New-Object System.Drawing.Point(12, 34); $cbMode.Size = New-Object System.Drawing.Size(284, 26)
         $chkFixed = New-Chk '固定分辨率（缩放窗体不改变排版）' $settings.ndFixed 12 66
-        $cardMode.Controls.AddRange(@($lblMode, $cbMode, $chkFixed))
+        $cardMode.Controls.AddRange(@($lblMode, $cbMode, $chkFixed, $chkNdBorderless, $capNdMove))
 
         $cardAudio = New-Object System.Windows.Forms.Panel
-        $cardAudio.Location = New-Object System.Drawing.Point(16, 228); $cardAudio.Size = New-Object System.Drawing.Size(308, 72)
+        $cardAudio.Location = New-Object System.Drawing.Point(16, 256); $cardAudio.Size = New-Object System.Drawing.Size(308, 72)
         Set-CardStyle $cardAudio 10 $cWhite $cLine
         $lblAudio = New-Lbl '此窗口的声音' 12 10; $lblAudio.ForeColor = $cText2; $lblAudio.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
         $segAudio = New-SegSwitch @('自动', '强制播放', '静音') @('auto', 'on', 'off') $ndAudioState.Val 12 33 284 30 ({
@@ -4007,11 +4295,11 @@ function Show-NewDisplay {
         }.GetNewClosure())
         $cardAudio.Controls.AddRange(@($lblAudio, $segAudio))
 
-        $capMode = New-Caption "手机主屏可继续正常使用；应用双开 / 分身若黑屏，`n请改用普通投屏在手机上打开。" 16 308
+        $capMode = New-Caption "手机主屏可继续正常使用；应用双开 / 分身若黑屏，`n请改用普通投屏在手机上打开。" 16 336
         $capMode.MaximumSize = New-Object System.Drawing.Size(308, 0)
         $audioTt = '独立窗口播放手机的系统声音，需要 Android 11+。「自动」遵循声音总开关，并在已有窗口播放时静音。「强制播放」允许本窗口播放，即使总开关关闭。'
         if ($tt) { $tt.SetToolTip($segAudio, $audioTt); $tt.SetToolTip($lblAudio, $audioTt) }
-        $btnGo = New-PrimaryBtn '打开独立窗口' 16 354 308 40 11
+        $btnGo = New-PrimaryBtn '打开独立窗口' 16 382 308 40 11
         $dlg.Controls.AddRange(@($cardApp, $cardMode, $cardAudio, $capMode, $btnGo))
     } else {
         $l1 = New-Lbl '在电脑上单开一块屏，运行下面这个 App：' 16 14
@@ -4021,13 +4309,15 @@ function Show-NewDisplay {
         $lblMode = New-Lbl '窗口比例' 16 140
         $cbMode.Location = New-Object System.Drawing.Point(84, 137); $cbMode.Size = New-Object System.Drawing.Size(220, 26)
         $chkFixed = New-Chk '固定分辨率（窗口缩放时尺寸不变）' $settings.ndFixed 16 173
-        $capMode = New-Caption "勾选「固定分辨率」后，拖动窗口边缘只改变电脑上的显示大小。`n应用分身若黑屏，请改用普通投屏，在手机上打开分身。" 16 197
+        $chkNdBorderless.Location = New-Object System.Drawing.Point(16, 199)
+        $capNdMove.Location = New-Object System.Drawing.Point(126, 202)
+        $capMode = New-Caption "勾选「固定分辨率」后，拖动窗口边缘只改变电脑上的显示大小。`n应用分身若黑屏，请改用普通投屏，在手机上打开分身。" 16 225
         $capMode.MaximumSize = New-Object System.Drawing.Size(288, 0)
-        $lblAudio = New-Lbl '声音' 16 265
-        $cbAudio = New-Combo @('自动（同设备避免重音）', '播放（允许此窗口出声）', '静音（这扇窗不出声）') @('auto', 'on', 'off') $ndAudioState.Val 84 262 220
+        $lblAudio = New-Lbl '声音' 16 293
+        $cbAudio = New-Combo @('自动（同设备避免重音）', '播放（允许此窗口出声）', '静音（这扇窗不出声）') @('auto', 'on', 'off') $ndAudioState.Val 84 290 220
         $cbAudio.Add_SelectedIndexChanged({ $ndAudioState.Val = [string]$cbAudio.Vals[$cbAudio.SelectedIndex] }.GetNewClosure())
-        $btnGo = New-PrimaryBtn '打开独立窗口' 16 304 288 38 11
-        $dlg.Controls.AddRange(@($l1, $l2, $cb, $btnMore, $btnManual, $lblMode, $cbMode, $chkFixed, $capMode, $lblAudio, $cbAudio, $btnGo))
+        $btnGo = New-PrimaryBtn '打开独立窗口' 16 332 288 38 11
+        $dlg.Controls.AddRange(@($l1, $l2, $cb, $btnMore, $btnManual, $lblMode, $cbMode, $chkFixed, $chkNdBorderless, $capNdMove, $capMode, $lblAudio, $cbAudio, $btnGo))
     }
 
     $btnGo.Enabled = $cb.SelectedIndex -ge 0
@@ -4086,7 +4376,8 @@ function Show-NewDisplay {
         if ($ndModeSel -eq 'custom' -and $state.CustomConfirmed) {
             $settings.ndSize = [string]$state.CustomSize; $settings.ndDpi = [string]$state.CustomDpi
         }
-        $settings.ndMode = $ndModeSel; $settings.ndFixed = $chkFixed.Checked; $settings.ndAudio = $audioSel; Save-Settings
+        $settings.ndMode = $ndModeSel; $settings.ndFixed = $chkFixed.Checked
+        $settings.ndBorderless = $chkNdBorderless.Checked; $settings.ndAudio = $audioSel; Save-Settings
         $pre = if ($serial) { @('-s', $serial) } else { @() }
         $friendly = if ($serial) { Get-FriendlyName $serial } else { '' }
         $winLabel = (@($friendly, $appLabel) | Where-Object { $_ }) -join ' · '
@@ -8110,6 +8401,7 @@ try {
         param($sender,$eventArgs)
         Request-AppClose $sender $eventArgs $updateStatus
     })
+    $form.Add_FormClosed({ try { [Native.Win]::StopBorderlessMove() } catch {} })
     $form.Add_FormClosed({ Stop-DeviceScans; Update-ProcessLifecycle; $timer.Stop(); $timer.Dispose(); $script:camWatch.Stop(); $script:camWatch.Dispose(); $script:hintRestore.Stop(); $script:hintRestore.Dispose(); Stop-ActivationWaiter; $tray.Visible = $false; $tray.Dispose(); $trayMenu.Dispose() })   # 让激活等待线程退出，否则它阻塞 WaitOne 会钉住进程不退出；托盘图标先隐藏再释放，避免退出后残留幽灵图标
 
     # 必须用非模态消息循环（Show + Application::Run），不能 ShowDialog()：「最小化到托盘」要在

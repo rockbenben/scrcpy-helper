@@ -55,8 +55,13 @@ function New-Dialog {
     $dialog | Add-Member ScriptMethod ShowDialog {
         param($Owner)
         if ($fixture.ToggleFixed) {
-            $fixed = $this.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] }
+            $fixed = $this.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -like '固定分辨率*' }
             $fixed.Checked = -not $fixed.Checked
+        }
+        if ($fixture.ToggleBorderless) {
+            $borderless = $this.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -ceq '无边框窗口' }
+            Check ($borderless.Checked -eq $settings.ndBorderless) 'Independent borderless checkbox did not restore its setting'
+            $borderless.Checked = -not $borderless.Checked
         }
         if ($fixture.DialogActions -and $fixture.DialogActions.ContainsKey($this.Title)) {
             & $fixture.DialogActions[$this.Title] $this
@@ -117,6 +122,7 @@ foreach ($ignoreLimits in @($false,$true)) {
                 $expected += @('--new-display=1280x720/240','--flex-display','--no-vd-system-decorations',
                     '--window-title=Test phone · Test app','--start-app=+com.example.app')
                 Check (($fixture.Options -join '|') -ceq ($expected -join '|')) 'Independent window launched with incorrect arguments'
+                Check ($fixture.Options -cnotcontains '--window-borderless') 'Existing settings unexpectedly opened a borderless independent window'
                 Check ($fixture.AudioMode -eq 'on') 'Independent window lost the selected audio mode'
             }
         } finally {
@@ -131,14 +137,16 @@ foreach ($preset in @(
     @{ Mode='landscape'; Display='1920x1080/240' }
 )) {
     foreach ($fixed in @($false,$true)) {
-        $settings = @{ ndMode=$preset.Mode; ndFixed=(-not $fixed); ndNoDecor=$false; ndAudio='auto'; audioOn=$true }
-        $fixture = @{ Scans=0; Pickers=0; Starts=0; Saves=0; Picker=$null; ToggleFixed=$true }
+        $settings = @{ ndMode=$preset.Mode; ndFixed=(-not $fixed); ndNoDecor=$false; ndBorderless=$fixed; borderless=$fixed; ndAudio='auto'; audioOn=$true }
+        $fixture = @{ Scans=0; Pickers=0; Starts=0; Saves=0; Picker=$null; ToggleFixed=$true; ToggleBorderless=$true }
         try {
             & $click
             Check ($fixture.Starts -eq 1 -and $fixture.Saves -eq 1) 'Independent window preset did not launch and save'
             Check ($fixture.Options -ccontains "--new-display=$($preset.Display)") 'Independent window preset lost its dimensions or DPI'
             Check (($fixture.Options -contains '--flex-display') -eq (-not $fixed)) 'Independent window did not honor the checkbox'
             Check (-not ($fixture.Options -match '^--window-(width|height)=')) 'Independent window forced the initial desktop window size'
+            Check ($settings.ndBorderless -eq (-not $fixed) -and ($fixture.Options -ccontains '--window-borderless') -eq (-not $fixed)) 'Independent window did not save or apply its own borderless setting'
+            Check ($settings.borderless -eq $fixed) 'Independent window changed the global borderless setting'
             Check ($settings.ndFixed -eq $fixed) 'Independent window did not save the checkbox state'
         } finally {
             foreach ($control in $fixture.Picker.Controls) {
