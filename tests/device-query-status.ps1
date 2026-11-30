@@ -5,7 +5,9 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path $PSScriptRoot) 'scrcpy-helper.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors.Message -join "`n") }
 foreach ($name in @('Start-DeviceScan','Start-UiTask','Complete-MainFlow','Reconnect-LastAsync','Wait-DeviceScan','Invoke-DeviceScan',
-        'Test-Wireless','Test-TcpAddress','Test-MdnsSerial','Update-FmDeviceList','Update-FmButtons')) {
+        'Test-Wireless','Test-TcpAddress','Test-MdnsSerial','Update-FmDeviceList','Update-FmButtons',
+        'Start-WirelessMirror','Resolve-Target','Get-RecordingExtension','Get-RecordingArgs','Get-MirrorArgs',
+        'Get-VideoArgs','Get-DisplayCompatibilityArgs','Get-HwDecArgs','Get-AudioArgs','Get-ControlArgs','Get-WindowArgs')) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
     }, $true)
@@ -20,6 +22,13 @@ function Get-Action($Scope, [string]$Name) {
         $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq ('$' + $Name)
     }, $true)
     return $assignment.Right.Expression.ScriptBlock.GetScriptBlock()
+}
+function Get-ClickAction([string]$Name) {
+    $click = $ast.Find({ param($node)
+        $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Member.Value -eq 'Add_Click' -and
+        $node.Expression.VariablePath.UserPath -ceq $Name
+    }, $true)
+    return $click.Arguments[0].ScriptBlock.GetScriptBlock()
 }
 $fileManager = $ast.Find({ param($node)
     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Show-FileManager'
@@ -108,7 +117,6 @@ function Show-ResultDialog {
     return 'ok'
 }
 function Select-Device { param($Owner, $Devices, $Title) return $Devices[-1] }
-function Start-WirelessMirror { param($Owner, $Serial) $fixture.WirelessTarget = $Serial }
 function Get-FriendlyName { param($Serial, [switch]$CachedOnly) return $Serial }
 function Get-DevInfo { param($Serial, [switch]$CachedOnly) return $script:devInfo[$Serial] }
 function Fm-ListDir {
@@ -265,6 +273,72 @@ function Fm-ListDir {
     Check ($result.Cancelled -and $fixture.Commands.Count -eq 1) 'Status query retried after cancellation'
 }
 
+& {
+    $selectWirelessDevice = Get-Action $ast 'selectWirelessDevice'
+    $syncDeviceCard = Get-Action $ast 'syncDeviceCard'
+    $syncLiveSession = {}; $syncFindPhoneButton = {}; $layoutMainBody = {}
+    $script:restoreHint = {}
+    $script:deviceScanState = @{ Closing=$false }
+    $fixture = @{}
+    $serial = '192.0.2.20:5555'
+    $devices = @('old-usb', '192.0.2.10:5555', $serial)
+    $script:uiState = @{ SelectedSerial='old-usb' }
+    $settings = @{ autoConnect=$false; defaultDevice='old-usb'; audioOn=$false; stayAwake=$true }
+    $scrcpyProcs = @()
+    $btnDevices = @{}; $lblFooterMeta = @{}; $lblCardMeta = @{}; $pnlGuide = @{}
+    foreach ($name in 'pnlDevTop','btnDevName','btnCastHero','btnWirelessHero') {
+        $control = [pscustomobject]@{ Cursor=$null; CardData=@{} }
+        $control | Add-Member ScriptMethod Invalidate {}
+        Set-Variable -Name $name -Value $control
+    }
+
+    function Invoke-MainFlow {
+        param($Body, $Source, [switch]$WithDevices)
+        $script:mainFlow.Busy = $true
+        try { & $Body $devices }
+        finally { Complete-MainFlow @{ Flag=$script:mainFlow; IsMain=$true; Owner=$form } }
+    }
+    function Set-BusyLook {}
+    function Save-Settings {}
+    function Touch-KnownDevice {}
+    function Add-KnownDevice {}
+    function Start-UiTask {
+        param($Owner, $Kind, $OnDone)
+        Check ($Kind -eq 'status' -and -not $script:mainFlow.Busy) 'Wireless refresh did not use the main flow status queue'
+        $fixture.Scan = $OnDone
+        $fixture.Scans++
+    }
+    function Wait-UiTask {
+        param($Inputs)
+        Check ($Inputs.Serial -ceq 'old-usb') 'Wireless switch did not target the selected USB device'
+        return $fixture.Connection
+    }
+    function Start-Scrcpy {
+        param($Arguments, [switch]$Recording, [switch]$PassThru)
+        Check ($script:mainFlow.RefreshPending -or $Recording) 'Wireless connection did not request a refresh before launch'
+        if ($Recording) { $fixture.Recording = $Arguments }
+        else { $fixture.Mirror = $Arguments }
+    }
+    function Update-ProcessLifecycle {}
+    function Resolve-RecordingPath { return @{ Mode='fixed'; Path='C:\recordings\screen.mp4' } }
+
+    $wirelessClick = Get-ClickAction 'btnWirelessHero'
+    $fixture.Connection = @{ Cancelled=$true }
+    & $wirelessClick
+    Check ($script:uiState.SelectedSerial -ceq 'old-usb' -and -not $fixture.Scans -and -not $fixture.Mirror) 'A cancelled switch changed the current device or started mirroring'
+
+    $fixture.Connection = @{ Address=$serial }
+    & $wirelessClick
+    Check ($fixture.Mirror[1] -ceq $serial -and $fixture.Scans -eq 1) 'Successful switch did not launch wirelessly and request one fresh scan'
+    & $fixture.Scan @{ Success=$true; Devices=$devices }
+    Check ($script:uiState.SelectedSerial -ceq $serial -and $script:uiState.PillText -ceq 'Wi-Fi') 'The device card did not switch to Wi-Fi with USB still attached'
+    Check ($settings.lastWirelessAddr -ceq $serial) 'The scan replaced the selected wireless address with the first wireless device'
+
+    & (Get-ClickAction 'btnRecord')
+    Check ($fixture.Recording[1] -ceq $serial -and $fixture.Recording -ccontains '--keep-active') 'The next recording did not use the selected wireless connection'
+}
+
+function Start-WirelessMirror { param($Owner, $Serial) $fixture.WirelessTarget = $Serial }
 foreach ($case in $results) {
     $fixture = @{ Command=$case.Command; QueryErrors=0; NoDevicePrompts=0 }
     & $continueByCable

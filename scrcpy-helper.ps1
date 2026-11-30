@@ -1816,17 +1816,7 @@ function Get-RecordingExtension {
 function Get-RecordingArgs {
     param([string]$Serial, [string]$Path, [bool]$Wireless)
     $a = @('-s', $Serial, '-r', $Path) + @(Get-VideoArgs) + @(Get-AudioArgs)
-    # 保持唤醒要分连接方式：无线用 --keep-active（-w/--stay-awake 只在 USB 插电时生效，无线录制会中途息屏断流）
-    if ($settings.noControl) { $a += '--no-control' }
-    else {
-        if ($settings.stayAwake) { $a += $(if ($Wireless) { '--keep-active' } else { '-w' }) }
-        # scrcpy 会在退出时恢复由本会话关闭的屏幕。同机投屏已请求息屏时，录制沿用屏幕状态。
-        $screenOffSession = $scrcpyProcs | Where-Object {
-            $_.Serial -ceq $Serial -and $_.TurnsScreenOff -and -not (Test-ProcessExited $_.Proc)
-        } | Select-Object -First 1
-        if ($screenOffSession) { $a += '--no-power-on' }
-        elseif ($settings.screenOff) { $a += '--turn-screen-off' }
-    }
+    $a += @(Get-ControlArgs -Wireless:$Wireless -Recording -Serial $Serial)
     if ([int]$settings.recTimeLimit -gt 0) { $a += "--time-limit=$($settings.recTimeLimit)" }
     if ($settings.recBackground) { $a += @('--no-window', '--no-playback') }
     else { $a += @(Get-WindowArgs) }
@@ -1847,17 +1837,29 @@ function Resolve-RecordingPath {
     return [pscustomobject]@{ Mode = 'fixed'; Path = $candidate; Dir = $dir }
 }
 function Get-ControlArgs {
-    param([bool]$Wireless)
+    param([bool]$Wireless, [switch]$Recording, [string]$Serial)
     if ($settings.noControl) { return @('--no-control') }
     $a = @()
-    if ($settings.keyboard)    { $a += "--keyboard=$($settings.keyboard)" }
-    if ($settings.mouse)       { $a += "--mouse=$($settings.mouse)" }
-    if ($settings.gamepad)     { $a += '--gamepad=uhid' }
-    if ($settings.screenOff)   { $a += '--turn-screen-off' }
-    if ($settings.showTouches) { $a += '--show-touches' }
-    if ($settings.stayAwake)   { $a += $(if ($Wireless) { '--keep-active' } else { '-w' }) }
-    if ($settings.powerOffOnClose) { $a += '--power-off-on-close' }
-    return $a
+    $hasWindow = -not ($Recording -and $settings.recBackground)
+    if ($hasWindow) {
+        # AOA 在 Windows 上可能与 ADB 争用 USB 设备，沿用录制原来的默认键鼠模式。
+        if ($settings.keyboard -and (-not $Recording -or $settings.keyboard -ne 'aoa')) { $a += "--keyboard=$($settings.keyboard)" }
+        if ($settings.mouse -and (-not $Recording -or $settings.mouse -ne 'aoa')) { $a += "--mouse=$($settings.mouse)" }
+        if ($settings.gamepad) { $a += '--gamepad=uhid' }
+    }
+    # scrcpy 会在退出时恢复由本会话关闭的屏幕。同机投屏已请求息屏时，录制沿用屏幕状态。
+    $screenOffSession = if ($Recording) {
+        $scrcpyProcs | Where-Object {
+            $_.Serial -ceq $Serial -and $_.TurnsScreenOff -and -not (Test-ProcessExited $_.Proc)
+        } | Select-Object -First 1
+    }
+    if ($screenOffSession) { $a += '--no-power-on' }
+    elseif ($settings.screenOff) { $a += '--turn-screen-off' }
+    if ($hasWindow -and $settings.showTouches) { $a += '--show-touches' }
+    # -w 只在设备插电时生效，无线连接用 --keep-active。
+    if ($settings.stayAwake) { $a += $(if ($Wireless) { '--keep-active' } else { '-w' }) }
+    if (-not $Recording -and $settings.powerOffOnClose) { $a += '--power-off-on-close' }
+    return @($a)
 }
 function Get-WindowArgs {
     $a = @()
@@ -3422,7 +3424,7 @@ function Show-Settings {
     $chkPowerOff = New-Chk '结束投屏后熄灭手机屏幕' $settings.powerOffOnClose 14 176
     $chkTouches = New-Chk '显示触摸点' $settings.showTouches 14 204
     $chkGamepad = New-Chk '启用手柄（把电脑手柄映射到手机）' $settings.gamepad 14 232
-    $tt.SetToolTip($chkTouches, '在画面中标出手指实际触摸手机的位置。')
+    $tt.SetToolTip($chkTouches, '普通投屏和带预览的录制支持「显示触摸点」。只标出手指实际触摸手机的位置。')
     $tt.SetToolTip($cbKb, '中文可以用 Ctrl+V 粘贴。想用手机输入法打字，可选「模拟实体键盘」。投屏时请选前两项。')
     $tt.SetToolTip($cbMouse, '平时选「默认」。使用「模拟实体鼠标」后，按左 Alt 或左 Win 可把鼠标指针切回电脑。投屏时请选前两项。')
     $tt.SetToolTip($chkNoCtrl, '只看画面、禁止鼠标键盘操作手机；保持唤醒、投屏关屏、显示触摸点和关窗息屏暂不生效。开启「只投屏，不允许控制手机」时，独立窗口不可用。')
@@ -4637,7 +4639,7 @@ function Touch-KnownDevice {
 }
 
 function Start-WirelessMirror {
-    param($Owner, [string]$Serial)
+    param($Owner, [string]$Serial, [scriptblock]$OnConnected)
     if (-not (Test-Wireless $Serial)) {
         $connection = Wait-UiTask -Owner $Owner -StatusText '正在将手机切换到无线连接…' -Functions @(
             'Invoke-UsbWirelessConnection','Invoke-ConnectDevices','Test-CommandSuccess','Get-CommandDetail','Get-AdbDeviceState'
@@ -4655,10 +4657,11 @@ function Start-WirelessMirror {
             $usbName = Get-FriendlyName $Serial -CachedOnly
             if ($usbName -ne $Serial) { $name = $usbName }
         }
-        if ($settings.lastWirelessAddr -ne $address) { $settings.lastWirelessAddr = $address; Save-Settings }
         Touch-KnownDevice $address $name
         $Serial = $address
     }
+    if ($settings.lastWirelessAddr -ne $Serial) { $settings.lastWirelessAddr = $Serial; Save-Settings }
+    if ($OnConnected) { & $OnConnected $Serial }
     # 进程登记和设备管理共用 adb devices 中已确认的无线序列号。
     Start-Scrcpy (@('-s', $Serial) + (Get-MirrorArgs -Wireless:$true))
 }
@@ -4907,15 +4910,17 @@ function Show-DeviceManager {
     $btnIp       = New-SecondaryBtn '+ 输入 IP 连接…' 16  356 156 36
     $btnRefresh2 = New-SecondaryBtn '刷新'            348 356 88  36
     $btnDone     = New-PrimaryBtn   '完成'            444 356 92  36 10
-    $tt.SetToolTip($btnConnect, '连接选中的已记住设备。连好后点「投屏」打开窗口。')
-    $tt.SetToolTip($btnCast, '为选中的已连设备开一个镜像窗口。')
-    $tt.SetToolTip($btnStop, '停止所选设备的投屏、录屏（含后台录制）和摄像头。')
-    $tt.SetToolTip($btnAll, '给每台已连接、还没开窗的设备各开一个窗口。')
-    $tt.SetToolTip($btnDefault, '这台设备在功能的候选列表中时优先使用。再点一次取消默认。')
-    $tt.SetToolTip($btnDisc, '断开这台的无线连接，并先关掉它的投屏窗口（其它设备不受影响）。它仍留在「已记住」里。要让助手跳过这台设备的自动连接，请用「不自动连」。USB 设备请直接拔数据线。')
-    $tt.SetToolTip($btnRename, '起个好认的名字，窗口标题和设备列表都会用。')
-    $tt.SetToolTip($btnForget, '从「已记住」里去掉，这台设备的自定义名字和「默认设备」标记也一并清掉；以后连上会重新记住。设备还连着时点不动——要先「断开」（或拔掉数据线），否则它会立刻被重新记住。')
-    $tt.SetToolTip($btnAuto, '开启「不自动连」后，助手会跳过这台手机。已经配对的手机仍可能自己连上。要取消配对，请在手机的「无线调试」里忘记这台电脑。')
+    $dlgTip = New-Object System.Windows.Forms.ToolTip
+    $dlgTip.AutoPopDelay = 12000
+    $dlgTip.SetToolTip($btnConnect, '连接选中的已记住设备。连好后点「投屏」打开窗口。')
+    $dlgTip.SetToolTip($btnCast, '为选中的已连设备开一个镜像窗口。')
+    $dlgTip.SetToolTip($btnStop, '停止所选设备的投屏、录屏（含后台录制）和摄像头。')
+    $dlgTip.SetToolTip($btnAll, '给每台已连接、还没开窗的设备各开一个窗口。')
+    $dlgTip.SetToolTip($btnDefault, '这台设备在功能的候选列表中时优先使用。再点一次取消默认。')
+    $dlgTip.SetToolTip($btnDisc, '断开这台的无线连接，并先关掉它的投屏窗口（其它设备不受影响）。它仍留在「已记住」里。要让助手跳过这台设备的自动连接，请用「不自动连」。USB 设备请直接拔数据线。')
+    $dlgTip.SetToolTip($btnRename, '起个好认的名字，窗口标题和设备列表都会用。')
+    $dlgTip.SetToolTip($btnForget, '从「已记住」里去掉，这台设备的自定义名字和「默认设备」标记也一并清掉；以后连上会重新记住。设备还连着时点不动——要先「断开」（或拔掉数据线），否则它会立刻被重新记住。')
+    $dlgTip.SetToolTip($btnAuto, '开启「不自动连」后，助手会跳过这台手机。已经配对的手机仍可能自己连上。要取消配对，请在手机的「无线调试」里忘记这台电脑。')
 
     # refresh 把「已连接设备」「正在投屏的序列号」算一次塞进 $state；updateButtons 只读它，不再每次点都跑 adb
     $state = @{ Active = @(); Connected = @(); SnapshotReady=$false }
@@ -5118,8 +5123,10 @@ function Show-DeviceManager {
         $btnIp, $btnRefresh2, $btnDone))
     $dlg.AcceptButton = $btnDone
     $dlg.CancelButton = $btnDone   # Esc=完成（关闭）
-    & $refresh
-    [void]$dlg.ShowDialog($owner)
+    try {
+        & $refresh
+        [void]$dlg.ShowDialog($owner)
+    } finally { $dlgTip.Dispose() }
 }
 
 # ---------------- 文件管理：基于 adb shell 的可视化文件管理器 ----------------
@@ -7282,7 +7289,7 @@ try {
     $tt.SetToolTip($btnCastHero, '直接投屏当前选中的手机。')
     $tt.SetToolTip($btnWirelessHero, '有线设备可一键切到无线；未连接时支持配对码或输入 IP 连接。')
     $tt.SetToolTip($btnCamera, '在电脑窗口显示手机摄像头画面（Android 12+）。供会议软件使用时，请用 OBS 捕获窗口并启动虚拟摄像头。')
-    $tt.SetToolTip($btnRecord, '把手机屏幕录制成视频文件（可边投边录或后台静默录）。')
+    $tt.SetToolTip($btnRecord, '把手机屏幕录制成视频文件（可边投边录或后台静默录）。带预览的录制支持「显示触摸点」、默认或模拟实体键鼠模式，以及手柄。')
     $tt.SetToolTip($btnNd, '在电脑上单开一块屏运行某个 App，不影响手机（需 Android 11+）。')
     $tt.SetToolTip($btnShortcuts, 'scrcpy 常用快捷键速查（全屏、息屏、旋转、复制粘贴、拖文件装 APK 等）。')
     $tt.SetToolTip($btnSettings, '画质、声音、控制、窗口、独立窗口、录制等都可在这里自定义。')
@@ -7413,7 +7420,7 @@ try {
                 $btnRecord.CardData.Glyph = 'record'
                 $btnRecord.CardData.Accent = $false
                 $btnRecord.Text = '录制屏幕'
-                $tt.SetToolTip($btnRecord, '把手机屏幕录制成视频文件（可边投边录或后台静默录）。')
+                $tt.SetToolTip($btnRecord, '把手机屏幕录制成视频文件（可边投边录或后台静默录）。带预览的录制支持「显示触摸点」、默认或模拟实体键鼠模式，以及手柄。')
             }
             $btnRecord.Invalidate()
         }
@@ -7587,7 +7594,8 @@ try {
         if ($devs.Count -gt 0) {
             $w = $devs | Where-Object { Test-Wireless $_ } | Select-Object -First 1
             if ($w) {
-                if ($settings.lastWirelessAddr -ne $w) { $settings.lastWirelessAddr = $w; Save-Settings }
+                # 多台无线设备在线时保留已记下的连接目标，不让列表顺序覆盖刚选的地址。
+                if ($devs -notcontains $settings.lastWirelessAddr) { $settings.lastWirelessAddr = $w; Save-Settings }
                 Add-KnownDevice $w (Get-FriendlyName $w -CachedOnly)   # 任何方式连上的无线设备都自动记住，供「设备管理」重连
             }
             $isDefault = $settings.defaultDevice -and ($devs -contains $settings.defaultDevice)
@@ -7761,26 +7769,18 @@ try {
         $devMenu.Show($btnDevName, 0, $btnDevName.Height)
     })
 
+    $selectWirelessDevice = {
+        param([string]$Serial)
+        $script:uiState.SelectedSerial = $Serial
+        & $updateStatus
+    }
     $btnGuidePair.Add_Click({ Invoke-MainFlow ({
         $addr = Show-WirelessPair $form
-        if ($addr) {
-            if ($settings.lastWirelessAddr -ne $addr) { $settings.lastWirelessAddr = $addr; Save-Settings }
-            Touch-KnownDevice $addr (Get-FriendlyName $addr -CachedOnly)
-            $script:uiState.SelectedSerial = $addr
-            & $updateStatus
-            Start-Scrcpy (@('-s', $addr) + (Get-MirrorArgs -Wireless:$true))
-            & $syncLiveSession
-        }
+        if ($addr) { Start-WirelessMirror $form $addr -OnConnected $selectWirelessDevice }
     }) })
     $btnGuideIp.Add_Click({ Invoke-MainFlow ({
         $addr = Connect-ByIp $form
-        if ($addr) {
-            if ($settings.lastWirelessAddr -ne $addr) { $settings.lastWirelessAddr = $addr; Save-Settings }
-            $script:uiState.SelectedSerial = $addr
-            & $updateStatus
-            Start-Scrcpy (@('-s', $addr) + (Get-MirrorArgs -Wireless:$true))
-            & $syncLiveSession
-        }
+        if ($addr) { Start-WirelessMirror $form $addr -OnConnected $selectWirelessDevice }
     }) })
     $btnGuideHelp.Add_Click({ Invoke-MainFlow ({
         [void](Show-ResultDialog $form '如何开启 USB 调试' '三步开启调试权限' "1. 打开手机「设置 > 关于手机」，连续点击 7 次「版本号」开启开发者模式。`n2. 返回「设置 > 开发者选项」，打开「USB 调试」。`n3. 用支持数据传输的 USB 线连接电脑，并在手机弹窗点击「允许 USB 调试」。`n`n完整说明见同目录「使用说明.txt」第一节。" '' @('ok'))
@@ -7972,13 +7972,12 @@ try {
         $sel = $script:uiState.SelectedSerial
         $selIsUsb = ($sel -and ($usb -contains $sel))
         if ($selIsUsb) {
-            Start-WirelessMirror $form $sel
-            & $syncLiveSession
+            Start-WirelessMirror $form $sel -OnConnected $selectWirelessDevice
             return
         }
         if ($devs.Count -gt 0 -and $usb.Count -ge 1 -and $devs.Count -eq $usb.Count) {
             $t = if ($usb.Count -eq 1) { $usb[0] } else { Select-Device $form $usb }
-            if ($t) { Start-WirelessMirror $form $t; & $syncLiveSession }
+            if ($t) { Start-WirelessMirror $form $t -OnConnected $selectWirelessDevice }
             return
         }
         # 没有 USB 设备（或已连无线想配对新设备）：三条路——插线切无线 / 配对码 / 输入 IP 直连
@@ -8014,32 +8013,22 @@ try {
             }
             if ($wantIp) {
                 $addr = Connect-ByIp $form
-                if ($addr) {
-                    if ($settings.lastWirelessAddr -ne $addr) { $settings.lastWirelessAddr = $addr; Save-Settings }
-                    Start-Scrcpy (@('-s', $addr) + (Get-MirrorArgs -Wireless:$true))
-                }
+                if ($addr) { Start-WirelessMirror $form $addr -OnConnected $selectWirelessDevice }
                 return
             }
             $usb = @($devs | Where-Object { -not (Test-Wireless $_) })
             $t = if ($usb.Count -eq 1) { $usb[0] }
                  elseif ($devs.Count -eq 1) { $devs[0] }
                  else { Select-Device $form $devs '无线投屏 · 选择设备' }
-            if ($t) { Start-WirelessMirror $form $t }
+            if ($t) { Start-WirelessMirror $form $t -OnConnected $selectWirelessDevice }
         }
         elseif ($pick.Tag -eq 'pair') {
             $addr = Show-WirelessPair $form
-            if ($addr) {
-                if ($settings.lastWirelessAddr -ne $addr) { $settings.lastWirelessAddr = $addr; Save-Settings }
-                Touch-KnownDevice $addr (Get-FriendlyName $addr -CachedOnly)
-                Start-Scrcpy (@('-s', $addr) + (Get-MirrorArgs -Wireless:$true))
-            }
+            if ($addr) { Start-WirelessMirror $form $addr -OnConnected $selectWirelessDevice }
         }
         elseif ($pick.Tag -eq 'ip') {
             $addr = Connect-ByIp $form
-            if ($addr) {
-                if ($settings.lastWirelessAddr -ne $addr) { $settings.lastWirelessAddr = $addr; Save-Settings }
-                Start-Scrcpy (@('-s', $addr) + (Get-MirrorArgs -Wireless:$true))
-            }
+            if ($addr) { Start-WirelessMirror $form $addr -OnConnected $selectWirelessDevice }
         }
     }) })
 
@@ -8052,6 +8041,8 @@ try {
         if ($null -eq $camSizes) { return }
         $form.Cursor = [System.Windows.Forms.Cursors]::Default
         $dlg = New-Dialog '手机当摄像头' 316 454 $form
+        $dlgTip = New-Object System.Windows.Forms.ToolTip
+        $dlgTip.AutoPopDelay = 12000
         $camState = @{
             Facing = $(if ($settings.camFacing -eq 'front') { 'front' } else { 'back' })
             Orient = $(if ($settings.camOrientation -eq 'port') { 'port' } else { 'land' })
@@ -8066,7 +8057,7 @@ try {
             $camState.Orient = [string]$val
         }.GetNewClosure())
         $chkRotate180 = New-Chk '旋转 180°（手机倒置时修正）' $settings.camRotate180 12 69
-        $tt.SetToolTip($chkRotate180, '手机倒置时勾选，在横屏或竖屏基础上再旋转 180°，不是左右镜像。点「开始预览」后记住。')
+        $dlgTip.SetToolTip($chkRotate180, '手机倒置时勾选，在横屏或竖屏基础上再旋转 180°，不是左右镜像。点「开始预览」后记住。')
         $cardOrient.Controls.AddRange(@($lOrient, $segOrient, $chkRotate180))
 
         $cardParam = New-Object System.Windows.Forms.Panel
@@ -8074,7 +8065,7 @@ try {
         Set-CardStyle $cardParam 10 $cWhite $cLine
         $lblRes = New-Lbl '分辨率' 12 14; $lblRes.ForeColor = $cText2; $lblRes.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
         $cbRes = New-Combo @('自动') @('auto') 'auto' 82 11 190
-        $tt.SetToolTip($cbRes, '前置和后置各使用手机报告的第一颗镜头。分辨率和变焦范围随所选镜头变化。')
+        $dlgTip.SetToolTip($cbRes, '前置和后置各使用手机报告的第一颗镜头。分辨率和变焦范围随所选镜头变化。')
         $lblZoom = New-Lbl '初始倍率' 12 48; $lblZoom.ForeColor = $cText2; $lblZoom.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
         $nudZoom = New-Object System.Windows.Forms.NumericUpDown
         $nudZoom.DecimalPlaces = 1; $nudZoom.Increment = [decimal]0.1
@@ -8151,7 +8142,8 @@ try {
         $dlg.Controls.AddRange(@($cardCam, $cardOrient, $cardParam, $cardOpt, $btnGo))
         $dlg.AcceptButton = $btnGo
         New-EscCancel $dlg
-        if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
+        $dialogResult = try { $dlg.ShowDialog($form) } finally { $dlgTip.Dispose() }
+        if ($dialogResult -eq [System.Windows.Forms.DialogResult]::OK) {
             $selVal = [string]$cbRes.Vals[$cbRes.SelectedIndex]
             $facing = $camState.Facing
             $isPort = ($camState.Orient -eq 'port')
