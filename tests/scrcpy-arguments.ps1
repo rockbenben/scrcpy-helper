@@ -322,7 +322,12 @@ $nativeMembers = $winBlock.Find({ param($node)
 }, $true).Value
 $dragStubs = @{
     GetWindowThreadProcessId = 'public static uint GetWindowThreadProcessId(System.IntPtr h, out uint pid) { pid = TestProcess; return pid == 0 ? 0u : 1u; }'
-    GetAsyncKeyState = 'private static short GetAsyncKeyState(int key) { return key == VK_LMENU && TestLeftAlt ? short.MinValue : (short)0; }'
+    GetAsyncKeyState = 'private static short GetAsyncKeyState(int key) {
+        if (key == VK_LMENU && TestLeftAlt) return short.MinValue;
+        if (key == VK_CONTROL && TestCtrl) return short.MinValue;
+        if (key == VK_SHIFT && TestShift) return short.MinValue;
+        return 0;
+    }'
     WindowFromPhysicalPoint = 'private static System.IntPtr WindowFromPhysicalPoint(Point point) { return TestWindow; }'
     GetForegroundWindow = 'public static System.IntPtr GetForegroundWindow() { return TestWindow; }'
     GetWindowInfo = 'private static bool GetWindowInfo(System.IntPtr h, ref WindowInfo info) {
@@ -349,7 +354,7 @@ $nativeMembers += @'
 
 private static readonly System.IntPtr TestWindow = new System.IntPtr(456);
 public static uint TestProcess = 123;
-public static bool TestLeftAlt = true;
+public static bool TestLeftAlt = true, TestCtrl = false, TestShift = false;
 public static int TestMoveCount, TestX, TestY;
 public static void RegisterTestWindow() { moveWindows[TestWindow] = TestProcess; }
 public static bool SendMouseEvent(int message, int x, int y) {
@@ -389,6 +394,16 @@ foreach ($otherProcess in @(0, 789)) {
     [void][NativeTest.BorderlessDrag]::SendMouseEvent($mouseMove, 140, 160)
     Check ([NativeTest.BorderlessDrag]::TestMoveCount -eq 1) 'Drag moved a window after its process disappeared or changed'
     Check (-not [NativeTest.BorderlessDrag]::SendMouseEvent($leftUp, 140, 160)) 'An invalid target left the drag active'
+}
+
+[NativeTest.BorderlessDrag]::TestProcess = 123
+[NativeTest.BorderlessDrag]::TestLeftAlt = $true
+foreach ($mod in @('TestCtrl', 'TestShift')) {
+    [NativeTest.BorderlessDrag]::$mod = $true
+    Check (-not [NativeTest.BorderlessDrag]::SendMouseEvent($leftDown, 110, 120)) "$mod + Left Alt + left button unexpectedly started a drag"
+    [void][NativeTest.BorderlessDrag]::SendMouseEvent($mouseMove, 140, 160)
+    Check ([NativeTest.BorderlessDrag]::TestMoveCount -eq 1) "$mod + Left Alt moved the window"
+    [NativeTest.BorderlessDrag]::$mod = $false
 }
 
 'PASS scrcpy command-line argument regression on PowerShell ' + $PSVersionTable.PSVersion

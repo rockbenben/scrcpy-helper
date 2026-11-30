@@ -6,7 +6,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
 if ($errors.Count) { throw ($errors.Message -join "`n") }
 foreach ($name in @('Start-DeviceScan','Start-UiTask','Complete-MainFlow','Reconnect-LastAsync','Wait-DeviceScan','Invoke-DeviceScan',
         'Test-Wireless','Test-TcpAddress','Test-MdnsSerial','Get-DeviceConnectionGroups','Get-DeviceMirrorTargets',
-        'Select-CurrentDeviceConnection','Update-FmDeviceList','Update-FmButtons',
+        'Select-CurrentDeviceConnection','Remove-PreferredDeviceConnection','Update-FmDeviceList','Update-FmButtons',
         'Start-WirelessMirror','Resolve-Target','Get-RecordingExtension','Get-RecordingArgs','Get-MirrorArgs',
         'Get-VideoArgs','Get-DisplayCompatibilityArgs','Get-HwDecArgs','Get-AudioArgs','Get-ControlArgs','Get-WindowArgs')) {
     $definition = $ast.Find({ param($node)
@@ -492,6 +492,108 @@ foreach ($case in $results) {
         $usb='PHONE-ONE'; 'phone-two-usb'='PHONE-ONE'; $wifi='PHONE-ONE'
     })
     Check ($ambiguous.Count -eq 3) 'A duplicated hardware serial on multiple USB devices grouped an ambiguous wireless connection'
+}
+
+& {
+    $resClick = Get-ClickAction 'btnCapRes'
+    $resMenu = [pscustomobject]@{ Items=[Collections.ArrayList]::new() }
+    $resMenu | Add-Member ScriptMethod Show {}
+    $btnCapRes = @{}
+    $settings = @{ maxSize=0 }
+    $syncCapsules = { $fixture.Synced = $settings.maxSize }
+    $script:mainFlow = @{ Busy=$false }
+    $fixture = @{ Hint='' }
+    $script:showTempHint = { param($Text) $fixture.Hint = $Text }
+    function Save-Settings { $fixture.Saved = $true }
+    & $resClick
+    $item1280 = $resMenu.Items | Where-Object { $_.Text -like '*1280*' } | Select-Object -First 1
+    Check ($null -ne $item1280) 'Resolution menu did not include 1280 px option'
+    $item1280.PerformClick()
+    Check ($settings.maxSize -eq 1280 -and $fixture.Synced -eq 1280 -and $fixture.Saved) 'Resolution menu click did not save and sync maxSize'
+    Check ($fixture.Hint -like '*1280 px*') 'Resolution menu click did not show the temporary hint'
+}
+
+& {
+    $menuClick = Get-ClickAction 'btnDevName'
+    $devMenu = [pscustomobject]@{ Items=[Collections.ArrayList]::new() }
+    $devMenu | Add-Member ScriptMethod Show {}
+    $btnDevName = @{}
+    $openDevices = {}
+    $settings = @{ defaultDevice='' }
+    $script:uiState = @{ OnlineDevices=@('192.0.2.10:5555', '192.0.2.20:5555', 'usb-unique'); SelectedSerial='192.0.2.10:5555' }
+    function Get-FriendlyName {
+        param($Serial, [switch]$CachedOnly)
+        if ($Serial -eq 'usb-unique') { return 'Other phone' }
+        return 'Shared phone'
+    }
+    & $menuClick
+    Check ($devMenu.Items[0].Text.EndsWith(' · 192.0.2.10:5555') -and $devMenu.Items[1].Text.EndsWith(' · 192.0.2.20:5555')) 'Duplicate device menu items were not disambiguated by serial'
+    Check (-not $devMenu.Items[2].Text.Contains('usb-unique')) 'Unique device menu item needlessly included its serial'
+}
+
+& {
+    $friendlyDef = $ast.Find({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Get-FriendlyName'
+    }, $true)
+    . ([scriptblock]::Create($friendlyDef.Extent.Text))
+    $wifi = '192.0.2.20:5555'
+    $usb = 'phone-one-usb'
+    $script:deviceNames = [ordered]@{}
+    $script:knownDevices = [ordered]@{ $wifi = $wifi }
+    $script:devInfo = @{
+        $wifi = @{ Ver=14; Text='Android 14 · Pixel 8' }
+        $usb  = @{ Ver=14; Text='Android 14 · Pixel 8' }
+    }
+    Check ((Get-FriendlyName $wifi -CachedOnly) -ceq 'Pixel 8') 'Get-FriendlyName did not fall back to model when knownDevices held raw address'
+
+    $renderDevices = Get-Action $deviceManager 'renderDevices'
+    $updateButtons = Get-Action $deviceManager 'updateButtons'
+    $grpConn = [System.Windows.Forms.ListViewGroup]::new('Connected')
+    $grpKnown = [System.Windows.Forms.ListViewGroup]::new('Known')
+    $lv = [pscustomobject]@{ Items=[Collections.ArrayList]::new(); SelectedItems=@() }
+    $lv | Add-Member ScriptMethod BeginUpdate {}
+    $lv | Add-Member ScriptMethod EndUpdate {}
+    $capNoDev = @{}
+    $noDeviceHint = 'empty device list'
+    $groupTip = 'Expand connections'
+    foreach ($name in @('btnConnect','btnCast','btnStop','btnAll','btnDisc','btnDefault','btnRename','btnForget','btnAuto')) {
+        Set-Variable -Name $name -Value @{ Enabled=$false; Text='' }
+    }
+    function Get-ActiveSerials { @() }
+    function Test-AutoConnectExcluded { return $false }
+    $settings = @{ defaultDevice=$wifi }
+    $script:knownDevices = [ordered]@{}
+    $script:devInfo[$wifi] = @{}
+    $state = @{
+        Active=@()
+        Groups=@(@{ Key='phone:PHONE-ONE'; Connections=@($wifi, $usb) })
+        Expanded=[Collections.Generic.Dictionary[string,bool]]::new([StringComparer]::Ordinal)
+        SnapshotReady=$true
+        Rebuilding=$false
+    }
+    & $renderDevices
+    Check ($lv.Items[0].Text.Contains('Pixel 8') -and $lv.Items[0].Text.EndsWith('★默认')) 'Collapsed group row did not show model name or default marker'
+    Check ($lv.Items[0].SubItems[1].Text -ceq '2 条连接') 'Collapsed group row did not show connection count'
+
+    $state.SnapshotReady = $false
+    & $renderDevices
+    Check ($lv.Items[0].ForeColor -eq $cMuted -and $capNoDev.Visible -and $capNoDev.Text.Contains('连接状态待确认')) 'Degraded renderDevices did not dim rows or keep pending-status hint'
+
+    $state.SnapshotReady = $true
+    $state.Groups = @()
+    & $renderDevices
+    Check ($lv.Items.Count -eq 1 -and $lv.Items[0].ForeColor -eq $cMuted) 'Empty device list row did not use muted color'
+
+    $script:uiState = @{ SelectedSerial=$wifi; PreferredSerials=@($wifi, $usb) }
+    Remove-PreferredDeviceConnection $wifi
+    Check (($script:uiState.PreferredSerials -join '|') -ceq $usb) 'Remove-PreferredDeviceConnection did not remove only the specified serial'
+
+    $fixture = @{
+        Command=@{ Stdout="${header}$wifi`tdevice`r`n$usb`tdevice`r`n" }
+        Identities=@{ $wifi=@{ Cancelled=$true }; $usb=@{ Stdout='PHONE-ONE' } }
+    }
+    $scan = Invoke-DeviceScan -AdbPath $adb -Candidates @() -ConnectAlways $false -InfoCache $script:devInfo -Control @{ Cancelled=$false } -IncludeIdentity $true
+    Check ($scan.Cancelled -and -not $scan.Success) 'Cancelled identity probe did not mark scan as cancelled'
 }
 
 'PASS device query status regression on PowerShell ' + $PSVersionTable.PSVersion

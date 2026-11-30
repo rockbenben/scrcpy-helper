@@ -381,8 +381,10 @@ private static System.IntPtr HandleMoveGesture(int code, System.IntPtr message, 
             var target = WindowFromPhysicalPoint(point);
             uint process = GetTrackedWindowProcess(target);
             var info = new WindowInfo { Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(WindowInfo)) };
-            // 每次开始拖动都核验左 Alt，避免漏掉松键后劫持普通触摸。
-            if (process != 0 && GetAsyncKeyState(VK_LMENU) < 0 && GetWindowInfo(target, ref info) &&
+            // 每次开始拖动都核验左 Alt，避免漏掉松键后劫持普通触摸，同时排除 Ctrl/Shift 组合键。
+            if (process != 0 && GetAsyncKeyState(VK_LMENU) < 0 &&
+                GetAsyncKeyState(VK_CONTROL) >= 0 && GetAsyncKeyState(VK_SHIFT) >= 0 &&
+                GetWindowInfo(target, ref info) &&
                 (info.Style & WS_THICKFRAME) != 0 && (info.Style & (WS_CAPTION | WS_MINIMIZE | WS_MAXIMIZE)) == 0 &&
                 point.X >= info.Client.Left && point.X < info.Client.Right &&
                 point.Y >= info.Client.Top && point.Y < info.Client.Bottom) {
@@ -585,9 +587,11 @@ function Invoke-DeviceScan {
     if ($IncludeIdentity -and $scan.Devices.Count -gt 1) {
         # IP 可能重新分配给另一台手机，每次使用当前连接读出的序列号。
         foreach ($serial in $scan.Devices) {
-            if ($Control.Cancelled -or $clock.ElapsedMilliseconds -ge $BudgetMs) { break }
+            if ($Control.Cancelled) { $scan.Cancelled = $true; $scan.Success = $false; return $scan }
+            if ($clock.ElapsedMilliseconds -ge $BudgetMs) { break }
             $r = Run-Adb @('-s',$serial,'shell','getprop','ro.serialno') 1500
-            if (-not $r.Started -or $r.ExitCode -ne 0 -or $r.TimedOut -or $r.Cancelled) { continue }
+            if ($r.Cancelled -or $Control.Cancelled) { $scan.Cancelled = $true; $scan.Success = $false; return $scan }
+            if (-not $r.Started -or $r.ExitCode -ne 0 -or $r.TimedOut) { continue }
             $id = ([string]$r.Stdout).Trim()
             if ($id -match '^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$' -and
                 $id -notmatch '^(unknown|none|null|default|0123456789(?:abcdef)?|1234567890|(.)\2+)$') {
@@ -596,10 +600,13 @@ function Invoke-DeviceScan {
         }
     }
     foreach ($serial in $scan.Devices) {
-        if ($Control.Cancelled -or $clock.ElapsedMilliseconds -ge $BudgetMs) { break }
+        if ($Control.Cancelled) { $scan.Cancelled = $true; $scan.Success = $false; return $scan }
+        if ($clock.ElapsedMilliseconds -ge $BudgetMs) { break }
         if ($InfoCache.ContainsKey($serial)) { $scan.Info[$serial] = $InfoCache[$serial]; continue }
         $v = Run-Adb @('-s',$serial,'shell','getprop','ro.build.version.release') 1500
+        if ($v.Cancelled -or $Control.Cancelled) { $scan.Cancelled = $true; $scan.Success = $false; return $scan }
         $m = Run-Adb @('-s',$serial,'shell','getprop','ro.product.model') 1500
+        if ($m.Cancelled -or $Control.Cancelled) { $scan.Cancelled = $true; $scan.Success = $false; return $scan }
         $version = 0; $text = ''
         if ($v.ExitCode -eq 0 -and -not $v.TimedOut -and $v.Stdout.Trim() -match '^(\d+)') {
             $version = [int]$matches[1]; $text = "Android $($v.Stdout.Trim())"
@@ -2651,6 +2658,12 @@ function Select-CurrentDeviceConnection {
     $script:uiState.PreferredSerials = @($Serial) + @($script:uiState.PreferredSerials | Where-Object { $_ -and $_ -ne $Serial })
 }
 
+function Remove-PreferredDeviceConnection {
+    param([string]$Serial)
+    if (-not $Serial -or -not $script:uiState -or -not $script:uiState.ContainsKey('PreferredSerials')) { return }
+    $script:uiState.PreferredSerials = @($script:uiState.PreferredSerials | Where-Object { $_ -and $_ -ne $Serial })
+}
+
 function Get-DeviceMirrorTargets {
     param($Groups, [string[]]$Active)
     foreach ($group in $Groups) {
@@ -3531,8 +3544,20 @@ function Show-Settings {
     $cbACodec = New-Combo @('默认（Opus）', 'AAC（兼容）', 'FLAC（无损）', '原始 PCM') @('', 'aac', 'flac', 'raw') $settings.audioCodec 110 111 230
     # 主开关在「常用」类里也有一个：两处勾选框同时存在，状态必须互相同步，否则保存时后读的会把先改的抹掉
     $chkAudio2 = New-Chk '把手机声音也传到电脑' $settings.audioOn 14 18
-    $chkAudio2.Add_CheckedChanged({ $chkAudio.Checked = $chkAudio2.Checked }.GetNewClosure())
-    $chkAudio.Add_CheckedChanged({ $chkAudio2.Checked = $chkAudio.Checked }.GetNewClosure())
+    $syncAudioEnabled = {
+        $enabled = $chkAudio2.Checked
+        $cbASrc.Enabled = $enabled
+        $cbACodec.Enabled = $enabled
+    }.GetNewClosure()
+    $chkAudio2.Add_CheckedChanged({
+        if ($chkAudio.Checked -ne $chkAudio2.Checked) { $chkAudio.Checked = $chkAudio2.Checked }
+        & $syncAudioEnabled
+    }.GetNewClosure())
+    $chkAudio.Add_CheckedChanged({
+        if ($chkAudio2.Checked -ne $chkAudio.Checked) { $chkAudio2.Checked = $chkAudio.Checked }
+        & $syncAudioEnabled
+    }.GetNewClosure())
+    & $syncAudioEnabled
     $lblAudioTip = New-Caption '需 Android 11+。Android 11 请先解锁手机再开始。' 14 46
     $tt.SetToolTip($cbASrc, '想听手机里正在播放的内容，选第一项，声音会改从电脑播放。想收周围的声音，选「手机麦克风」。')
     $tt.SetToolTip($cbACodec, '默认使用 Opus。若录屏文件在播放器里没有声音，可选 AAC 后重新录制。选原始 PCM 时录屏使用 mkv。')
@@ -4783,8 +4808,9 @@ function Show-Shortcuts {
 function Get-FriendlyName {
     param($serial, [switch]$CachedOnly)
     if (-not $serial) { return '' }
-    if ($script:deviceNames.Contains($serial))  { return $script:deviceNames[$serial] }   # 用户自定义名优先
-    if ($script:knownDevices.Contains($serial)) { return $script:knownDevices[$serial] }
+    if ($script:deviceNames.Contains($serial)) { return $script:deviceNames[$serial] }   # 用户自定义名优先
+    $knownName = if ($script:knownDevices.Contains($serial)) { [string]$script:knownDevices[$serial] } else { '' }
+    if ($knownName -and $knownName -ne $serial) { return $knownName }
     $info = Get-DevInfo $serial -CachedOnly:$CachedOnly
     if ($info.Text) { return ($info.Text -split ' · ')[-1] }   # 取「Android 13 · Pixel 6」里的型号
     return $serial
@@ -5088,8 +5114,8 @@ function Show-DeviceManager {
     $dlgTip = New-Object System.Windows.Forms.ToolTip
     $dlgTip.AutoPopDelay = 12000
     $dlgTip.SetToolTip($btnConnect, '连接选中的已记住设备。连好后点「投屏」打开窗口。')
-    $dlgTip.SetToolTip($btnCast, '为选中的已连设备开一个镜像窗口。')
-    $dlgTip.SetToolTip($btnStop, '停止所选设备的投屏、录屏（含后台录制）和摄像头。')
+    $dlgTip.SetToolTip($btnCast, '为选中的已连连接开一个镜像窗口。')
+    $dlgTip.SetToolTip($btnStop, '停止所选连接的投屏、录屏（含后台录制）和摄像头。')
     $groupTip = '同一台手机的连接合在一行，点击展开后可单独选择。'
     $dlgTip.SetToolTip($btnAll, '「全部投屏」每台手机只开一个窗口，优先使用已选连接，其次用 USB，已经在投的手机会跳过。')
     $dlgTip.SetToolTip($btnDefault, '这台设备在功能的候选列表中时优先使用。再点一次取消默认。')
@@ -5145,12 +5171,17 @@ function Show-DeviceManager {
                     $expanded = $state.Expanded.ContainsKey($group.Key)
                     $arrow = if ($expanded) { '▾' } else { '▸' }
                     $named = $group.Connections | Where-Object { $script:deviceNames[$_] } | Select-Object -First 1
-                    $groupName = Get-FriendlyName $(if ($named) { $named } else { $group.Connections[0] }) -CachedOnly
-                    $parent = New-Object System.Windows.Forms.ListViewItem("$arrow  $groupName")
+                    $resolved = if ($named) { $named } else {
+                        $m = $group.Connections | Where-Object { (Get-FriendlyName $_ -CachedOnly) -ne $_ } | Select-Object -First 1
+                        if ($m) { $m } else { $group.Connections[0] }
+                    }
+                    $groupName = Get-FriendlyName $resolved -CachedOnly
+                    $defaultMark = if (-not $expanded -and $settings.defaultDevice -and ($group.Connections -contains $settings.defaultDevice)) { '  ★默认' } else { '' }
+                    $parent = New-Object System.Windows.Forms.ListViewItem("$arrow  $groupName$defaultMark")
                     $parent.Group = $grpConn; $parent.ForeColor = $cGreen
                     $parent.Tag = @{ GroupKey = $group.Key }
                     $parent.ToolTipText = $groupTip
-                    [void]$parent.SubItems.Add('')
+                    [void]$parent.SubItems.Add("$($group.Connections.Count) 条连接")
                     $connectionStatus = foreach ($wireless in @($false, $true)) {
                         $members = @($group.Connections | Where-Object { (Test-Wireless $_) -eq $wireless })
                         if (-not $members.Count) { continue }
@@ -5178,6 +5209,7 @@ function Show-DeviceManager {
                     if ($state.Active -contains $s) { $typ += '  ▶ 投屏中' }
                     if (Test-AutoConnectExcluded $s) { $typ += '  ⊘ 不自动连' }
                     [void]$it.SubItems.Add($typ)
+                    $it.ToolTipText = "$s · $typ"
                     $it.Tag = @{ Serial = $s; Connected = $true; Wireless = $wl }
                     [void]$lv.Items.Add($it)
                 }
@@ -5189,16 +5221,24 @@ function Show-DeviceManager {
                 [void]$it.SubItems.Add($addr)
                 $typ2 = '无线 · 未连接'; if (Test-AutoConnectExcluded $addr) { $typ2 += '  ⊘ 不自动连' }
                 [void]$it.SubItems.Add($typ2)
+                $it.ToolTipText = "$addr · $typ2"
                 $it.Tag = @{ Serial = $addr; Connected = $false; Wireless = $true }
                 [void]$lv.Items.Add($it)
             }
             if ($lv.Items.Count -eq 0) {
                 $empty = New-Object System.Windows.Forms.ListViewItem('（还没有设备）')
                 $empty.Group = $grpConn   # 不挂组会冒出英文组头 Default
+                $empty.ForeColor = $cMuted
                 [void]$lv.Items.Add($empty)
             }
-            $capNoDev.Text = $noDeviceHint
-            $capNoDev.Visible = ($lv.Items.Count -eq 1 -and -not $lv.Items[0].Tag)
+            if (-not $state.SnapshotReady) {
+                foreach ($it in $lv.Items) { $it.ForeColor = $cMuted }
+                $capNoDev.Text = '连接状态待确认，请点击「刷新」重试。'
+                $capNoDev.Visible = $true
+            } else {
+                $capNoDev.Text = $noDeviceHint
+                $capNoDev.Visible = ($lv.Items.Count -eq 1 -and -not $lv.Items[0].Tag)
+            }
             foreach ($it in $lv.Items) {
                 if (($it.Tag.Serial -and $selectedSerials -contains $it.Tag.Serial) -or
                     ($it.Tag.GroupKey -and $selectedGroups -ccontains $it.Tag.GroupKey)) {
@@ -5296,15 +5336,25 @@ function Show-DeviceManager {
     $lv.Add_SelectedIndexChanged($selectConnection)
     $lv.Add_MouseClick({
         param($sender, $e)
-        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left -and
+            [System.Windows.Forms.Control]::ModifierKeys -eq [System.Windows.Forms.Keys]::None) {
             & $toggleGroup ($sender.GetItemAt($e.X, $e.Y))
         }
     })
     $lv.Add_KeyDown({
         param($sender, $e)
-        if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Space -and $sender.FocusedItem.Tag.GroupKey) {
+        $focused = $sender.FocusedItem
+        $groupKey = if ($focused -and $focused.Tag) { $focused.Tag.GroupKey } else { $null }
+        if (-not $state.SnapshotReady -or -not $groupKey) { return }
+        if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Space) {
             $e.SuppressKeyPress = $true
-            & $toggleGroup $sender.FocusedItem
+            & $toggleGroup $focused
+        } elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Right -and -not $state.Expanded.ContainsKey($groupKey)) {
+            $e.SuppressKeyPress = $true
+            & $toggleGroup $focused
+        } elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Left -and $state.Expanded.ContainsKey($groupKey)) {
+            $e.SuppressKeyPress = $true
+            & $toggleGroup $focused
         }
     })
     $lv.Add_DoubleClick({ Invoke-MainFlow ({ & $rowDouble }) $dlg $script:dmFlow })
@@ -5327,6 +5377,7 @@ function Show-DeviceManager {
         $addr = $items[0].Tag.Serial
         $stopped=Stop-DevicesUi $dlg @($addr) -Disconnect
         if ($stopped.Cancelled -or -not $stopped.Success) { & $refresh; return }
+        Remove-PreferredDeviceConnection $addr
         $dirty = $false
         if ($settings.defaultDevice -eq $addr) { $settings.defaultDevice = ''; $dirty = $true }
         # 主动断开的那台别再被 8s 轮询连回来：Reconnect-LastAsync 只认 lastWirelessAddr，不清就等于「断开没生效」。
@@ -5339,7 +5390,7 @@ function Show-DeviceManager {
         $items = @($lv.SelectedItems | Where-Object { $_.Tag.Serial }); if ($items.Count -ne 1) { return }
         $s = $items[0].Tag.Serial
         $settings.defaultDevice = if ($settings.defaultDevice -eq $s) { '' } else { $s }   # 再点一次取消默认
-        Save-Settings; & $refresh
+        Save-Settings; & $renderDevices
     }) $dlg $script:dmFlow })
     $btnRename.Add_Click({ Invoke-MainFlow ({
         $items = @($lv.SelectedItems | Where-Object { $_.Tag.Serial }); if ($items.Count -ne 1) { return }
@@ -5347,24 +5398,25 @@ function Show-DeviceManager {
         $name = Show-InputDialog $dlg '重命名设备' '给这台设备起个名字（如 客厅电视）：' (Get-FriendlyName $s -CachedOnly)
         if ($null -eq $name) { return }
         $name = $name.Trim()
-        if ($name -and $name -ne (Get-FriendlyName $s -CachedOnly)) { $script:deviceNames[$s] = $name; Save-Settings; & $refresh }
+        if ($name -and $name -ne (Get-FriendlyName $s -CachedOnly)) { $script:deviceNames[$s] = $name; Save-Settings; & $renderDevices }
     }) $dlg $script:dmFlow })
     $btnForget.Add_Click({ Invoke-MainFlow ({
         $items = @($lv.SelectedItems | Where-Object { $_.Tag.Serial }); if ($items.Count -ne 1) { return }
         $addr = $items[0].Tag.Serial
+        Remove-PreferredDeviceConnection $addr
         if ($script:knownDevices.Contains($addr)) { $script:knownDevices.Remove($addr) }
         if ($script:deviceNames.Contains($addr)) { $script:deviceNames.Remove($addr) }   # 忘记设备时一并清掉它的自定义名
         if ($settings.defaultDevice -eq $addr) { $settings.defaultDevice = '' }
         # 若忘记的正是"上次无线地址"，一并清掉——否则主界面 8s 轮询会用它 Reconnect-LastAsync 连回来、再 Add-KnownDevice 把它重新记住，忘记等于白忘
         if ($settings.lastWirelessAddr -eq $addr) { $settings.lastWirelessAddr = '' }
-        Save-Settings; & $refresh
+        Save-Settings; & $renderDevices
     }) $dlg $script:dmFlow })
     $btnAuto.Add_Click({ Invoke-MainFlow ({
         $items = @($lv.SelectedItems | Where-Object { $_.Tag.Serial }); if ($items.Count -ne 1) { return }
         $addr = $items[0].Tag.Serial
         if (-not (Test-Wireless $addr)) { return }
         Set-AutoConnectExcluded $addr (-not (Test-AutoConnectExcluded $addr))
-        & $refresh
+        & $renderDevices
     }) $dlg $script:dmFlow })
     $btnIp.Add_Click({ Invoke-MainFlow ({ if (Connect-ByIp $dlg) { & $refresh } }) $dlg $script:dmFlow })
     $btnRefresh2.Add_Click({ Invoke-MainFlow ({ & $refresh }) $dlg $script:dmFlow })
@@ -8003,12 +8055,21 @@ try {
         $devs = @($script:uiState.OnlineDevices)
         if ($devs.Count -le 1) { return }
         $devMenu.Items.Clear()
-        foreach ($d in $devs) {
+        $entries = @(foreach ($d in $devs) {
             $wl = Test-Wireless $d
             $star = if ($settings.defaultDevice -eq $d) { '★ ' } else { '' }
             $chkMark = if ($script:uiState.SelectedSerial -eq $d) { '✓ ' } else { '   ' }
-            $mi = New-Object System.Windows.Forms.ToolStripMenuItem("$chkMark$star$(Get-FriendlyName $d -CachedOnly) · $(if ($wl) { 'Wi-Fi' } else { 'USB' })")
-            $mi.Tag = $d
+            $base = "$(Get-FriendlyName $d -CachedOnly) · $(if ($wl) { 'Wi-Fi' } else { 'USB' })"
+            @{ Serial = $d; Prefix = "$chkMark$star"; Base = $base }
+        })
+        $baseCounts = @{}
+        foreach ($entry in $entries) {
+            $baseCounts[$entry.Base] = ([int]$baseCounts[$entry.Base]) + 1
+        }
+        foreach ($entry in $entries) {
+            $label = if ($baseCounts[$entry.Base] -gt 1) { "$($entry.Prefix)$($entry.Base) · $($entry.Serial)" } else { "$($entry.Prefix)$($entry.Base)" }
+            $mi = New-Object System.Windows.Forms.ToolStripMenuItem($label)
+            $mi.Tag = $entry.Serial
             $mi.Add_Click({
                 param($sender, $eventArgs)
                 $serial = $sender.Tag
@@ -8096,13 +8157,15 @@ try {
         )) {
             $mark = if ([int]$settings.maxSize -eq $opt.Val) { '✓ ' } else { '   ' }
             $mi = New-Object System.Windows.Forms.ToolStripMenuItem("$mark$($opt.Text)")
-            $v = $opt.Val
+            $mi.Tag = $opt.Val
             $mi.Add_Click({
+                param($sender, $eventArgs)
+                $v = [int]$sender.Tag
                 $settings.maxSize = $v
                 Save-Settings; & $syncCapsules
                 $label = if ($v -le 0) { '原画（不限制）' } else { "$v px" }
                 & $script:showTempHint "清晰度上限已改为 $label（新投屏生效）" $cText2 3500
-            }.GetNewClosure())
+            })
             [void]$resMenu.Items.Add($mi)
         }
         $resMenu.Show($btnCapRes, 0, $btnCapRes.Height)

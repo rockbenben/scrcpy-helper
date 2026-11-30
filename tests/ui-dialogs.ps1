@@ -131,6 +131,17 @@ try {
         $nav = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.ListBox] } | Select-Object -First 1
         $panels = @($dlg.Controls | Where-Object { $_ -is [Windows.Forms.Panel] -and $_.Width -gt 400 })
         Check ($panels.Count -eq 8) 'Settings did not create all 8 panels'
+
+        $chkAudio = $panels[0].Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -eq '把手机声音也传到电脑' } | Select-Object -First 1
+        $tabAudio = $panels[2]
+        $chkAudio2 = $tabAudio.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -eq '把手机声音也传到电脑' } | Select-Object -First 1
+        $audioCombos = @($tabAudio.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] })
+        Check ($audioCombos.Count -eq 2) 'Audio tab combos were missing'
+        Check ($audioCombos[0].Enabled -eq $chkAudio2.Checked -and $audioCombos[1].Enabled -eq $chkAudio2.Checked) 'Audio combos initial enabled state did not match checkbox'
+        $chkAudio2.Checked = $false
+        Check (-not $chkAudio.Checked -and -not $audioCombos[0].Enabled -and -not $audioCombos[1].Enabled) 'Unchecking audio did not disable audio combos or sync common tab'
+        $chkAudio.Checked = $true
+        Check ($chkAudio2.Checked -and $audioCombos[0].Enabled -and $audioCombos[1].Enabled) 'Re-checking audio in common tab did not re-enable audio combos'
         foreach ($index in @(4, 5)) {
             $borderlessHelp = $panels[$index].Controls | Where-Object {
                 $_ -is [Windows.Forms.Label] -and $_.Text -match '拖动画面移动|当前环境仅隐藏标题栏'
