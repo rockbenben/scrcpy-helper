@@ -276,9 +276,6 @@ private static void RunMoveHook() {
         lock (moveWindows) { moveThreadId = 0; moveThread = null; }
     }
 }
-private static bool IsLeftAltDown() {
-    return leftAltDown || GetAsyncKeyState(VK_LMENU) < 0;
-}
 private static uint GetTrackedWindowProcess(System.IntPtr window) {
     uint registeredProcess;
     lock (moveWindows) { moveWindows.TryGetValue(window, out registeredProcess); }
@@ -288,16 +285,21 @@ private static uint GetTrackedWindowProcess(System.IntPtr window) {
     return actualProcess == registeredProcess ? actualProcess : 0;
 }
 private static System.IntPtr HandleBorderlessClose(int code, System.IntPtr message, System.IntPtr data) {
-    const int WM_KEYDOWN = 0x0100, WM_SYSKEYDOWN = 0x0104, VK_Q = 0x51, VK_MENU = 0x12;
+    const int WM_KEYDOWN = 0x0100, WM_SYSKEYDOWN = 0x0104, VK_Q = 0x51, VK_MENU = 0x12, VK_RMENU = 0xA5;
+    const int LLKHF_EXTENDED = 0x01, LLKHF_ALTDOWN = 0x20;
     const uint WM_CLOSE = 0x0010;
     if (code == 0) {
         int id = message.ToInt32();
         bool down = id == WM_KEYDOWN || id == WM_SYSKEYDOWN;
         int key = System.Runtime.InteropServices.Marshal.ReadInt32(data);
+        int flags = System.Runtime.InteropServices.Marshal.ReadInt32(data, 8);
         // 直接跟踪 Alt 的按键事件，避免合键太快时 SDL 没读到修饰键状态。
-        if (key == VK_LMENU || (key == VK_MENU && (System.Runtime.InteropServices.Marshal.ReadInt32(data, 8) & 1) == 0)) {
+        if (key == VK_LMENU || (key == VK_MENU && (flags & LLKHF_EXTENDED) == 0)) {
             leftAltDown = down;
         } else if (key == VK_Q) {
+            // 切换窗口期间可能漏掉 Alt 松键，普通 Q 以本次事件的修饰键为准。
+            bool altDown = (flags & LLKHF_ALTDOWN) != 0;
+            if (!altDown) leftAltDown = false;
             if (closeKeyDown) {
                 if (!down) {
                     closeKeyDown = false;
@@ -305,11 +307,14 @@ private static System.IntPtr HandleBorderlessClose(int code, System.IntPtr messa
                 }
                 return consumed;
             }
-            if (down && IsLeftAltDown()) {
+            if (down && altDown) {
                 var window = GetForegroundWindow();
+                if (GetTrackedWindowProcess(window) == 0) return CallNextHookEx(System.IntPtr.Zero, code, message, data);
+                // 右 Alt 也会设置事件标志，右 Alt 按下时不能只凭缓存判定左 Alt。
+                bool leftAltHeld = GetAsyncKeyState(VK_LMENU) < 0 ||
+                    (leftAltDown && GetAsyncKeyState(VK_RMENU) >= 0);
                 // WM_CLOSE 走 scrcpy 原来的退出流程，录制才能正常写完文件。
-                if (GetTrackedWindowProcess(window) != 0 &&
-                    PostMessageW(window, WM_CLOSE, System.IntPtr.Zero, System.IntPtr.Zero)) {
+                if (leftAltHeld && PostMessageW(window, WM_CLOSE, System.IntPtr.Zero, System.IntPtr.Zero)) {
                     closeKeyDown = true;
                     return consumed;
                 }
@@ -339,13 +344,13 @@ private static System.IntPtr HandleMoveGesture(int code, System.IntPtr message, 
                 // 只拦截按下与松开，指针本身仍须跟随鼠标移动。
             }
         }
-        if (id == WM_LBUTTONDOWN && IsLeftAltDown()) {
+        if (id == WM_LBUTTONDOWN) {
             var point = (Point)System.Runtime.InteropServices.Marshal.PtrToStructure(data, typeof(Point));
             var target = WindowFromPhysicalPoint(point);
             uint process = GetTrackedWindowProcess(target);
             var info = new WindowInfo { Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(WindowInfo)) };
-            // 只接管画面上的修饰键拖动，原生拖边、全屏与普通触摸操作继续走 scrcpy。
-            if (process != 0 && GetWindowInfo(target, ref info) &&
+            // 每次开始拖动都核验左 Alt，避免漏掉松键后劫持普通触摸。
+            if (process != 0 && GetAsyncKeyState(VK_LMENU) < 0 && GetWindowInfo(target, ref info) &&
                 (info.Style & WS_THICKFRAME) != 0 && (info.Style & (WS_CAPTION | WS_MINIMIZE | WS_MAXIMIZE)) == 0 &&
                 point.X >= info.Client.Left && point.X < info.Client.Right &&
                 point.Y >= info.Client.Top && point.Y < info.Client.Bottom) {
@@ -3443,7 +3448,7 @@ function Show-Settings {
     $chkFull = New-Chk '启动即全屏' $settings.fullscreen 14 18
     $chkTop = New-Chk '窗口总在最前' $settings.onTop 14 46
     $chkBorderless = New-Chk '无边框窗口' $settings.borderless 14 74
-    $capBorderless = New-Caption "拖边缘/角落等比例缩放；左 Alt + 左键拖动画面移动。`n窗口有焦点时按左 Alt+Q 关闭，也可点主界面「■ 停止」。" 32 99
+    $capBorderless = New-Caption "适用于普通投屏和带预览的录制。`n左 Alt + 左键拖动画面移动。窗口有焦点时按左 Alt+Q 关闭。" 32 99
     $chkMinTray = New-Chk '最小化时收起到系统托盘（不在任务栏占位）' $settings.minToTray 14 148
     $tt.SetToolTip($chkFull, '投屏后画面直接铺满整个屏幕；在投屏窗口按 左 Alt+f（或 F11）可退出全屏。')
     $tt.SetToolTip($chkTop, '投屏窗口始终浮在其它窗口上方，边看手机边操作电脑很方便。')
@@ -4432,7 +4437,7 @@ function Show-NewDisplay {
         $winLabel = (@($friendly, $appLabel) | Where-Object { $_ }) -join ' · '
         $winLabel = ($winLabel -replace '[\r\n\x00-\x1F"]', ' ').Trim()
         $titleArg = if ($winLabel) { @("--window-title=$winLabel") } else { @() }
-        Start-Scrcpy ($pre + @(Get-DisplayCompatibilityArgs) + @(Get-NewDisplayArgs $ndSz $ndDpi $chkFixed.Checked $settings.ndNoDecor) + $titleArg + "--start-app=$target") -AudioMode $effAudio
+        Start-Scrcpy ($pre + @(Get-DisplayCompatibilityArgs) + @(Get-NewDisplayArgs $ndSz $ndDpi $chkFixed.Checked $settings.ndNoDecor -borderless $chkNdBorderless.Checked) + $titleArg + "--start-app=$target") -AudioMode $effAudio
     }
 }
 
