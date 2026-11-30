@@ -46,13 +46,14 @@ try {
     $btnCapAudio = [Windows.Forms.Button]::new()
     $btnCapScreenOff = [Windows.Forms.Button]::new()
     $btnCapOnTop = [Windows.Forms.Button]::new()
+    $btnCapBorderless = [Windows.Forms.Button]::new()
     $btnCapRes = [Windows.Forms.Button]::new()
     $btnFiles = [Windows.Forms.Button]::new()
     $btnCamera = [Windows.Forms.Button]::new()
     $btnRecord = [Windows.Forms.Button]::new()
     $btnNd = [Windows.Forms.Button]::new()
     $form.Controls.AddRange(@($pnlDevCard, $pnlFooter, $btnCastHero, $btnWirelessHero,
-        $btnCapAudio, $btnCapScreenOff, $btnCapOnTop, $btnCapRes, $btnFiles, $btnCamera, $btnRecord, $btnNd))
+        $btnCapAudio, $btnCapScreenOff, $btnCapOnTop, $btnCapBorderless, $btnCapRes, $btnFiles, $btnCamera, $btnRecord, $btnNd))
     $form.Add_Resize($onResize)
     $form.Show()
     & $layoutMainBody

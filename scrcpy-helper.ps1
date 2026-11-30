@@ -3441,8 +3441,8 @@ function Show-Settings {
     $chkFull = New-Chk '启动即全屏' $settings.fullscreen 14 18
     $chkTop = New-Chk '窗口总在最前' $settings.onTop 14 46
     $chkBorderless = New-Chk '无边框窗口' $settings.borderless 14 74
-    $capBorderless = New-Caption "拖动窗口边缘或角落等比例缩放。`n按住左 Alt，用鼠标左键拖动画面移动窗口。" 32 95
-    $chkMinTray = New-Chk '最小化时收起到系统托盘（不在任务栏占位）' $settings.minToTray 14 145
+    $capBorderless = New-Caption "拖边缘/角落等比例缩放；左 Alt + 左键拖动画面移动。`n窗口有焦点时按左 Alt+Q 关闭，也可点主界面「■ 停止」。" 32 99
+    $chkMinTray = New-Chk '最小化时收起到系统托盘（不在任务栏占位）' $settings.minToTray 14 148
     $tt.SetToolTip($chkFull, '投屏后画面直接铺满整个屏幕；在投屏窗口按 左 Alt+f（或 F11）可退出全屏。')
     $tt.SetToolTip($chkTop, '投屏窗口始终浮在其它窗口上方，边看手机边操作电脑很方便。')
     $tt.SetToolTip($chkBorderless, '适用于普通投屏和带预览的录制。拖动窗口边缘或角落等比例缩放。按住左 Alt，用鼠标左键拖动画面移动窗口。窗口有焦点时按左 Alt+Q 关闭，也可在主界面点「■ 停止」。')
@@ -3466,14 +3466,17 @@ function Show-Settings {
     }
     $cbNdDpi = New-Combo $ndDpiLabels $ndDpiValues $ndDpiCurrent 110 73 110
     $chkNoDecor = New-Chk '隐藏独立窗口的系统栏' $settings.ndNoDecor 14 110
+    $chkNdBorderlessSet = New-Chk '无边框窗口' $settings.ndBorderless 14 140
+    $capNdBorderlessSet = New-Caption '隐藏标题栏；左 Alt + 左键拖动画面移动，左 Alt+Q 关闭。' 32 165
     $tt.SetToolTip($cbNdSize, '一般选「自动」即可。需要指定尺寸时，可输入宽和高，例如 2560x1440。')
     $tt.SetToolTip($cbNdDpi, '调节独立窗口里的字和按钮大小。显示太大时选「小」。')
     $tt.SetToolTip($chkNoDecor, '隐藏独立窗口里的时间、电量和底部导航栏。想恢复时，取消勾选并重开窗口。')
+    $tt.SetToolTip($chkNdBorderlessSet, '独立窗口默认隐藏标题栏。按住左 Alt，用鼠标左键拖动画面移动窗口。拖动窗口边缘或角落时，勾选「固定分辨率」会等比例缩放，取消勾选后安卓虚拟屏随窗口改变大小。窗口有焦点时按左 Alt+Q 关闭。')
     $tabNd.Controls.AddRange(@(
         (New-Lbl '分辨率：' 14 18), $cbNdSize,
         (New-Caption '可直接输入，如 2560x1440。不填=自动。' 110 46),
         (New-Lbl '界面缩放：' 14 76), $cbNdDpi,
-        $chkNoDecor))
+        $chkNoDecor, $chkNdBorderlessSet, $capNdBorderlessSet))
 
     # ===== 录制 =====
     $tabRec = New-Object System.Windows.Forms.Panel
@@ -3511,7 +3514,7 @@ function Show-Settings {
     $chkLive = New-Chk '自动刷新主界面的连接状态（不影响投屏）' $settings.liveStatus 14 18
     $txtExtra = New-Txt 14 78 392
     $txtExtra.Text = $settings.extraArgs
-    $lblExHint = New-Lbl '例如：--angle=90   --display-id=1   --time-limit=300' 14 108; $lblExHint.ForeColor = $cMuted
+    $lblExHint = New-Caption '例如：--angle=90   --display-id=1   --time-limit=300' 14 108
     $tt.SetToolTip($chkLive, '切回主界面会更新连接状态。开启自动刷新或无线重连后，主界面在最前面时也会定时检查。')
     $tt.SetToolTip($txtExtra, '高级用法（可选，一般不用填）：在这里追加 scrcpy 命令行参数，参数之间用空格分隔。含空格的值用双引号包住，例如 --window-title="Living Room"。')
 
@@ -3559,7 +3562,7 @@ function Show-Settings {
     $dlg.Controls.Add($nav); $dlg.Controls.Add($navDivider)
     $nav.SelectedIndex = 0
 
-    $btnSave = New-PrimaryBtn '保存' 358 308 96 34 10
+    $btnSave = New-PrimaryBtn '保存' 354 308 96 34 10
     $btnCancel = New-SecondaryBtn '取消' 458 308 96 34
     $btnCancel.Add_Click({ $dlg.Close() })
     $btnSave.Add_Click({
@@ -3598,6 +3601,7 @@ function Show-Settings {
         $settings.ndSize     = if ($ndText -eq '自动') { '' } else { $ndText }
         $settings.ndDpi      = $cbNdDpi.Vals[$cbNdDpi.SelectedIndex]
         $settings.ndNoDecor  = $chkNoDecor.Checked
+        $settings.ndBorderless = $chkNdBorderlessSet.Checked
         $settings.recFormat  = $cbRecFmt.Vals[$cbRecFmt.SelectedIndex]
         $settings.recTimeLimit = [int]$nudTime.Value
         $settings.recBackground = $chkRecBg.Checked
@@ -3637,7 +3641,7 @@ function Show-Settings {
     $dlg.Controls.AddRange(@($btnReset, $btnSave, $btnCancel))
     $dlg.AcceptButton = $btnSave
     $dlg.CancelButton = $btnCancel   # Esc=取消（不保存）
-    [void]$dlg.ShowDialog($owner)
+    try { [void]$dlg.ShowDialog($owner) } finally { $tt.Dispose() }
 }
 
 function Get-AppFavorites {
@@ -3804,19 +3808,43 @@ function Get-AppPickerSelectionIndex {
 function Show-AppPicker {
     param($owner, $serial)
     $appList = @{ Current=(Read-PhoneAppList $owner $serial) }
+    $useCards = [bool](Get-Command Set-CardStyle -ErrorAction SilentlyContinue)
     $dlg = New-Dialog '更多应用' 460 388 $owner
+    $pickerTip = New-Object System.Windows.Forms.ToolTip
+    $pickerTip.AutoPopDelay = 12000
     $lbl = New-Lbl '按应用名称或包名搜索' 16 14
     $btnRefresh = New-LinkBtn '刷新应用列表' 336 8 108
     $txt = New-Txt 16 40 308
     $chkFavorites = New-Chk '只看常用' $false 344 42
     $lblSortHint = New-Caption '拖动常用应用调整顺序。' 16 71
-    $lblStatus = New-Caption '' 192 71
+    $lblStatus = New-Caption '' 16 71
+    $lblStatus.AutoSize = $false
+    $lblStatus.Size = New-Object System.Drawing.Size(428, 19)
+    $lblStatus.AutoEllipsis = $true
     $lb = New-Object System.Windows.Forms.ListBox
-    $lb.Location = '16,94'; $lb.Size = '428,236'
     $lb.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
     $lb.AllowDrop = $true
-    $lblEmpty = New-Caption '没有匹配的应用' 24 104
-    $lblEmpty.BackColor = $cWhite
+    if ($useCards) {
+        $lbWrap = New-Object System.Windows.Forms.Panel
+        $lbWrap.Location = New-Object System.Drawing.Point(16, 94)
+        $lbWrap.Size = New-Object System.Drawing.Size(428, 236)
+        Set-CardStyle $lbWrap 10 $cWhite $cLine
+        $lb.Location = New-Object System.Drawing.Point(4, 4)
+        $lb.Size = New-Object System.Drawing.Size(420, 228)
+        $lb.BorderStyle = 'None'; $lb.BackColor = $cWhite; $lb.IntegralHeight = $false
+        $lblEmpty = New-Caption '没有匹配的应用' 16 102
+        $lblEmpty.AutoSize = $false; $lblEmpty.Size = New-Object System.Drawing.Size(396, 24)
+        $lblEmpty.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+        $lblEmpty.BackColor = $cWhite
+        $lbWrap.Controls.AddRange(@($lb, $lblEmpty))
+        $lblEmpty.BringToFront()
+        $lbHost = $lbWrap
+    } else {
+        $lb.Location = '16,94'; $lb.Size = '428,236'
+        $lblEmpty = New-Caption '没有匹配的应用' 24 104
+        $lblEmpty.BackColor = $cWhite
+        $lbHost = $lb
+    }
 
     $btnGo = New-PrimaryBtn '选择应用' 16 342 102 34 10
     $btnFavorite = New-SecondaryBtn '加入常用' 126 342 80 34
@@ -3849,7 +3877,19 @@ function Show-AppPicker {
         $lblEmpty.Visible = $shown.Count -eq 0
         $lblSortHint.Visible = $chkFavorites.Checked
         $lblStatus.Text = $appList.Current.Status
-        if ($tt) { $tt.SetToolTip($lblStatus, $appList.Current.Detail) }
+        $lblStatus.ForeColor = if ($appList.Current.Status -and $cRed) { $cRed } else { $cMuted }
+        if ($chkFavorites.Checked) {
+            $scale = if ($script:dpiScale) { $script:dpiScale } else { 1.0 }
+            $statusLeft = $lblSortHint.Right + [int][Math]::Round(8 * $scale)
+            $lblStatus.Location = New-Object System.Drawing.Point($statusLeft, $lblSortHint.Top)
+            $lblStatus.Size = New-Object System.Drawing.Size([Math]::Max(40, ($lbHost.Right - $statusLeft)), $lblStatus.Height)
+            $lblStatus.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
+        } else {
+            $lblStatus.Location = New-Object System.Drawing.Point($lbHost.Left, $lblSortHint.Top)
+            $lblStatus.Size = New-Object System.Drawing.Size($lbHost.Width, $lblStatus.Height)
+            $lblStatus.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+        }
+        $pickerTip.SetToolTip($lblStatus, $appList.Current.Detail)
         & $syncButtons
     }
     & $fill
@@ -3981,12 +4021,16 @@ function Show-AppPicker {
         $sender.SelectedIndex = $index
         & $pick
     })
-    $dlg.Controls.AddRange(@($lbl, $btnRefresh, $txt, $chkFavorites, $lblSortHint, $lblStatus, $lb, $lblEmpty, $btnGo, $btnFavorite, $btnRemove, $btnManual, $btnClose))
-    $lblEmpty.BringToFront()
+    if ($useCards) {
+        $dlg.Controls.AddRange(@($lbl, $btnRefresh, $txt, $chkFavorites, $lblSortHint, $lblStatus, $lbWrap, $btnGo, $btnFavorite, $btnRemove, $btnManual, $btnClose))
+    } else {
+        $dlg.Controls.AddRange(@($lbl, $btnRefresh, $txt, $chkFavorites, $lblSortHint, $lblStatus, $lb, $lblEmpty, $btnGo, $btnFavorite, $btnRemove, $btnManual, $btnClose))
+        $lblEmpty.BringToFront()
+    }
     $dlg.AcceptButton = $btnGo
     $dlg.CancelButton = $btnClose
     # 关闭时仍须刷新父窗的常用列表，因为增删操作已经保存。
-    [void]$dlg.ShowDialog($owner)
+    try { [void]$dlg.ShowDialog($owner) } finally { $pickerTip.Dispose() }
     return $result
 }
 
@@ -4195,7 +4239,9 @@ function Show-NewDisplay {
     param($owner, $serial)
     $useCards = [bool](Get-Command Set-CardStyle -ErrorAction SilentlyContinue)
     $useSeg = [bool](Get-Command New-SegSwitch -ErrorAction SilentlyContinue)
-    $dlg = New-Dialog '独立窗口' 340 $(if ($useCards -and $useSeg) { 438 } else { 388 }) $owner
+    $dlg = New-Dialog '独立窗口' 340 $(if ($useCards -and $useSeg) { 460 } else { 412 }) $owner
+    $dlgTip = New-Object System.Windows.Forms.ToolTip
+    $dlgTip.AutoPopDelay = 12000
     $ndAudioState = @{ Val = $(if ($settings.ndAudio -in @('auto', 'on', 'off')) { [string]$settings.ndAudio } else { 'auto' }) }
 
     $cb = New-Object System.Windows.Forms.ComboBox
@@ -4265,9 +4311,9 @@ function Show-NewDisplay {
     $customLabel = if ($settings.ndSize) { "自定义 $($settings.ndSize)" } else { '自定义…' }
     $cbMode = New-Combo @('竖屏·手机版面（推荐微信/QQ）', '横屏·平板版面', '跟随「设置」里的尺寸', $customLabel) @('portrait', 'landscape', 'settings', 'custom') $settings.ndMode 16 140 284
 
-    $chkNdBorderless = New-Chk '无边框窗口' $settings.ndBorderless 12 92
-    $capNdMove = New-Caption '左 Alt + 左键拖动可移动窗口' 122 95
-    if ($tt) { $tt.SetToolTip($chkNdBorderless, '按住左 Alt，用鼠标左键拖动画面移动窗口。拖动窗口边缘或角落时，勾选「固定分辨率」会等比例缩放，取消勾选后安卓虚拟屏随窗口改变大小。窗口有焦点时按左 Alt+Q 关闭。') }
+    $chkNdBorderless = New-Chk '无边框窗口' $settings.ndBorderless 12 94
+    $capNdMove = New-Caption '左 Alt + 左键拖动画面移动，左 Alt+Q 关闭。' 30 119
+    $dlgTip.SetToolTip($chkNdBorderless, '按住左 Alt，用鼠标左键拖动画面移动窗口。拖动窗口边缘或角落时，勾选「固定分辨率」会等比例缩放，取消勾选后安卓虚拟屏随窗口改变大小。窗口有焦点时按左 Alt+Q 关闭。')
     if ($useCards -and $useSeg) {
         $cardApp = New-Object System.Windows.Forms.Panel
         $cardApp.Location = New-Object System.Drawing.Point(16, 12); $cardApp.Size = New-Object System.Drawing.Size(308, 100)
@@ -4278,15 +4324,15 @@ function Show-NewDisplay {
         $cardApp.Controls.AddRange(@($lApp, $cb, $btnMore, $btnManual))
 
         $cardMode = New-Object System.Windows.Forms.Panel
-        $cardMode.Location = New-Object System.Drawing.Point(16, 122); $cardMode.Size = New-Object System.Drawing.Size(308, 124)
+        $cardMode.Location = New-Object System.Drawing.Point(16, 122); $cardMode.Size = New-Object System.Drawing.Size(308, 146)
         Set-CardStyle $cardMode 10 $cWhite $cLine
-        $lblMode = New-Lbl '窗口比例' 12 10; $lblMode.ForeColor = $cText2; $lblMode.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
+        $lblMode = New-Lbl '窗口与显示' 12 10; $lblMode.ForeColor = $cText2; $lblMode.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
         $cbMode.Location = New-Object System.Drawing.Point(12, 34); $cbMode.Size = New-Object System.Drawing.Size(284, 26)
         $chkFixed = New-Chk '固定分辨率（缩放窗体不改变排版）' $settings.ndFixed 12 66
         $cardMode.Controls.AddRange(@($lblMode, $cbMode, $chkFixed, $chkNdBorderless, $capNdMove))
 
         $cardAudio = New-Object System.Windows.Forms.Panel
-        $cardAudio.Location = New-Object System.Drawing.Point(16, 256); $cardAudio.Size = New-Object System.Drawing.Size(308, 72)
+        $cardAudio.Location = New-Object System.Drawing.Point(16, 278); $cardAudio.Size = New-Object System.Drawing.Size(308, 72)
         Set-CardStyle $cardAudio 10 $cWhite $cLine
         $lblAudio = New-Lbl '此窗口的声音' 12 10; $lblAudio.ForeColor = $cText2; $lblAudio.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
         $segAudio = New-SegSwitch @('自动', '强制播放', '静音') @('auto', 'on', 'off') $ndAudioState.Val 12 33 284 30 ({
@@ -4295,28 +4341,28 @@ function Show-NewDisplay {
         }.GetNewClosure())
         $cardAudio.Controls.AddRange(@($lblAudio, $segAudio))
 
-        $capMode = New-Caption "手机主屏可继续正常使用；应用双开 / 分身若黑屏，`n请改用普通投屏在手机上打开。" 16 336
+        $capMode = New-Caption "手机主屏可继续正常使用；应用双开 / 分身若黑屏，`n请改用普通投屏在手机上打开。" 16 358
         $capMode.MaximumSize = New-Object System.Drawing.Size(308, 0)
         $audioTt = '独立窗口播放手机的系统声音，需要 Android 11+。「自动」遵循声音总开关，并在已有窗口播放时静音。「强制播放」允许本窗口播放，即使总开关关闭。'
-        if ($tt) { $tt.SetToolTip($segAudio, $audioTt); $tt.SetToolTip($lblAudio, $audioTt) }
-        $btnGo = New-PrimaryBtn '打开独立窗口' 16 382 308 40 11
+        $dlgTip.SetToolTip($segAudio, $audioTt); $dlgTip.SetToolTip($lblAudio, $audioTt)
+        $btnGo = New-PrimaryBtn '打开独立窗口' 16 404 308 40 11
         $dlg.Controls.AddRange(@($cardApp, $cardMode, $cardAudio, $capMode, $btnGo))
     } else {
         $l1 = New-Lbl '在电脑上单开一块屏，运行下面这个 App：' 16 14
         $l2 = New-Lbl '需要 Android 11 或更新版本' 16 38; $l2.ForeColor = $cMuted
         $cb.Location = New-Object System.Drawing.Point(16, 64); $cb.Size = New-Object System.Drawing.Size(288, 28)
         $btnMore.Location = '16,96'; $btnManual.Location = '106,96'
-        $lblMode = New-Lbl '窗口比例' 16 140
+        $lblMode = New-Lbl '窗口与显示' 16 140
         $cbMode.Location = New-Object System.Drawing.Point(84, 137); $cbMode.Size = New-Object System.Drawing.Size(220, 26)
         $chkFixed = New-Chk '固定分辨率（窗口缩放时尺寸不变）' $settings.ndFixed 16 173
         $chkNdBorderless.Location = New-Object System.Drawing.Point(16, 199)
-        $capNdMove.Location = New-Object System.Drawing.Point(126, 202)
-        $capMode = New-Caption "勾选「固定分辨率」后，拖动窗口边缘只改变电脑上的显示大小。`n应用分身若黑屏，请改用普通投屏，在手机上打开分身。" 16 225
+        $capNdMove.Location = New-Object System.Drawing.Point(34, 224)
+        $capMode = New-Caption "勾选「固定分辨率」后，拖动窗口边缘只改变电脑上的显示大小。`n应用分身若黑屏，请改用普通投屏，在手机上打开分身。" 16 249
         $capMode.MaximumSize = New-Object System.Drawing.Size(288, 0)
-        $lblAudio = New-Lbl '声音' 16 293
-        $cbAudio = New-Combo @('自动（同设备避免重音）', '播放（允许此窗口出声）', '静音（这扇窗不出声）') @('auto', 'on', 'off') $ndAudioState.Val 84 290 220
+        $lblAudio = New-Lbl '声音' 16 317
+        $cbAudio = New-Combo @('自动（同设备避免重音）', '播放（允许此窗口出声）', '静音（这扇窗不出声）') @('auto', 'on', 'off') $ndAudioState.Val 84 314 220
         $cbAudio.Add_SelectedIndexChanged({ $ndAudioState.Val = [string]$cbAudio.Vals[$cbAudio.SelectedIndex] }.GetNewClosure())
-        $btnGo = New-PrimaryBtn '打开独立窗口' 16 332 288 38 11
+        $btnGo = New-PrimaryBtn '打开独立窗口' 16 356 288 38 11
         $dlg.Controls.AddRange(@($l1, $l2, $cb, $btnMore, $btnManual, $lblMode, $cbMode, $chkFixed, $chkNdBorderless, $capNdMove, $capMode, $lblAudio, $cbAudio, $btnGo))
     }
 
@@ -4350,7 +4396,8 @@ function Show-NewDisplay {
     })
     $dlg.AcceptButton = $btnGo
     New-EscCancel $dlg
-    if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+    $dialogResult = try { $dlg.ShowDialog($owner) } finally { $dlgTip.Dispose() }
+    if ($dialogResult -eq [System.Windows.Forms.DialogResult]::OK) {
         $target = [string]$state.Target
         $appLabel = [string]$state.Label
         if (-not $target) { return }
@@ -4459,7 +4506,7 @@ function Show-Shortcuts {
     $tip = New-Object System.Windows.Forms.Panel
     $tip.Location = New-Object System.Drawing.Point(16, 12); $tip.Size = New-Object System.Drawing.Size(388, 32)
     Set-CardStyle $tip 7 $cSoft $cSoft
-    $lblTip = New-Lbl '以下 Alt 均指 左 Alt 或 左 Win 键（两者通用）' 12 7
+    $lblTip = New-Lbl '除标明「左 Alt」外，Alt 均指 左 Alt 或 左 Win 键' 12 7
     $lblTip.ForeColor = $cText2; $lblTip.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5)
     $tip.Controls.Add($lblTip)
 
@@ -4472,6 +4519,7 @@ function Show-Shortcuts {
         @{ Title = '窗口与显示'; Rows = @(
             @('全屏 / 退出全屏', 'Alt + F / F11'),
             @('退出投屏窗口', 'Alt + Q'),
+            @('移动无边框窗口', '左 Alt + 左键拖动'),
             @('消除黑边', 'Alt + W / 双击'),
             @('显示帧率', 'Alt + I')
         ) },
@@ -6374,6 +6422,7 @@ function Show-FileManager {
     $lblInfo = New-Caption '正在读取…' 16 320
     $lblInfo.AutoSize = $false
     $lblInfo.Size = New-Object System.Drawing.Size(648, 20)
+    $lblInfo.AutoEllipsis = $true
     $barFm = New-Object System.Windows.Forms.ProgressBar
     $barFm.Location = New-Object System.Drawing.Point(16, 344)
     $barFm.Size = New-Object System.Drawing.Size(556, 14)
@@ -6451,7 +6500,7 @@ function Show-FileManager {
                 $it = New-Object System.Windows.Forms.ListViewItem('（打不开这个目录）')
                 $it.ForeColor = $cRed; [void]$newItems.Add($it)
                 $lblInfo.ForeColor = $cRed
-                $lblInfo.Text = '读不到这个目录：手机可能已掉线、目录已不存在，或当前系统不允许 ADB 访问。请确认连接后点「刷新」，或点「上一级」返回。'
+                $lblInfo.Text = '读不到这个目录：手机可能已掉线、目录不存在或无访问权限。请点「刷新」重试，或点「上一级」返回。'
             } else {
                 $dirs  = @($r.Items | Where-Object { $_.IsDir } | Sort-Object { $_.Name })
                 $files = @($r.Items | Where-Object { -not $_.IsDir } | Sort-Object { $_.Name })
@@ -7064,6 +7113,7 @@ try {
 
     $lblCardMeta = New-Caption '正在读取设备连接状态' 27 35
     $lblCardMeta.AutoSize = $false; $lblCardMeta.Size = New-Object System.Drawing.Size(330, 18)
+    $lblCardMeta.AutoEllipsis = $true
     $lblCardMeta.ForeColor = $cMuted
 
     $btnFindPhone = New-Object System.Windows.Forms.Button
@@ -7115,6 +7165,7 @@ try {
     $sessLine = New-Object System.Windows.Forms.Panel; $sessLine.Location = New-Object System.Drawing.Point(0, 0); $sessLine.Size = New-Object System.Drawing.Size(488, 1); $sessLine.BackColor = $cLine
     $lblSession = New-Lbl '' 25 8
     $lblSession.AutoSize = $false; $lblSession.Size = New-Object System.Drawing.Size(374, 18)
+    $lblSession.AutoEllipsis = $true
     $lblSession.ForeColor = $cRed; $lblSession.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5, [System.Drawing.FontStyle]::Bold)
     $btnQuickStop = New-SecondaryBtn '■ 停止' 408 4 70 26
     $btnQuickStop.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5, [System.Drawing.FontStyle]::Bold)
@@ -7131,14 +7182,15 @@ try {
     $form.Controls.AddRange(@($btnCastHero, $btnWirelessHero))
 
     # 快捷偏好胶囊栏（与设置实时同步保存）
-    $btnCapAudio     = New-CapsuleBtn '传声音'       20  202 74 28 $settings.audioOn
-    $btnCapScreenOff = New-CapsuleBtn '投屏息屏'     102 202 82 28 $settings.screenOff
-    $btnCapOnTop     = New-CapsuleBtn '窗口置顶'     192 202 82 28 $settings.onTop
-    $resLabelInit    = if ([int]$settings.maxSize -le 0) { '清晰度：原画 ▾' } else { "清晰度：$($settings.maxSize) ▾" }
-    $btnCapRes       = New-CapsuleBtn $resLabelInit 410 202 110 28 $false -Dropdown
+    $btnCapAudio      = New-CapsuleBtn '传声音'       20  202 74 28 $settings.audioOn
+    $btnCapScreenOff  = New-CapsuleBtn '投屏息屏'     102 202 82 28 $settings.screenOff
+    $btnCapOnTop      = New-CapsuleBtn '窗口置顶'     192 202 82 28 $settings.onTop
+    $btnCapBorderless = New-CapsuleBtn '无边框'       282 202 74 28 $settings.borderless
+    $resLabelInit     = if ([int]$settings.maxSize -le 0) { '清晰度：原画 ▾' } else { "清晰度：$($settings.maxSize) ▾" }
+    $btnCapRes        = New-CapsuleBtn $resLabelInit 410 202 110 28 $false -Dropdown
     $resMenu = New-Object System.Windows.Forms.ContextMenuStrip
     $resMenu.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
-    $form.Controls.AddRange(@($btnCapAudio, $btnCapScreenOff, $btnCapOnTop, $btnCapRes))
+    $form.Controls.AddRange(@($btnCapAudio, $btnCapScreenOff, $btnCapOnTop, $btnCapBorderless, $btnCapRes))
 
     # 2x2 功能矩阵
     $btnFiles  = New-ActionCard '文件管理'     '电脑与手机直连互传'     'folder' 20  242 244 64
@@ -7194,7 +7246,7 @@ try {
         $btnCastHero.Top = $heroY; $btnWirelessHero.Top = $heroY
 
         $capY = $btnCastHero.Bottom + $g12
-        foreach ($c in @($btnCapAudio, $btnCapScreenOff, $btnCapOnTop, $btnCapRes)) { $c.Top = $capY }
+        foreach ($c in @($btnCapAudio, $btnCapScreenOff, $btnCapOnTop, $btnCapBorderless, $btnCapRes)) { if ($c) { $c.Top = $capY } }
 
         $gridY1 = $btnCapAudio.Bottom + $g12
         $btnFiles.Top = $gridY1; $btnCamera.Top = $gridY1
@@ -7239,6 +7291,7 @@ try {
     $tt.SetToolTip($btnCapAudio, '开关「把手机声音也传到电脑」（需要 Android 11+）。点一下立即保存。')
     $tt.SetToolTip($btnCapScreenOff, '开关「开始投屏时熄灭手机屏幕」，省电防打扰。点一下立即保存。')
     $tt.SetToolTip($btnCapOnTop, '开关「投屏窗口总在最前」。点一下立即保存。')
+    $tt.SetToolTip($btnCapBorderless, '开关普通投屏与带预览录制的「无边框窗口」。拖动边缘缩放，左 Alt + 左键拖动画面移动，左 Alt+Q 关闭。点一下立即保存。')
     $tt.SetToolTip($btnCapRes, '快速调整投屏最长边清晰度上限。点一下可挑常用档位并自动保存。')
 
     # ---------------- 状态与交互同步 ----------------
@@ -7246,6 +7299,7 @@ try {
         $btnCapAudio.CapData.On = [bool]$settings.audioOn; $btnCapAudio.Invalidate()
         $btnCapScreenOff.CapData.On = [bool]$settings.screenOff; $btnCapScreenOff.Invalidate()
         $btnCapOnTop.CapData.On = [bool]$settings.onTop; $btnCapOnTop.Invalidate()
+        $btnCapBorderless.CapData.On = [bool]$settings.borderless; $btnCapBorderless.Invalidate()
         $btnCapRes.CapData.Text = if ([int]$settings.maxSize -le 0) { '清晰度：原画 ▾' } else { "清晰度：$($settings.maxSize) ▾" }
         $btnCapRes.Invalidate()
     }
@@ -7348,7 +7402,7 @@ try {
             $script:recCardState.Bg = $hasBgRec
             if ($recActive) {
                 $btnRecord.CardData.Title = '停止录制'
-                $btnRecord.CardData.Sub = if ($hasBgRec) { '后台录屏中 · 点此结束（不影响投屏）' } else { '正在录屏 · 点此结束（不影响投屏）' }
+                $btnRecord.CardData.Sub = if ($hasBgRec) { '后台录屏中 · 仅停录屏' } else { '正在录屏 · 仅停录屏' }
                 $btnRecord.CardData.Glyph = 'stop'
                 $btnRecord.CardData.Accent = $true
                 $btnRecord.Text = '停止录制'
@@ -7768,6 +7822,12 @@ try {
         Save-Settings; & $syncCapsules
         & $script:showTempHint $(if ($settings.onTop) { '已开启「窗口置顶」（新投屏生效）' } else { '已关闭「窗口置顶」（新投屏生效）' }) $cText2 3500
     })
+    $btnCapBorderless.Add_Click({
+        if ($script:mainFlow.Busy) { return }
+        $settings.borderless = (-not [bool]$settings.borderless)
+        Save-Settings; & $syncCapsules
+        & $script:showTempHint $(if ($settings.borderless) { '已开启「无边框窗口」（新投屏生效）' } else { '已关闭「无边框窗口」（新投屏生效）' }) $cText2 3500
+    })
     $btnCapRes.Add_Click({
         if ($script:mainFlow.Busy) { return }
         $resMenu.Items.Clear()
@@ -7797,7 +7857,7 @@ try {
     $script:dmFlow = @{ Busy = $false }
     $script:fmFlow = @{ Busy = $false }
     $script:busyCards    = @($btnCastHero, $btnWirelessHero, $btnFiles, $btnCamera, $btnRecord, $btnNd)
-    $script:busyCapsules = @($btnCapAudio, $btnCapScreenOff, $btnCapOnTop, $btnCapRes)
+    $script:busyCapsules = @($btnCapAudio, $btnCapScreenOff, $btnCapOnTop, $btnCapBorderless, $btnCapRes)
     $script:busyLinks    = @($btnFindPhone, $btnShortcuts, $btnSettings, $btnDevices)
     $script:busySnap = @()
     function Set-BusyLook {
@@ -7991,7 +8051,7 @@ try {
         $camSizes = Get-CameraSizes $serial $form
         if ($null -eq $camSizes) { return }
         $form.Cursor = [System.Windows.Forms.Cursors]::Default
-        $dlg = New-Dialog '手机当摄像头' 316 446 $form
+        $dlg = New-Dialog '手机当摄像头' 316 454 $form
         $camState = @{
             Facing = $(if ($settings.camFacing -eq 'front') { 'front' } else { 'back' })
             Orient = $(if ($settings.camOrientation -eq 'port') { 'port' } else { 'land' })
@@ -8010,7 +8070,7 @@ try {
         $cardOrient.Controls.AddRange(@($lOrient, $segOrient, $chkRotate180))
 
         $cardParam = New-Object System.Windows.Forms.Panel
-        $cardParam.Location = New-Object System.Drawing.Point(16, 202); $cardParam.Size = New-Object System.Drawing.Size(284, 112)
+        $cardParam.Location = New-Object System.Drawing.Point(16, 202); $cardParam.Size = New-Object System.Drawing.Size(284, 120)
         Set-CardStyle $cardParam 10 $cWhite $cLine
         $lblRes = New-Lbl '分辨率' 12 14; $lblRes.ForeColor = $cText2; $lblRes.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
         $cbRes = New-Combo @('自动') @('auto') 'auto' 82 11 190
@@ -8079,13 +8139,13 @@ try {
         & $fillZoom $camState.Facing
 
         $cardOpt = New-Object System.Windows.Forms.Panel
-        $cardOpt.Location = New-Object System.Drawing.Point(16, 324); $cardOpt.Size = New-Object System.Drawing.Size(284, 62)
+        $cardOpt.Location = New-Object System.Drawing.Point(16, 332); $cardOpt.Size = New-Object System.Drawing.Size(284, 62)
         Set-CardStyle $cardOpt 10 $cWhite $cLine
         $chkTorch = New-Chk '打开补光灯' $settings.camTorch 12 9
         $chkMic = New-Chk '同时采集麦克风声音' $settings.camMic 12 34
         $cardOpt.Controls.AddRange(@($chkTorch, $chkMic))
 
-        $btnGo = New-PrimaryBtn '开始预览' 16 396 284 38 11
+        $btnGo = New-PrimaryBtn '开始预览' 16 404 284 38 11
         $btnGo.Add_Click({ $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK; $dlg.Close() })
 
         $dlg.Controls.AddRange(@($cardCam, $cardOrient, $cardParam, $cardOpt, $btnGo))
