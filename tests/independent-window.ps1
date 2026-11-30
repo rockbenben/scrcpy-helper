@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path $PSScriptRoot) 'scrcpy-helper.ps1'), [ref]$tokens, [ref]$errors)
@@ -8,7 +8,7 @@ foreach ($name in @(
     'Show-NewDisplay','Show-AppPicker','Read-PhoneAppList','Get-AppFavorites','Move-AppFavorite','Add-AppFavorite','Remove-AppFavorite',
     'Get-AppPickerEntries','Get-AppPickerEntryAtIndex','Get-AppPickerSelectionIndex','Get-NewDisplayArgs','Get-DisplayCompatibilityArgs','Get-HwDecArgs',
     'Get-VideoArgs','Get-ControlArgs','New-Lbl','New-Combo','New-Chk','New-Caption','New-Txt',
-    'Invoke-UiCommand','Invoke-ShortCommand'
+    'Invoke-UiCommand','Invoke-ShortCommand','Get-BorderlessWindowHelp'
 )) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
@@ -81,6 +81,7 @@ function New-PrimaryBtn {
 function New-LinkBtn($Text) { New-PrimaryBtn $Text }
 function New-SecondaryBtn($Text) { New-PrimaryBtn $Text }
 function New-EscCancel {}
+function Test-ResizableBorderlessSupported { return $true }
 function Get-FriendlyName { return 'Test phone' }
 function Get-DeviceDisplay { return @{ W=1080; H=2340; Dpi=420 } }
 function Get-FitWindowArgs { throw 'Independent windows should let scrcpy choose the initial window size' }
@@ -124,6 +125,12 @@ foreach ($ignoreLimits in @($false,$true)) {
                 Check (($fixture.Options -join '|') -ceq ($expected -join '|')) 'Independent window launched with incorrect arguments'
                 Check ($fixture.Options -cnotcontains '--window-borderless') 'Existing settings unexpectedly opened a borderless independent window'
                 Check ($fixture.AudioMode -eq 'on') 'Independent window lost the selected audio mode'
+                $lblMode = $fixture.Picker.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Text -ceq '窗口与显示' } | Select-Object -First 1
+                $cbMode = $fixture.Picker.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.Items.Count -ge 4 -and $_.Items[0] -like '*竖屏*' } | Select-Object -First 1
+                $capNdMove = $fixture.Picker.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Text -like '*拖动画面移动*' } | Select-Object -First 1
+                $lblModeWidth = [Windows.Forms.TextRenderer]::MeasureText($lblMode.Text, $lblMode.Font).Width
+                Check (($lblMode.Left + $lblModeWidth) -lt $cbMode.Left) 'Fallback mode label overlapped the mode dropdown'
+                Check ($capNdMove.MaximumSize.Width -gt 0) 'Fallback borderless hint lacked a maximum width'
             }
         } finally {
             foreach ($control in $fixture.Picker.Controls) {

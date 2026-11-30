@@ -4,6 +4,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path $PSScriptRoot) 'scrcpy-helper.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors.Message -join [Environment]::NewLine) }
 foreach ($name in @('Start-Scrcpy','Split-WindowsArguments','Fm-WinArg','Test-ProcessExited',
+    'Test-ResizableBorderlessSupported','Sync-ResizableFrameWatch',
     'Get-HwDecArgs','Get-DisplayCompatibilityArgs','Get-VideoArgs','Get-AudioArgs','Get-ControlArgs','Get-WindowArgs',
     'Get-MirrorArgs','Get-RecordingArgs','Resolve-RecordingPath')) {
     $definition = $ast.Find({ param($node)
@@ -121,20 +122,44 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
         audioOn=$true; audioSource=''; audioCodec=''
         noControl=$false; stayAwake=$true; screenOff=$true
         fullscreen=$false; onTop=$true; borderless=$true
-        recTimeLimit=120; recBackground=$false; recDir=''
+        recTimeLimit=120; recBackground=$false; recDir=''; extraArgs=''; showConsole=$false
     }
+    if (-not ('Native.Win' -as [type])) {
+        Check (-not (Test-ResizableBorderlessSupported)) 'Resizable borderless unexpectedly reported supported before Native.Win was loaded'
+        $fixture.Clear()
+        $scrcpyProcs = [Collections.ArrayList]::new()
+        Start-Scrcpy (@('-s','usb-1') + @(Get-MirrorArgs -Wireless $false))
+        Check (-not $fixture.LaunchError) "Argument spy failed: $($fixture.LaunchError)"
+        Check ($fixture.Actual -ccontains '--window-borderless' -and -not $fixture.FrameEntry) 'Mirror did not fall back to native borderless when Native.Win was absent'
+    }
+
+    function Test-ResizableBorderlessSupported { return [bool]$fixture.ResizableSupported }
+    $script:frameWatch = [pscustomobject]@{ Enabled=$false }
+    $script:frameWatch | Add-Member ScriptMethod Start { $this.Enabled = $true }
+    $script:frameWatch | Add-Member ScriptMethod Stop  { $this.Enabled = $false }
+
+    $fixture.Clear()
+    $fixture.ResizableSupported = $false
+    $scrcpyProcs = [Collections.ArrayList]::new()
+    Start-Scrcpy (@('-s','usb-1') + @(Get-MirrorArgs -Wireless $false))
+    Check (-not $fixture.LaunchError) "Argument spy failed: $($fixture.LaunchError)"
+    Check ($fixture.Actual -ccontains '--window-borderless' -and -not $fixture.FrameEntry -and -not $script:frameWatch.Enabled) 'Mirror did not keep native borderless when support check failed'
+
+    $fixture.ResizableSupported = $true
+    $scrcpyProcs = [Collections.ArrayList]::new()
     Assert-Arguments @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\a.mp4' -Wireless $false) @(
         '-s','usb-1','-r','C:\rec\a.mp4','--turn-screen-off','-w','--time-limit=120','--always-on-top','--window-borderless'
     ) 'Windowed USB recording arguments'
 
     $fixture.Clear()
+    $fixture.ResizableSupported = $true
     $scrcpyProcs = [Collections.ArrayList]::new()
     $settings.extraArgs = '--window-borderless'
     Start-Scrcpy (@('-s','usb-1') + @(Get-MirrorArgs -Wireless $false))
     Check (-not $fixture.LaunchError) "Argument spy failed: $($fixture.LaunchError)"
     Check ($fixture.Actual -ccontains '--turn-screen-off') 'The mirror did not request screen off'
     Check ($fixture.Actual -cnotcontains '--window-borderless') 'The mirror retained native borderless mode'
-    Check ($fixture.FrameEntry -eq $scrcpyProcs[0]) 'The mirror did not register a resizable frame'
+    Check ($fixture.FrameEntry -eq $scrcpyProcs[0] -and $script:frameWatch.Enabled) 'The mirror did not register a resizable frame or start frameWatch'
     $settings.extraArgs = ''
 
     $settings.keyboard = 'aoa'
@@ -173,6 +198,8 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
 
     $settings.screenOff = $true
     $scrcpyProcs[0].Proc.HasExited = $true
+    Sync-ResizableFrameWatch
+    Check (-not $script:frameWatch.Enabled) 'frameWatch stayed enabled after all resizable borderless sessions exited'
     Assert-Arguments @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\c.mp4' -Wireless $false) @(
         '-s','usb-1','-r','C:\rec\c.mp4','--turn-screen-off','-w','--time-limit=120','--no-window','--no-playback'
     ) 'Background recording after the mirror exited'
@@ -193,9 +220,10 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
     Check (-not $fixture.FrameEntry -and -not $fixture.Title) 'Background recording registered or waited for a resizable frame'
 
     $fixture.Clear()
+    $fixture.ResizableSupported = $true
     $settings.borderless = $false
     Start-Scrcpy (@('-s','usb-1') + @(Get-MirrorArgs -Wireless $false))
-    Check (-not $fixture.LaunchError -and -not $fixture.FrameEntry) 'The mirror did not honor the unchecked borderless setting'
+    Check (-not $fixture.LaunchError -and -not $fixture.FrameEntry -and -not $script:frameWatch.Enabled) 'The mirror did not honor the unchecked borderless setting'
 
     $promptTarget = Resolve-RecordingPath 'mp4' '20261128-053000'
     Check ($promptTarget.Mode -ceq 'prompt') 'Empty recDir did not prompt'
@@ -274,4 +302,93 @@ foreach (`$fn in @('Test-ProcessExited','Wait-ScrcpyExit','Get-ParentProcessId',
     foreach ($dir in [IO.Directory]::GetDirectories($testRoot)) { [IO.Directory]::Delete($dir, $true) }
     [IO.Directory]::Delete($testRoot)
 }
+
+$winBlock = $ast.Find({ param($node) $node -is [Management.Automation.Language.TryStatementAst] -and $node.Extent.Text -like '*Name Win*' }, $true)
+Check ($null -ne $winBlock) 'Native.Win block not found in scrcpy-helper.ps1'
+. ([scriptblock]::Create($winBlock.Extent.Text))
+Check ([Native.Win]::SupportsResizableBorderless()) 'SupportsResizableBorderless returned false on Windows host'
+Check ([Native.Win]::ShouldTriggerBorderlessClose($true, $false, $true, $false, $false, $false)) 'Left Alt + Q did not trigger close'
+Check ([Native.Win]::ShouldTriggerBorderlessClose($true, $true, $false, $false, $false, $false)) 'Cached Left Alt + Q did not trigger close'
+Check (-not [Native.Win]::ShouldTriggerBorderlessClose($true, $false, $false, $true, $false, $false)) 'Right Alt + Q unexpectedly triggered close'
+Check (-not [Native.Win]::ShouldTriggerBorderlessClose($true, $true, $false, $true, $false, $false)) 'Cached Left Alt + Right Alt unexpectedly triggered close'
+Check (-not [Native.Win]::ShouldTriggerBorderlessClose($true, $true, $true, $false, $true, $false)) 'Ctrl + Left Alt + Q unexpectedly triggered close'
+Check (-not [Native.Win]::ShouldTriggerBorderlessClose($true, $true, $true, $false, $false, $true)) 'Shift + Left Alt + Q unexpectedly triggered close'
+Check (-not [Native.Win]::ShouldTriggerBorderlessClose($false, $true, $true, $false, $false, $false)) 'Plain Q unexpectedly triggered close'
+
+# Drive the production callback with stubbed Win32 calls so CI needs neither a desktop nor real input.
+$nativeMembers = $winBlock.Find({ param($node)
+    $node -is [Management.Automation.Language.StringConstantExpressionAst] -and
+    $node.StringConstantType -eq 'SingleQuotedHereString'
+}, $true).Value
+$dragStubs = @{
+    GetWindowThreadProcessId = 'public static uint GetWindowThreadProcessId(System.IntPtr h, out uint pid) { pid = TestProcess; return pid == 0 ? 0u : 1u; }'
+    GetAsyncKeyState = 'private static short GetAsyncKeyState(int key) { return key == VK_LMENU && TestLeftAlt ? short.MinValue : (short)0; }'
+    WindowFromPhysicalPoint = 'private static System.IntPtr WindowFromPhysicalPoint(Point point) { return TestWindow; }'
+    GetForegroundWindow = 'public static System.IntPtr GetForegroundWindow() { return TestWindow; }'
+    GetWindowInfo = 'private static bool GetWindowInfo(System.IntPtr h, ref WindowInfo info) {
+        info.Style = WS_THICKFRAME;
+        info.Window = new Rect { Left = 20, Top = 30 };
+        info.Client = new Rect { Left = 25, Top = 35, Right = 300, Bottom = 300 };
+        return true;
+    }'
+    SetWindowPos = 'private static bool SetWindowPos(System.IntPtr h, System.IntPtr after, int x, int y, int w, int height, uint flags) {
+        TestMoveCount++;
+        TestX = x;
+        TestY = y;
+        return true;
+    }'
+    PostThreadMessageW = 'private static bool PostThreadMessageW(uint thread, uint message, System.IntPtr w, System.IntPtr l) { return true; }'
+    CallNextHookEx = 'private static System.IntPtr CallNextHookEx(System.IntPtr h, int code, System.IntPtr w, System.IntPtr l) { return System.IntPtr.Zero; }'
+}
+foreach ($method in $dragStubs.Keys) {
+    $declaration = "(?m)^\[System\.Runtime\.InteropServices\.DllImport\([^\r\n]+\)\][^\r\n]+\b$method\([^\r\n]*\);\r?$"
+    Check ([regex]::Matches($nativeMembers, $declaration).Count -eq 1) "Could not stub the Win32 declaration of $method"
+    $nativeMembers = [regex]::Replace($nativeMembers, $declaration, $dragStubs[$method])
+}
+$nativeMembers += @'
+
+private static readonly System.IntPtr TestWindow = new System.IntPtr(456);
+public static uint TestProcess = 123;
+public static bool TestLeftAlt = true;
+public static int TestMoveCount, TestX, TestY;
+public static void RegisterTestWindow() { moveWindows[TestWindow] = TestProcess; }
+public static bool SendMouseEvent(int message, int x, int y) {
+    System.IntPtr data = System.Runtime.InteropServices.Marshal.AllocHGlobal(8);
+    try {
+        System.Runtime.InteropServices.Marshal.WriteInt32(data, 0, x);
+        System.Runtime.InteropServices.Marshal.WriteInt32(data, 4, y);
+        return HandleMoveGesture(0, new System.IntPtr(message), data) == consumed;
+    } finally {
+        System.Runtime.InteropServices.Marshal.FreeHGlobal(data);
+    }
+}
+'@
+Add-Type -Namespace NativeTest -Name BorderlessDrag -MemberDefinition $nativeMembers
+$mouseMove = 0x0200; $leftDown = 0x0201; $leftUp = 0x0202
+[NativeTest.BorderlessDrag]::RegisterTestWindow()
+Check ([NativeTest.BorderlessDrag]::SendMouseEvent($leftDown, 110, 120)) 'Left Alt + left button did not start a drag'
+Check (-not [NativeTest.BorderlessDrag]::SendMouseEvent($mouseMove, 130, 150)) 'Drag blocked the pointer from moving'
+Check ([NativeTest.BorderlessDrag]::TestMoveCount -eq 1 -and [NativeTest.BorderlessDrag]::TestX -eq 40 -and
+    [NativeTest.BorderlessDrag]::TestY -eq 60) 'Window did not move with the intercepted button down'
+Check ([NativeTest.BorderlessDrag]::SendMouseEvent($leftUp, 130, 150)) 'The intercepted press did not consume its release'
+[void][NativeTest.BorderlessDrag]::SendMouseEvent($mouseMove, 140, 160)
+Check ([NativeTest.BorderlessDrag]::TestMoveCount -eq 1) 'Window kept moving after the release'
+
+Check ([NativeTest.BorderlessDrag]::SendMouseEvent($leftDown, 110, 120)) 'Another drag did not start'
+[NativeTest.BorderlessDrag]::TestLeftAlt = $false
+Check (-not [NativeTest.BorderlessDrag]::SendMouseEvent($leftDown, 110, 120)) 'An ordinary press after a missed release was consumed'
+[void][NativeTest.BorderlessDrag]::SendMouseEvent($mouseMove, 140, 160)
+Check (-not [NativeTest.BorderlessDrag]::SendMouseEvent($leftUp, 140, 160)) 'An ordinary release was consumed'
+Check ([NativeTest.BorderlessDrag]::TestMoveCount -eq 1) 'An ordinary press after a missed release left the drag active'
+
+[NativeTest.BorderlessDrag]::TestLeftAlt = $true
+foreach ($otherProcess in @(0, 789)) {
+    [NativeTest.BorderlessDrag]::TestProcess = 123
+    Check ([NativeTest.BorderlessDrag]::SendMouseEvent($leftDown, 110, 120)) 'Could not start the target-loss scenario'
+    [NativeTest.BorderlessDrag]::TestProcess = $otherProcess
+    [void][NativeTest.BorderlessDrag]::SendMouseEvent($mouseMove, 140, 160)
+    Check ([NativeTest.BorderlessDrag]::TestMoveCount -eq 1) 'Drag moved a window after its process disappeared or changed'
+    Check (-not [NativeTest.BorderlessDrag]::SendMouseEvent($leftUp, 140, 160)) 'An invalid target left the drag active'
+}
+
 'PASS scrcpy command-line argument regression on PowerShell ' + $PSVersionTable.PSVersion

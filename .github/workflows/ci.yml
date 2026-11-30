@@ -112,6 +112,14 @@ jobs:
         shell: pwsh
         run: ./tests/independent-window.ps1
 
+      - name: UI dialogs regression with Windows PowerShell 5.1
+        shell: powershell
+        run: ./tests/ui-dialogs.ps1
+
+      - name: UI dialogs regression with PowerShell 7
+        shell: pwsh
+        run: ./tests/ui-dialogs.ps1
+
       - name: Settings persistence regression with Windows PowerShell 5.1
         shell: powershell
         run: ./tests/settings-persistence.ps1

@@ -154,10 +154,10 @@ private struct WindowInfo {
 }
 private const int WS_CAPTION = 0x00C00000, WS_THICKFRAME = 0x00040000;
 private const int WS_MINIMIZE = 0x20000000, WS_MAXIMIZE = 0x01000000;
-private const uint SWP_NOSIZE = 0x0001, SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_ASYNCWINDOWPOS = 0x4000;
+private const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_ASYNCWINDOWPOS = 0x4000;
 public static void RemoveCaptionKeepResizeFrame(System.IntPtr h) {
     const int GWL_STYLE = -16;
-    const uint SWP_NOMOVE = 0x0002, SWP_FRAMECHANGED = 0x0020;
+    const uint SWP_FRAMECHANGED = 0x0020;
     var info = new WindowInfo();
     info.Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(WindowInfo));
     if (!GetWindowInfo(h, ref info) || (info.Style & WS_CAPTION) == 0 ||
@@ -193,6 +193,8 @@ private delegate System.IntPtr InputHookProc(int code, System.IntPtr message, Sy
 [System.Runtime.InteropServices.DllImport("user32.dll", ExactSpelling = true)] private static extern int GetMessageW(out Message message, System.IntPtr hwnd, uint first, uint last);
 [System.Runtime.InteropServices.DllImport("user32.dll", ExactSpelling = true)] private static extern bool PostThreadMessageW(uint thread, uint message, System.IntPtr wParam, System.IntPtr lParam);
 [System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling = true)] private static extern System.IntPtr GetModuleHandleW(System.IntPtr name);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true, EntryPoint = "GetModuleHandleW")] private static extern System.IntPtr GetModuleHandleByName(string name);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Ansi, ExactSpelling = true)] private static extern System.IntPtr GetProcAddress(System.IntPtr module, string procName);
 [System.Runtime.InteropServices.DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
 [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern System.IntPtr WindowFromPhysicalPoint(Point point);
 [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
@@ -202,7 +204,8 @@ private static readonly System.Collections.Generic.Dictionary<System.IntPtr, uin
     new System.Collections.Generic.Dictionary<System.IntPtr, uint>();
 private static readonly InputHookProc moveCallback = HandleMoveGesture;
 private static readonly InputHookProc closeCallback = HandleBorderlessClose;
-private const int VK_LMENU = 0xA4;
+private const int VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_LMENU = 0xA4;
+private static int resizableSupport;
 private static bool leftAltDown, closeKeyDown;
 private static System.Threading.Thread moveThread;
 private static uint moveThreadId;
@@ -211,6 +214,28 @@ private static System.IntPtr dragWindow;
 private static uint dragProcess;
 private static Point dragOffset;
 private static readonly System.IntPtr consumed = new System.IntPtr(1);
+
+public static bool SupportsResizableBorderless() {
+    if (resizableSupport != 0) return resizableSupport > 0;
+    var user32 = GetModuleHandleByName("user32.dll");
+    bool ok = user32 != System.IntPtr.Zero &&
+        GetProcAddress(user32, "GetDpiForWindow") != System.IntPtr.Zero &&
+        GetProcAddress(user32, "GetWindowDpiAwarenessContext") != System.IntPtr.Zero &&
+        GetProcAddress(user32, "SetThreadDpiAwarenessContext") != System.IntPtr.Zero &&
+        GetProcAddress(user32, "AdjustWindowRectExForDpi") != System.IntPtr.Zero;
+    resizableSupport = ok ? 1 : -1;
+    return ok;
+}
+public static bool ShouldTriggerBorderlessClose(bool altDownFlag, bool leftAltCached, bool leftAltAsync, bool rightAltAsync, bool ctrlAsync, bool shiftAsync) {
+    if (!altDownFlag || ctrlAsync || shiftAsync) return false;
+    return leftAltAsync || (leftAltCached && !rightAltAsync);
+}
+private static void ClearDragWindow() {
+    if (dragWindow == System.IntPtr.Zero) return;
+    dragWindow = System.IntPtr.Zero;
+    dragProcess = 0;
+    PostThreadMessageW(GetCurrentThreadId(), WM_REFRESH_MOVE_HOOK, System.IntPtr.Zero, System.IntPtr.Zero);
+}
 
 public static void TrackBorderlessMove(System.IntPtr window, uint process) {
     lock (moveWindows) {
@@ -310,11 +335,13 @@ private static System.IntPtr HandleBorderlessClose(int code, System.IntPtr messa
             if (down && altDown) {
                 var window = GetForegroundWindow();
                 if (GetTrackedWindowProcess(window) == 0) return CallNextHookEx(System.IntPtr.Zero, code, message, data);
-                // 右 Alt 也会设置事件标志，右 Alt 按下时不能只凭缓存判定左 Alt。
-                bool leftAltHeld = GetAsyncKeyState(VK_LMENU) < 0 ||
-                    (leftAltDown && GetAsyncKeyState(VK_RMENU) >= 0);
+                // 右 Alt 也会设置事件标志，右 Alt 按下时不能只凭缓存判定左 Alt，同时排除 Ctrl/Shift 组合键。
+                bool shouldClose = ShouldTriggerBorderlessClose(
+                    altDown, leftAltDown,
+                    GetAsyncKeyState(VK_LMENU) < 0, GetAsyncKeyState(VK_RMENU) < 0,
+                    GetAsyncKeyState(VK_CONTROL) < 0, GetAsyncKeyState(VK_SHIFT) < 0);
                 // WM_CLOSE 走 scrcpy 原来的退出流程，录制才能正常写完文件。
-                if (leftAltHeld && PostMessageW(window, WM_CLOSE, System.IntPtr.Zero, System.IntPtr.Zero)) {
+                if (shouldClose && PostMessageW(window, WM_CLOSE, System.IntPtr.Zero, System.IntPtr.Zero)) {
                     closeKeyDown = true;
                     return consumed;
                 }
@@ -329,17 +356,22 @@ private static System.IntPtr HandleMoveGesture(int code, System.IntPtr message, 
         int id = message.ToInt32();
         if (dragWindow != System.IntPtr.Zero) {
             if (id == WM_LBUTTONUP) {
-                dragWindow = System.IntPtr.Zero;
-                PostThreadMessageW(GetCurrentThreadId(), WM_REFRESH_MOVE_HOOK, System.IntPtr.Zero, System.IntPtr.Zero);
+                ClearDragWindow();
                 return consumed;
             }
-            if (id == WM_MOUSEMOVE) {
+            if (id == WM_LBUTTONDOWN) {
+                // 跨权限窗口松开鼠标可能漏掉抬起事件，新的按下先清掉残留拖动状态。
+                ClearDragWindow();
+            } else if (id == WM_MOUSEMOVE) {
                 uint process;
                 GetWindowThreadProcessId(dragWindow, out process);
+                // 钩子已拦截左键按下，系统的按键状态可能仍是松开。拖动以钩子收到的按下和抬起事件为准。
                 if (process == dragProcess) {
                     var point = (Point)System.Runtime.InteropServices.Marshal.PtrToStructure(data, typeof(Point));
                     SetWindowPos(dragWindow, System.IntPtr.Zero, point.X - dragOffset.X, point.Y - dragOffset.Y, 0, 0,
                                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                } else {
+                    ClearDragWindow();
                 }
                 // 只拦截按下与松开，指针本身仍须跟随鼠标移动。
             }
@@ -357,6 +389,10 @@ private static System.IntPtr HandleMoveGesture(int code, System.IntPtr message, 
                 dragWindow = target;
                 dragProcess = process;
                 dragOffset = new Point { X = point.X - info.Window.Left, Y = point.Y - info.Window.Top };
+                if (GetForegroundWindow() != target) {
+                    SetWindowPos(target, System.IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
+                    SetForegroundWindow(target);
+                }
                 return consumed;
             }
         }
@@ -2094,7 +2130,40 @@ function Split-WindowsArguments {
     return @($arguments.ToArray())
 }
 
-# 启动器生成的空占位参数应过滤，用户显式输入的 "" 则需要原样传下去。
+function Test-ResizableBorderlessSupported {
+    if (-not ('Native.Win' -as [type])) { return $false }
+    try { return [bool][Native.Win]::SupportsResizableBorderless() } catch { return $false }
+}
+function Get-BorderlessWindowHelp {
+    param([switch]$Independent)
+    if (-not (Test-ResizableBorderlessSupported)) {
+        $caption = '当前环境仅隐藏标题栏'
+        return @{ Caption = $caption; Tip = "${caption}。关闭「无边框窗口」后重新打开，即可移动和缩放。" }
+    }
+    $resize = if ($Independent) {
+        '拖动窗口边缘或角落时，勾选「固定分辨率」会等比例缩放，取消勾选后安卓虚拟屏随窗口改变大小。'
+    } else {
+        '拖动窗口边缘或角落等比例缩放。'
+    }
+    return @{
+        Caption = '左 Alt + 左键拖动画面移动，左 Alt+Q 关闭。'
+        Tip = "${resize}按住左 Alt，用鼠标左键拖动画面移动窗口。窗口有焦点时按左 Alt+Q 关闭。"
+    }
+}
+function Sync-ResizableFrameWatch {
+    if (-not $script:frameWatch) { return }
+    $hasFrame = $false
+    foreach ($entry in @($scrcpyProcs)) {
+        if ($entry.PSObject.Properties['ResizableFrame'] -and -not (Test-ProcessExited $entry.Proc)) {
+            $hasFrame = $true; break
+        }
+    }
+    if ($hasFrame) {
+        if (-not $script:frameWatch.Enabled) { $script:frameWatch.Start() }
+    } elseif ($script:frameWatch.Enabled) {
+        $script:frameWatch.Stop()
+    }
+}
 function Start-Scrcpy {
     param(
         [string[]]$Options,
@@ -2106,7 +2175,8 @@ function Start-Scrcpy {
         [ValidateSet('Auto', 'On', 'Off')][string]$AudioMode = 'Auto',
         [string]$ReconnectCameraZoom
     )
-    $resizableBorderless = $Options -ccontains '--window-borderless'
+    $resizableBorderless = ($Options -ccontains '--window-borderless') -and (Test-ResizableBorderlessSupported)
+    # 启动器生成的空占位参数应过滤，用户显式输入的 "" 则需要原样传下去。
     $clean = @($Options | Where-Object { $_ -ne '' -and $null -ne $_ }) + @(Split-WindowsArguments $settings.extraArgs)
     if ($resizableBorderless) {
         # SDL 的无边框模式会把拖边区域吃掉。助手的开关统一以普通窗口启动，再去掉标题栏。
@@ -2230,7 +2300,10 @@ function Start-Scrcpy {
         [void](Show-ResultDialog $form '投屏' '投屏窗口没能打开' '投屏在窗口打开前就结束了。到「设置 > 常用」勾选「显示投屏日志窗口」，保存后再投一次，就能看到报错。' ("命令：scrcpy.exe $cmd`r`n退出码：$code") @('ok'))
     } finally {
         $entry.Starting=$false
-        if ($entry.PSObject.Properties['ResizableFrame']) { Update-ScrcpyResizableFrame $entry }
+        if ($entry.PSObject.Properties['ResizableFrame']) {
+            Update-ScrcpyResizableFrame $entry
+            if (Get-Command Sync-ResizableFrameWatch -ErrorAction SilentlyContinue) { Sync-ResizableFrameWatch }
+        }
     }
 }
 
@@ -2367,6 +2440,7 @@ function Release-ExitedProcess {
         }
         [void]$scrcpyProcs.Remove($entry)
     }
+    if (Get-Command Sync-ResizableFrameWatch -ErrorAction SilentlyContinue) { Sync-ResizableFrameWatch }
     $Process.Dispose()
 }
 function Update-ProcessLifecycle {
@@ -2378,6 +2452,7 @@ function Update-ProcessLifecycle {
         if (Test-ProcessExited $entry.Proc) { Release-ExitedProcess $entry.Proc }
         elseif ($entry.PSObject.Properties['ResizableFrame']) { Update-ScrcpyResizableFrame $entry }
     }
+    if (Get-Command Sync-ResizableFrameWatch -ErrorAction SilentlyContinue) { Sync-ResizableFrameWatch }
 }
 # 摘掉一个摄像头看门狗会话并清掉它的临时日志。所有结束路径（用户关窗 / 助手主动停 / 看门狗放弃）都过这里，
 # 所以倍率回传收在这一处：把用户在画面里按出来的倍率写回设置，下次打开面板就是这个值。
@@ -3317,7 +3392,7 @@ function New-EscCancel {
 
 function Show-Settings {
     param($owner)
-    $dlg = New-Dialog '设置' 570 356 $owner
+    $dlg = New-Dialog '设置' 570 372 $owner
     $tt = New-Object System.Windows.Forms.ToolTip
     $tt.AutoPopDelay = 12000
 
@@ -3325,7 +3400,7 @@ function Show-Settings {
     # 右侧是对应的设置面板，按选中项切换显示。
     $nav = New-Object System.Windows.Forms.ListBox
     $nav.Location = New-Object System.Drawing.Point(16, 14)
-    $nav.Size = New-Object System.Drawing.Size(110, 280)
+    $nav.Size = New-Object System.Drawing.Size(110, 296)
     $nav.BorderStyle = 'None'; $nav.BackColor = $cPaper
     $nav.DrawMode = 'OwnerDrawFixed'; $nav.ItemHeight = 33; $nav.IntegralHeight = $false
     $nav.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10.5)
@@ -3354,7 +3429,7 @@ function Show-Settings {
         $fg.Dispose(); $f.Dispose()
     })
     $navDivider = New-Object System.Windows.Forms.Panel
-    $navDivider.Size = New-Object System.Drawing.Size(1, 280); $navDivider.Location = New-Object System.Drawing.Point(133, 14); $navDivider.BackColor = $cLine
+    $navDivider.Size = New-Object System.Drawing.Size(1, 296); $navDivider.Location = New-Object System.Drawing.Point(133, 14); $navDivider.BackColor = $cLine
 
     # ===== 常用（把最常用 / 最重要的几项聚合在第一类） =====
     $tabCommon = New-Object System.Windows.Forms.Panel
@@ -3431,15 +3506,16 @@ function Show-Settings {
     $chkNoCtrl = New-Chk '只投屏，不允许控制手机' $settings.noControl 14 148
     $chkPowerOff = New-Chk '结束投屏后熄灭手机屏幕' $settings.powerOffOnClose 14 176
     $chkTouches = New-Chk '显示触摸点' $settings.showTouches 14 204
-    $chkGamepad = New-Chk '启用手柄（把电脑手柄映射到手机）' $settings.gamepad 14 229
-    $capControlPreset = New-Caption '' 14 260
-    $btnControlPreset = New-SecondaryBtn '' 282 253 128 26
+    $chkGamepad = New-Chk '启用手柄（把电脑手柄映射到手机）' $settings.gamepad 14 232
+    $capControlPreset = New-Caption '' 14 268
+    $capControlPreset.MaximumSize = New-Object System.Drawing.Size(260, 0)
+    $btnControlPreset = New-SecondaryBtn '' 282 261 128 26
     $syncControlPreset = {
         if ($cbKb.Vals[$cbKb.SelectedIndex] -eq 'uhid' -and $cbMouse.Vals[$cbMouse.SelectedIndex] -eq 'uhid') {
             $btnControlPreset.Tag = ''
             $btnControlPreset.Text = '改用默认键鼠'
             $capControlPreset.Text = '默认鼠标移出窗口就能用电脑'
-            $tt.SetToolTip($btnControlPreset, '将键盘和鼠标都选回「默认（推荐）」。点「保存」后重新投屏。')
+            $tt.SetToolTip($btnControlPreset, '将键盘和鼠标都选回「默认（推荐）」，并关闭「只投屏，不允许控制手机」。点「保存」后重新投屏。')
         } else {
             $btnControlPreset.Tag = 'uhid'
             $btnControlPreset.Text = '改用实体键鼠'
@@ -3450,12 +3526,20 @@ function Show-Settings {
     $cbKb.Add_SelectedIndexChanged($syncControlPreset)
     $cbMouse.Add_SelectedIndexChanged($syncControlPreset)
     & $syncControlPreset
+    $syncNoControl = {
+        $canControl = -not $chkNoCtrl.Checked
+        foreach ($ctrl in @($cbKb, $cbMouse, $chkPowerOff, $chkTouches, $chkGamepad)) {
+            $ctrl.Enabled = $canControl
+        }
+    }.GetNewClosure()
+    $chkNoCtrl.Add_CheckedChanged($syncNoControl)
+    & $syncNoControl
     $btnControlPreset.Add_Click({
         # 选中第一项后按钮会刷新，先记下本次要应用的模式。
         $mode = [string]$btnControlPreset.Tag
         $cbKb.SelectedIndex = [array]::IndexOf($cbKb.Vals, $mode)
         $cbMouse.SelectedIndex = [array]::IndexOf($cbMouse.Vals, $mode)
-        if ($mode -eq 'uhid') { $chkNoCtrl.Checked = $false }
+        $chkNoCtrl.Checked = $false
     }.GetNewClosure())
     $tt.SetToolTip($chkTouches, '普通投屏和带预览的录制支持「显示触摸点」。只标出手指实际触摸手机的位置。')
     $tt.SetToolTip($cbKb, "默认键盘通过安卓接口发送输入，可用 Ctrl+V 粘贴中文。模拟实体键盘可用手机输入法。`n$usbInputTip")
@@ -3476,11 +3560,12 @@ function Show-Settings {
     $chkFull = New-Chk '启动即全屏' $settings.fullscreen 14 18
     $chkTop = New-Chk '窗口总在最前' $settings.onTop 14 46
     $chkBorderless = New-Chk '无边框窗口' $settings.borderless 14 74
-    $capBorderless = New-Caption "适用于普通投屏和带预览的录制。`n左 Alt + 左键拖动画面移动。窗口有焦点时按左 Alt+Q 关闭。" 32 99
+    $borderlessHelp = Get-BorderlessWindowHelp
+    $capBorderless = New-Caption "适用于普通投屏和带预览的录制。`n$($borderlessHelp.Caption)" 32 99
     $chkMinTray = New-Chk '最小化时收起到系统托盘（不在任务栏占位）' $settings.minToTray 14 148
     $tt.SetToolTip($chkFull, '投屏后画面直接铺满整个屏幕；在投屏窗口按 左 Alt+f（或 F11）可退出全屏。')
     $tt.SetToolTip($chkTop, '投屏窗口始终浮在其它窗口上方，边看手机边操作电脑很方便。')
-    $tt.SetToolTip($chkBorderless, '适用于普通投屏和带预览的录制。拖动窗口边缘或角落等比例缩放。按住左 Alt，用鼠标左键拖动画面移动窗口。窗口有焦点时按左 Alt+Q 关闭，也可在主界面点「■ 停止」。')
+    $tt.SetToolTip($chkBorderless, "适用于普通投屏和带预览的录制。$($borderlessHelp.Tip)也可在主界面点「■ 停止」。")
     $tt.SetToolTip($chkMinTray, '勾上后点标题栏最小化，助手窗口会收起到右下角托盘区，任务栏不再占位；单击/双击托盘图标还原，右键菜单可退出或停止会话。投屏、录制等功能在托盘下照常运行。')
     $tabWin.Controls.AddRange(@($chkFull, $chkTop, $chkBorderless, $capBorderless, $chkMinTray))
 
@@ -3502,11 +3587,12 @@ function Show-Settings {
     $cbNdDpi = New-Combo $ndDpiLabels $ndDpiValues $ndDpiCurrent 110 73 110
     $chkNoDecor = New-Chk '隐藏独立窗口的系统栏' $settings.ndNoDecor 14 110
     $chkNdBorderlessSet = New-Chk '无边框窗口' $settings.ndBorderless 14 140
-    $capNdBorderlessSet = New-Caption '隐藏标题栏；左 Alt + 左键拖动画面移动，左 Alt+Q 关闭。' 32 165
+    $ndBorderlessHelp = Get-BorderlessWindowHelp -Independent
+    $capNdBorderlessSet = New-Caption $ndBorderlessHelp.Caption 32 165
     $tt.SetToolTip($cbNdSize, '一般选「自动」即可。需要指定尺寸时，可输入宽和高，例如 2560x1440。')
     $tt.SetToolTip($cbNdDpi, '调节独立窗口里的字和按钮大小。显示太大时选「小」。')
     $tt.SetToolTip($chkNoDecor, '隐藏独立窗口里的时间、电量和底部导航栏。想恢复时，取消勾选并重开窗口。')
-    $tt.SetToolTip($chkNdBorderlessSet, '独立窗口默认隐藏标题栏。按住左 Alt，用鼠标左键拖动画面移动窗口。拖动窗口边缘或角落时，勾选「固定分辨率」会等比例缩放，取消勾选后安卓虚拟屏随窗口改变大小。窗口有焦点时按左 Alt+Q 关闭。')
+    $tt.SetToolTip($chkNdBorderlessSet, $ndBorderlessHelp.Tip)
     $tabNd.Controls.AddRange(@(
         (New-Lbl '分辨率：' 14 18), $cbNdSize,
         (New-Caption '可直接输入，如 2560x1440。不填=自动。' 110 46),
@@ -3586,7 +3672,7 @@ function Show-Settings {
     # 把 8 个面板叠放到右侧内容区，只显示选中的那个；导轨切换驱动显示
     $panels = @($tabCommon, $tabVideo, $tabAudio, $tabCtrl, $tabWin, $tabNd, $tabRec, $tabGen)
     foreach ($p in $panels) {
-        $p.Location = New-Object System.Drawing.Point(142, 14); $p.Size = New-Object System.Drawing.Size(412, 280)
+        $p.Location = New-Object System.Drawing.Point(142, 14); $p.Size = New-Object System.Drawing.Size(412, 296)
         $p.BackColor = $cPaper; $p.Visible = $false; $dlg.Controls.Add($p)
     }
     @('常用', '画面', '声音', '控制', '窗口', '独立窗口', '录制', '通用') | ForEach-Object { [void]$nav.Items.Add($_) }
@@ -3597,8 +3683,8 @@ function Show-Settings {
     $dlg.Controls.Add($nav); $dlg.Controls.Add($navDivider)
     $nav.SelectedIndex = 0
 
-    $btnSave = New-PrimaryBtn '保存' 354 308 96 34 10
-    $btnCancel = New-SecondaryBtn '取消' 458 308 96 34
+    $btnSave = New-PrimaryBtn '保存' 354 324 96 34 10
+    $btnCancel = New-SecondaryBtn '取消' 458 324 96 34
     $btnCancel.Add_Click({ $dlg.Close() })
     $btnSave.Add_Click({
         $ndText = $cbNdSize.Text.Trim()
@@ -3663,7 +3749,7 @@ function Show-Settings {
         $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
         $dlg.Close()
     })
-    $btnReset = New-SecondaryBtn '恢复默认' 16 308 110 34
+    $btnReset = New-SecondaryBtn '恢复默认' 16 324 110 34
     $btnReset.Add_Click({
         if ([System.Windows.Forms.MessageBox]::Show('确定把所有设置恢复为默认值吗？', '恢复默认', 'YesNo', 'Warning') -eq 'Yes') {
             foreach ($k in @($defaults.Keys)) { $settings[$k] = $defaults[$k] }
@@ -4347,8 +4433,9 @@ function Show-NewDisplay {
     $cbMode = New-Combo @('竖屏·手机版面（推荐微信/QQ）', '横屏·平板版面', '跟随「设置」里的尺寸', $customLabel) @('portrait', 'landscape', 'settings', 'custom') $settings.ndMode 16 140 284
 
     $chkNdBorderless = New-Chk '无边框窗口' $settings.ndBorderless 12 94
-    $capNdMove = New-Caption '左 Alt + 左键拖动画面移动，左 Alt+Q 关闭。' 30 119
-    $dlgTip.SetToolTip($chkNdBorderless, '按住左 Alt，用鼠标左键拖动画面移动窗口。拖动窗口边缘或角落时，勾选「固定分辨率」会等比例缩放，取消勾选后安卓虚拟屏随窗口改变大小。窗口有焦点时按左 Alt+Q 关闭。')
+    $ndBorderlessHelp = Get-BorderlessWindowHelp -Independent
+    $capNdMove = New-Caption $ndBorderlessHelp.Caption 30 119
+    $dlgTip.SetToolTip($chkNdBorderless, $ndBorderlessHelp.Tip)
     if ($useCards -and $useSeg) {
         $cardApp = New-Object System.Windows.Forms.Panel
         $cardApp.Location = New-Object System.Drawing.Point(16, 12); $cardApp.Size = New-Object System.Drawing.Size(308, 100)
@@ -4364,6 +4451,7 @@ function Show-NewDisplay {
         $lblMode = New-Lbl '窗口与显示' 12 10; $lblMode.ForeColor = $cText2; $lblMode.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
         $cbMode.Location = New-Object System.Drawing.Point(12, 34); $cbMode.Size = New-Object System.Drawing.Size(284, 26)
         $chkFixed = New-Chk '固定分辨率（缩放窗体不改变排版）' $settings.ndFixed 12 66
+        $capNdMove.MaximumSize = New-Object System.Drawing.Size(266, 0)
         $cardMode.Controls.AddRange(@($lblMode, $cbMode, $chkFixed, $chkNdBorderless, $capNdMove))
 
         $cardAudio = New-Object System.Windows.Forms.Panel
@@ -4388,11 +4476,12 @@ function Show-NewDisplay {
         $cb.Location = New-Object System.Drawing.Point(16, 64); $cb.Size = New-Object System.Drawing.Size(288, 28)
         $btnMore.Location = '16,96'; $btnManual.Location = '106,96'
         $lblMode = New-Lbl '窗口与显示' 16 140
-        $cbMode.Location = New-Object System.Drawing.Point(84, 137); $cbMode.Size = New-Object System.Drawing.Size(220, 26)
+        $cbMode.Location = New-Object System.Drawing.Point(98, 137); $cbMode.Size = New-Object System.Drawing.Size(206, 26)
         $chkFixed = New-Chk '固定分辨率（窗口缩放时尺寸不变）' $settings.ndFixed 16 173
         $chkNdBorderless.Location = New-Object System.Drawing.Point(16, 199)
         $capNdMove.Location = New-Object System.Drawing.Point(34, 224)
-        $capMode = New-Caption "勾选「固定分辨率」后，拖动窗口边缘只改变电脑上的显示大小。`n应用分身若黑屏，请改用普通投屏，在手机上打开分身。" 16 249
+        $capNdMove.MaximumSize = New-Object System.Drawing.Size(270, 0)
+        $capMode = New-Caption "勾选「固定分辨率」后，调整窗口大小只改变电脑上的显示。`n应用分身若黑屏，请改用普通投屏，在手机上打开分身。" 16 249
         $capMode.MaximumSize = New-Object System.Drawing.Size(288, 0)
         $lblAudio = New-Lbl '声音' 16 317
         $cbAudio = New-Combo @('自动（同设备避免重音）', '播放（允许此窗口出声）', '静音（这扇窗不出声）') @('auto', 'on', 'off') $ndAudioState.Val 84 314 220
@@ -4552,12 +4641,12 @@ function Show-Shortcuts {
 
     $groups = @(
         @{ Title = '窗口与显示'; Rows = @(
-            @('实体鼠标切回电脑', '单按左 Alt / 左 Win'),
-            @('全屏 / 退出全屏', 'Alt + F / F11'),
-            @('退出投屏窗口', 'Alt + Q'),
-            @('移动无边框窗口', '左 Alt + 左键拖动'),
-            @('消除黑边', 'Alt + W / 双击'),
-            @('显示帧率', 'Alt + I')
+            ,@('实体鼠标切回电脑', '单按左 Alt / 左 Win')
+            ,@('全屏 / 退出全屏', 'Alt + F / F11')
+            ,@('退出投屏窗口', '左 Alt + Q')
+            if (Test-ResizableBorderlessSupported) { ,@('移动无边框窗口', '左 Alt + 左键拖动') }
+            ,@('消除黑边', 'Alt + W / 双击')
+            ,@('显示帧率', 'Alt + I')
         ) },
         @{ Title = '手机操控'; Rows = @(
             @('回到桌面', 'Alt + H'),
@@ -4602,11 +4691,11 @@ function Show-Shortcuts {
             $pair = $rows[$i]
             $act = New-Object System.Windows.Forms.Label
             $act.Text = $pair[0]; $act.AutoSize = $false
-            $act.Location = New-Object System.Drawing.Point(12, ($ry + 4)); $act.Size = New-Object System.Drawing.Size(196, 20)
+            $act.Location = New-Object System.Drawing.Point(12, ($ry + 4)); $act.Size = New-Object System.Drawing.Size(176, 20)
             $act.Font = $fRow; $act.ForeColor = $cInk
             $kbd = New-Object System.Windows.Forms.Label
             $kbd.Text = $pair[1]; $kbd.AutoSize = $false
-            $kbd.Location = New-Object System.Drawing.Point(212, ($ry + 2)); $kbd.Size = New-Object System.Drawing.Size(146, 22)
+            $kbd.Location = New-Object System.Drawing.Point(192, ($ry + 2)); $kbd.Size = New-Object System.Drawing.Size(166, 22)
             $kbd.TextAlign = 'MiddleCenter'; $kbd.Font = $fKbd; $kbd.ForeColor = $cInk; $kbd.BackColor = $cPaper
             $kbd.Add_Paint({
                 param($lbl, $e)
@@ -7333,7 +7422,8 @@ try {
     $tt.SetToolTip($btnCapAudio, '开关「把手机声音也传到电脑」（需要 Android 11+）。点一下立即保存。')
     $tt.SetToolTip($btnCapScreenOff, '开关「开始投屏时熄灭手机屏幕」，省电防打扰。点一下立即保存。')
     $tt.SetToolTip($btnCapOnTop, '开关「投屏窗口总在最前」。点一下立即保存。')
-    $tt.SetToolTip($btnCapBorderless, '开关普通投屏与带预览录制的「无边框窗口」。拖动边缘缩放，左 Alt + 左键拖动画面移动，左 Alt+Q 关闭。点一下立即保存。')
+    $borderlessHelp = Get-BorderlessWindowHelp
+    $tt.SetToolTip($btnCapBorderless, "开关普通投屏与带预览录制的「无边框窗口」。$($borderlessHelp.Tip)点一下立即保存。")
     $tt.SetToolTip($btnCapRes, '快速调整投屏最长边清晰度上限。点一下可挑常用档位并自动保存。')
 
     # ---------------- 状态与交互同步 ----------------
@@ -8325,6 +8415,19 @@ try {
     $timer.Interval = 8000
     $timer.Add_Tick($updateStatus)
 
+    # 无边框窗口快扫定时器：仅在存在可缩放无边框会话时运行，及时去掉新开或退出全屏后的标题栏
+    $script:frameWatch = New-Object System.Windows.Forms.Timer
+    $script:frameWatch.Interval = 150
+    $script:frameWatch.Add_Tick({
+        if ($script:closeState.InProgress) { return }
+        foreach ($entry in @($scrcpyProcs)) {
+            if ($entry.PSObject.Properties['ResizableFrame'] -and -not (Test-ProcessExited $entry.Proc)) {
+                Update-ScrcpyResizableFrame $entry
+            }
+        }
+        Sync-ResizableFrameWatch
+    })
+
     # 摄像头看门狗与运行态条刷新
     $script:camWatch = New-Object System.Windows.Forms.Timer
     $script:camWatch.Interval = 1500
@@ -8489,7 +8592,7 @@ try {
         Request-AppClose $sender $eventArgs $updateStatus
     })
     $form.Add_FormClosed({ try { [Native.Win]::StopBorderlessMove() } catch {} })
-    $form.Add_FormClosed({ Stop-DeviceScans; Update-ProcessLifecycle; $timer.Stop(); $timer.Dispose(); $script:camWatch.Stop(); $script:camWatch.Dispose(); $script:hintRestore.Stop(); $script:hintRestore.Dispose(); Stop-ActivationWaiter; $tray.Visible = $false; $tray.Dispose(); $trayMenu.Dispose() })   # 让激活等待线程退出，否则它阻塞 WaitOne 会钉住进程不退出；托盘图标先隐藏再释放，避免退出后残留幽灵图标
+    $form.Add_FormClosed({ Stop-DeviceScans; Update-ProcessLifecycle; $timer.Stop(); $timer.Dispose(); $script:frameWatch.Stop(); $script:frameWatch.Dispose(); $script:camWatch.Stop(); $script:camWatch.Dispose(); $script:hintRestore.Stop(); $script:hintRestore.Dispose(); Stop-ActivationWaiter; $tray.Visible = $false; $tray.Dispose(); $trayMenu.Dispose() })   # 让激活等待线程退出，否则它阻塞 WaitOne 会钉住进程不退出；托盘图标先隐藏再释放，避免退出后残留幽灵图标
 
     # 必须用非模态消息循环（Show + Application::Run），不能 ShowDialog()：「最小化到托盘」要在
     # 窗口隐藏（Hide）后进程继续存活；实测模态循环在窗口 Hide 的瞬间就直接返回，进程随即退出，
