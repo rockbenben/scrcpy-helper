@@ -7881,12 +7881,14 @@ try {
             $star = if ($settings.defaultDevice -eq $d) { '★ ' } else { '' }
             $chkMark = if ($script:uiState.SelectedSerial -eq $d) { '✓ ' } else { '   ' }
             $mi = New-Object System.Windows.Forms.ToolStripMenuItem("$chkMark$star$(Get-FriendlyName $d -CachedOnly) · $(if ($wl) { 'Wi-Fi' } else { 'USB' })")
-            $serialCopy = $d
+            $mi.Tag = $d
             $mi.Add_Click({
-                $script:uiState.SelectedSerial = $serialCopy
+                param($sender, $eventArgs)
+                $serial = $sender.Tag
+                $script:uiState.SelectedSerial = $serial
                 if ($script:uiState.LastResult) { & $syncDeviceCard $script:uiState.LastResult }
-                & $script:showTempHint "已切换当前设备：$(Get-FriendlyName $serialCopy -CachedOnly)" $cText2 4000
-            }.GetNewClosure())
+                & $script:showTempHint "已切换当前设备：$(Get-FriendlyName $serial -CachedOnly)" $cText2 4000
+            })
             [void]$devMenu.Items.Add($mi)
         }
         [void]$devMenu.Items.Add('-')

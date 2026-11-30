@@ -287,7 +287,7 @@ function Fm-ListDir {
     $scrcpyProcs = @()
     $btnDevices = @{}; $lblFooterMeta = @{}; $lblCardMeta = @{}; $pnlGuide = @{}
     foreach ($name in 'pnlDevTop','btnDevName','btnCastHero','btnWirelessHero') {
-        $control = [pscustomobject]@{ Cursor=$null; CardData=@{} }
+        $control = [pscustomobject]@{ Cursor=$null; CardData=@{}; Height=20 }
         $control | Add-Member ScriptMethod Invalidate {}
         Set-Variable -Name $name -Value $control
     }
@@ -315,7 +315,9 @@ function Fm-ListDir {
     }
     function Start-Scrcpy {
         param($Arguments, [switch]$Recording, [switch]$PassThru)
-        Check ($script:mainFlow.RefreshPending -or $Recording) 'Wireless connection did not request a refresh before launch'
+        if ($fixture.Connection -and -not $Recording) {
+            Check $script:mainFlow.RefreshPending 'Wireless connection did not request a refresh before launch'
+        }
         if ($Recording) { $fixture.Recording = $Arguments }
         else { $fixture.Mirror = $Arguments }
     }
@@ -336,6 +338,27 @@ function Fm-ListDir {
 
     & (Get-ClickAction 'btnRecord')
     Check ($fixture.Recording[1] -ceq $serial -and $fixture.Recording -ccontains '--keep-active') 'The next recording did not use the selected wireless connection'
+
+    $fixture.Connection = $null
+    $script:showTempHint = { param($Text) $fixture.Hint = $Text }
+    $devMenu = [pscustomobject]@{ Items=[Collections.ArrayList]::new() }
+    $devMenu | Add-Member ScriptMethod Show {}
+    $menuClick = Get-ClickAction 'btnDevName'
+    $castClick = Get-ClickAction 'btnCastHero'
+    foreach ($target in @(
+        @{ Index=0; Serial='old-usb'; Pill='USB' },
+        @{ Index=2; Serial=$serial; Pill='Wi-Fi' }
+    )) {
+        & $menuClick
+        $devMenu.Items[$target.Index].PerformClick()
+        Check ($script:uiState.SelectedSerial -ceq $target.Serial -and $script:uiState.PillText -ceq $target.Pill) 'Device menu did not update the current selection and connection badge'
+        Check ($fixture.Hint -like "*$($target.Serial)") 'Device menu did not show the selection hint'
+        & $fixture.Scan @{ Success=$true; Devices=$devices }
+        & $menuClick
+        Check ($devMenu.Items[$target.Index].Text.StartsWith('✓ ')) 'Device menu checkmark did not follow the selection after refresh'
+        & $castClick
+        Check (($fixture.Mirror[0..1] -join ' ') -ceq "-s $($target.Serial)") 'Start mirroring did not use the connection chosen in the device menu'
+    }
 }
 
 function Start-WirelessMirror { param($Owner, $Serial) $fixture.WirelessTarget = $Serial }
