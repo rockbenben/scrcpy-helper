@@ -5158,6 +5158,8 @@ function Show-DeviceManager {
         } else { $btnAuto.Enabled = $false; $btnAuto.Text = '不自动连' }
     }
     $renderDevices = {
+        $state.Active = @(Get-ActiveSerials)
+        $focusedTag = $lv.FocusedItem.Tag
         $selectedSerials = @($lv.SelectedItems | ForEach-Object { $_.Tag.Serial } | Where-Object { $_ })
         $selectedGroups = @($lv.SelectedItems | ForEach-Object { $_.Tag.GroupKey } | Where-Object { $_ })
         $state.Rebuilding = $true
@@ -5239,13 +5241,18 @@ function Show-DeviceManager {
                 $capNoDev.Text = $noDeviceHint
                 $capNoDev.Visible = ($lv.Items.Count -eq 1 -and -not $lv.Items[0].Tag)
             }
+            $focusedItem = $null
             foreach ($it in $lv.Items) {
                 if (($it.Tag.Serial -and $selectedSerials -contains $it.Tag.Serial) -or
                     ($it.Tag.GroupKey -and $selectedGroups -ccontains $it.Tag.GroupKey)) {
                     $it.Selected = $true
-                    $it.Focused = $true
+                }
+                if (($it.Tag.Serial -and $it.Tag.Serial -eq $focusedTag.Serial) -or
+                    ($it.Tag.GroupKey -and $it.Tag.GroupKey -ceq $focusedTag.GroupKey)) {
+                    $focusedItem = $it
                 }
             }
+            if ($focusedItem) { $focusedItem.Focused = $true }
         } finally {
             $lv.EndUpdate()
             $state.Rebuilding = $false
@@ -5266,7 +5273,6 @@ function Show-DeviceManager {
             return
         }
         foreach ($key in $snapshot.Info.Keys) { $script:devInfo[$key]=$snapshot.Info[$key] }
-        $state.Active = @(Get-ActiveSerials)
         $state.Groups = @(Get-DeviceConnectionGroups $snapshot.Devices $snapshot.Identities)
         $state.SnapshotReady=$true
         & $renderDevices

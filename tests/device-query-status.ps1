@@ -550,20 +550,24 @@ foreach ($case in $results) {
     $updateButtons = Get-Action $deviceManager 'updateButtons'
     $grpConn = [System.Windows.Forms.ListViewGroup]::new('Connected')
     $grpKnown = [System.Windows.Forms.ListViewGroup]::new('Known')
-    $lv = [pscustomobject]@{ Items=[Collections.ArrayList]::new(); SelectedItems=@() }
-    $lv | Add-Member ScriptMethod BeginUpdate {}
-    $lv | Add-Member ScriptMethod EndUpdate {}
+    $lv = [System.Windows.Forms.ListView]::new()
+    $lv.View = 'Details'
+    $lv.MultiSelect = $true
+    [void]$lv.Groups.Add($grpConn)
+    [void]$lv.Groups.Add($grpKnown)
+    [void]$lv.Handle
     $capNoDev = @{}
     $noDeviceHint = 'empty device list'
     $groupTip = 'Expand connections'
     foreach ($name in @('btnConnect','btnCast','btnStop','btnAll','btnDisc','btnDefault','btnRename','btnForget','btnAuto')) {
         Set-Variable -Name $name -Value @{ Enabled=$false; Text='' }
     }
-    function Get-ActiveSerials { @() }
+    function Get-ActiveSerials { $fixture.LocalProcesses }
     function Test-AutoConnectExcluded { return $false }
     $settings = @{ defaultDevice=$wifi }
     $script:knownDevices = [ordered]@{}
     $script:devInfo[$wifi] = @{}
+    $fixture = @{ LocalProcesses=@() }
     $state = @{
         Active=@()
         Groups=@(@{ Key='phone:PHONE-ONE'; Connections=@($wifi, $usb) })
@@ -575,6 +579,36 @@ foreach ($case in $results) {
     Check ($lv.Items[0].Text.Contains('Pixel 8') -and $lv.Items[0].Text.EndsWith('★默认')) 'Collapsed group row did not show model name or default marker'
     Check ($lv.Items[0].SubItems[1].Text -ceq '2 条连接') 'Collapsed group row did not show connection count'
 
+    $other = 'phone-two-usb'
+    $state.Groups += @{ Key="adb:$other"; Connections=@($other) }
+    $fixture.LocalProcesses = @($other)
+    & $renderDevices
+    $lv.Items[1].Selected = $true
+    Check ($lv.Items[1].SubItems[2].Text.Contains('投屏中')) 'Device redraw did not show a newly active local session'
+    & $updateButtons
+    Check ($btnStop.Enabled -and -not $btnCast.Enabled) 'Actions did not reflect the active local session'
+    $fixture.LocalProcesses = @()
+    function Show-InputDialog { 'Renamed phone' }
+    function Save-Settings {}
+    & (Get-ClickAction 'btnRename')
+    Check ($lv.Items[1].Text.Contains('Renamed phone') -and -not $lv.Items[1].SubItems[2].Text.Contains('投屏中')) 'Rename redraw kept the ended local session'
+    Check ($lv.Items[1].Selected -and $btnCast.Enabled -and -not $btnStop.Enabled) 'Rename redraw did not restore cast availability'
+
+    $toggleGroup = Get-Action $deviceManager 'toggleGroup'
+    $keyDown = $deviceManager.Find({ param($node)
+        $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Member.Value -eq 'Add_KeyDown' -and
+        $node.Expression.VariablePath.UserPath -ceq 'lv'
+    }, $true).Arguments[0].ScriptBlock.GetScriptBlock()
+    $lv.Items[0].Focused = $true
+    $groupKey = $lv.FocusedItem.Tag.GroupKey
+    foreach ($key in @('Right', 'Left')) {
+        $eventArgs = [System.Windows.Forms.KeyEventArgs]::new([System.Windows.Forms.Keys]$key)
+        & $keyDown $lv $eventArgs
+        Check ($eventArgs.SuppressKeyPress -and $state.Expanded.ContainsKey($groupKey) -eq ($key -eq 'Right')) "Group did not respond to $key"
+        Check ($lv.FocusedItem.Tag.GroupKey -ceq $groupKey -and -not $lv.FocusedItem.Selected -and
+            $lv.SelectedItems.Count -eq 1 -and $lv.SelectedItems[0].Tag.Serial -ceq $other) "Group focus or connection selection changed after $key"
+    }
+
     $state.SnapshotReady = $false
     & $renderDevices
     Check ($lv.Items[0].ForeColor -eq $cMuted -and $capNoDev.Visible -and $capNoDev.Text.Contains('连接状态待确认')) 'Degraded renderDevices did not dim rows or keep pending-status hint'
@@ -583,6 +617,8 @@ foreach ($case in $results) {
     $state.Groups = @()
     & $renderDevices
     Check ($lv.Items.Count -eq 1 -and $lv.Items[0].ForeColor -eq $cMuted) 'Empty device list row did not use muted color'
+
+    $lv.Dispose()
 
     $script:uiState = @{ SelectedSerial=$wifi; PreferredSerials=@($wifi, $usb) }
     Remove-PreferredDeviceConnection $wifi
