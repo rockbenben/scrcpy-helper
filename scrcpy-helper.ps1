@@ -1584,7 +1584,12 @@ function Get-RecordingArgs {
     if ($settings.noControl) { $a += '--no-control' }
     else {
         if ($settings.stayAwake) { $a += $(if ($Wireless) { '--keep-active' } else { '-w' }) }
-        if ($settings.screenOff) { $a += '--turn-screen-off' }
+        # scrcpy 会在退出时恢复由本会话关闭的屏幕。同机投屏已请求息屏时，录制沿用屏幕状态。
+        $screenOffSession = $scrcpyProcs | Where-Object {
+            $_.Serial -ceq $Serial -and $_.TurnsScreenOff -and -not (Test-ProcessExited $_.Proc)
+        } | Select-Object -First 1
+        if ($screenOffSession) { $a += '--no-power-on' }
+        elseif ($settings.screenOff) { $a += '--turn-screen-off' }
     }
     if ([int]$settings.recTimeLimit -gt 0) { $a += "--time-limit=$($settings.recTimeLimit)" }
     if ($settings.recBackground) { $a += @('--no-window', '--no-playback') }
@@ -1865,6 +1870,7 @@ function Start-Scrcpy {
     # 解析目标设备序列号（来自 -s），用于「投屏中」标记 / 「停止这台」，并据此给窗口起友好标题
     $serial = ''
     $winTitle = $null
+    $turnsScreenOff = $false
     for ($i = 0; $i -lt $clean.Count; $i++) {
         $arg = $clean[$i]
         if ($arg -ceq '-s' -and $i + 1 -lt $clean.Count) {
@@ -1875,6 +1881,8 @@ function Start-Scrcpy {
         } elseif ($arg -ceq '--window-title' -and $i + 1 -lt $clean.Count) {
             $i++
             $winTitle = $clean[$i]
+        } elseif ($arg -cin @('-S', '--turn-screen-off')) {
+            $turnsScreenOff = $true
         }
     }
     # 后面的自定义标题会覆盖默认标题，检测窗口时要用 scrcpy 最终收到的值。
@@ -1954,7 +1962,7 @@ function Start-Scrcpy {
     }
     # Audio=本会话是否在电脑上出声（被自动静音的新会话记 false，供后续同设备会话判定「是否已有出声窗口」）
     if (-not $p) { return }
-    $entry=[pscustomobject]@{ Proc=$p; Rec=[bool]$Recording; RecBg=[bool]($Recording -and (@($clean | Where-Object { $_ -eq '--no-window' }).Count -gt 0)); Serial=$serial; Audio=[bool]$playsAudio; Starting=$true; StopInProgress=$false; StopSignalSent=$false; Forced=$false; ExitReported=$false }
+    $entry=[pscustomobject]@{ Proc=$p; Rec=[bool]$Recording; RecBg=[bool]($Recording -and (@($clean | Where-Object { $_ -eq '--no-window' }).Count -gt 0)); Serial=$serial; Audio=[bool]$playsAudio; TurnsScreenOff=$turnsScreenOff; Starting=$true; StopInProgress=$false; StopSignalSent=$false; Forced=$false; ExitReported=$false }
     [void]$scrcpyProcs.Add($entry)
     try {
         if ($PassThru) { $p }

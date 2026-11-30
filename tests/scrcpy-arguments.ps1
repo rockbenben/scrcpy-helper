@@ -3,8 +3,9 @@ $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path $PSScriptRoot) 'scrcpy-helper.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors.Message -join [Environment]::NewLine) }
-foreach ($name in @('Start-Scrcpy','Split-WindowsArguments','Fm-WinArg',
-    'Get-HwDecArgs','Get-DisplayCompatibilityArgs','Get-VideoArgs','Get-AudioArgs','Get-WindowArgs','Get-RecordingArgs','Resolve-RecordingPath')) {
+foreach ($name in @('Start-Scrcpy','Split-WindowsArguments','Fm-WinArg','Test-ProcessExited',
+    'Get-HwDecArgs','Get-DisplayCompatibilityArgs','Get-VideoArgs','Get-AudioArgs','Get-ControlArgs','Get-WindowArgs',
+    'Get-MirrorArgs','Get-RecordingArgs','Resolve-RecordingPath')) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
     }, $true)
@@ -119,14 +120,37 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
     Assert-Arguments @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\a.mp4' -Wireless $false) @(
         '-s','usb-1','-r','C:\rec\a.mp4','-w','--turn-screen-off','--time-limit=120','--always-on-top','--window-borderless'
     ) 'Windowed USB recording arguments'
+
+    $fixture.Clear()
+    $scrcpyProcs = [Collections.ArrayList]::new()
+    Start-Scrcpy (@('-s','usb-1') + @(Get-MirrorArgs -Wireless $false))
+    Check (-not $fixture.LaunchError) "Argument spy failed: $($fixture.LaunchError)"
+    Check ($fixture.Actual -ccontains '--turn-screen-off') 'The mirror did not request screen off'
+
+    $recordingArgs = @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\a.mp4' -Wireless $false)
+    Start-Scrcpy $recordingArgs -Recording
+    Check (-not $fixture.LaunchError) "Argument spy failed: $($fixture.LaunchError)"
+    Assert-Arguments $fixture.Actual @(
+        '-s','usb-1','-r','C:\rec\a.mp4','-w','--no-power-on','--time-limit=120','--always-on-top','--window-borderless',
+        '--window-title=Test-phone · 录制'
+    ) 'Recording alongside a screen-off mirror'
+    $scrcpyProcs[1].Proc.HasExited = $true
+
     Assert-Arguments @(Get-RecordingArgs -Serial '192.0.2.5:5555' -Path 'C:\rec\b.mp4' -Wireless $true) @(
         '-s','192.0.2.5:5555','-r','C:\rec\b.mp4','--keep-active','--turn-screen-off','--time-limit=120','--always-on-top','--window-borderless'
-    ) 'Windowed wireless recording arguments'
+    ) 'Wireless recording with a mirror on another device'
 
     $settings.recBackground = $true
+    $settings.screenOff = $false
+    Assert-Arguments @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\c.mp4' -Wireless $false) @(
+        '-s','usb-1','-r','C:\rec\c.mp4','-w','--no-power-on','--time-limit=120','--no-window','--no-playback'
+    ) 'Background recording after changing the screen-off setting during mirroring'
+
+    $settings.screenOff = $true
+    $scrcpyProcs[0].Proc.HasExited = $true
     Assert-Arguments @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\c.mp4' -Wireless $false) @(
         '-s','usb-1','-r','C:\rec\c.mp4','-w','--turn-screen-off','--time-limit=120','--no-window','--no-playback'
-    ) 'Background recording arguments'
+    ) 'Background recording after the mirror exited'
 
     $settings.noControl = $true
     Assert-Arguments @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\d.mp4' -Wireless $false) @(
