@@ -3669,7 +3669,8 @@ function Show-ScrcpyTextInput {
             'modifier'    { '请松开 Shift / Ctrl 等组合键后再发送。' }
             'clipboard'   { '剪贴板正被占用，请稍后再试。' }
             'window_gone' { '投屏窗口已关闭，无法发送。' }
-            default       { '无法切回投屏窗口，请确认窗口仍在后再试。' }
+            'activate'    { '无法切回投屏窗口，请确认窗口仍在后再试。' }
+            default       { '无法发送粘贴快捷键，请重试。' }
         }
         $caption.ForeColor = $cRed
         $dialog.Activate()
@@ -4821,7 +4822,7 @@ function Show-NewDisplay {
         $dlg.Controls.AddRange(@($l1, $l2, $cb, $btnMore, $btnManual, $lblMode, $cbMode, $chkFixed, $chkNdBorderless, $capNdMove, $capMode, $lblAudio, $cbAudio, $btnGo))
     }
 
-    $dlgTip.SetToolTip($capMode, "打中文：先点手机输入框，按 Ctrl+Shift+F8 打开「快捷输入」，用 Windows 输入法打字，选词后按回车发送（文字会留在剪贴板）。`n手机软键盘：支持虚拟屏输入法的手机可直接调出；用「模拟实体键盘」若未弹出，按左 Alt+K 启用「显示屏幕键盘」。`n实体键盘组词：Android 15+ 在「设置 > 控制」选「模拟实体键盘」并重开窗口，电脑切英文直输、手机切中文（取决于输入法支持）。")
+    $dlgTip.SetToolTip($capMode, "打中文：先点手机输入框，按 Ctrl+Shift+F8 打开「快捷输入」，用 Windows 输入法打字，选词后按回车发送（文字会留在剪贴板）。`n手机软键盘：支持虚拟屏输入法的手机可直接调出；用「模拟实体键盘」若未弹出，按左 Alt+K 启用「显示屏幕键盘」。`n实体键盘组词：Android 15 及以上可到「设置 > 控制」选择「模拟实体键盘」，保存并重开独立窗口，电脑切英文直输、手机切中文（取决于输入法支持）。")
     $btnGo.Enabled = $cb.SelectedIndex -ge 0
     $cb.Add_SelectedIndexChanged({ $btnGo.Enabled = $cb.SelectedIndex -ge 0 })
 
@@ -8346,7 +8347,7 @@ try {
                 Select-CurrentDeviceConnection $serial
                 if ($script:uiState.LastResult) { & $syncDeviceCard $script:uiState.LastResult }
                 $connType = if (Test-Wireless $serial) { 'Wi-Fi' } else { 'USB' }
-                & $script:showTempHint "已切换当前设备：$(Get-FriendlyName $serial -CachedOnly) · $connType" $cText2 4000
+                & $script:showTempHint "已切换当前设备：$connType · $(Get-FriendlyName $serial -CachedOnly)" $cText2 4000
             })
             [void]$devMenu.Items.Add($mi)
         }

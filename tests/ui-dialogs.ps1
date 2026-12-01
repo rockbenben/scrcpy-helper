@@ -269,7 +269,9 @@ try {
         $btnGo = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -ceq '打开独立窗口' } | Select-Object -First 1
         Check ($null -ne $capMode -and $capMode.MaximumSize.Width -gt 0) 'NewDisplay caption lacked Ctrl+Shift+F8 hint or MaximumSize'
         Check ($capMode.Bottom -lt $btnGo.Top) "NewDisplay caption ($($capMode.Bottom)) overlapped launch button ($($btnGo.Top))"
-        Check ((Get-Command Show-NewDisplay).Definition.Contains('`n手机软键盘：')) 'NewDisplay tooltip was not broken into multiple lines'
+        $modeTip = $dlgTip.GetToolTip($capMode)
+        Check ($modeTip.Contains("`n手机软键盘：")) 'NewDisplay tooltip was not broken into multiple lines'
+        Check ($modeTip.Contains('选择「模拟实体键盘」，保存并重开独立窗口')) 'NewDisplay tooltip did not tell users to save the keyboard setting'
     }
     foreach ($supported in @($true, $false)) {
         $fixture.ResizableSupported = $supported
@@ -326,6 +328,15 @@ try {
         $send.PerformClick()
         Check ($textSendStub.Calls -eq 1) 'Send click did not invoke Send-ScrcpyText'
         Check ($caption.Text -like '*组合键*' -and $caption.ForeColor -eq $cRed -and $send.Enabled) 'Quick input did not show red modifier error and re-enable send'
+
+        foreach ($failure in @(
+            @{ Reason = 'activate'; Caption = '无法切回投屏窗口，请确认窗口仍在后再试。' },
+            @{ Reason = 'send'; Caption = '无法发送粘贴快捷键，请重试。' }
+        )) {
+            $textSendStub.Result = @{ Ok = $false; Reason = $failure.Reason }
+            $send.PerformClick()
+            Check ($caption.Text -ceq $failure.Caption -and $send.Enabled) "Incorrect quick input error for $($failure.Reason)"
+        }
 
         $inputBox.Text = '你好世界'
         Check ($caption.Text -ceq '用 Windows 输入法打字，选词后按回车发送。' -and $caption.ForeColor -eq $cMuted) 'Quick input did not restore default caption on edit'

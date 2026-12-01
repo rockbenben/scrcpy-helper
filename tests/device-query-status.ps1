@@ -359,7 +359,7 @@ function Fm-ListDir {
         & $menuClick
         $devMenu.Items[$target.Index].PerformClick()
         Check ($script:uiState.SelectedSerial -ceq $target.Serial -and $script:uiState.PillText -ceq $target.Pill) 'Device menu did not update the current selection and connection badge'
-        Check ($fixture.Hint -like "*$($target.Serial) · $($target.Pill)") 'Device menu did not show the selection hint'
+        Check ($fixture.Hint -ceq "已切换当前设备：$($target.Pill) · $($target.Serial)") 'Device selection hint did not show the connection type before the device name'
         & $fixture.Scan @{ Success=$true; Devices=$devices }
         & $menuClick
         Check ($devMenu.Items[$target.Index].Text.StartsWith('✓ ')) 'Device menu checkmark did not follow the selection after refresh'
