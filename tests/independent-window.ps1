@@ -83,6 +83,7 @@ function New-SecondaryBtn($Text) { New-PrimaryBtn $Text }
 function New-EscCancel {}
 function Test-ResizableBorderlessSupported { return $true }
 function Get-FriendlyName { return 'Test phone' }
+function Get-DevInfo { param($Serial, [switch]$CachedOnly) return @{ Ver=$fixture.Android } }
 function Get-DeviceDisplay { return @{ W=1080; H=2340; Dpi=420 } }
 function Get-FitWindowArgs { throw 'Independent windows should let scrcpy choose the initial window size' }
 function Save-Settings { $fixture.Saves++ }
@@ -136,6 +137,30 @@ foreach ($ignoreLimits in @($false,$true)) {
             foreach ($control in $fixture.Picker.Controls) {
                 if ($control -is [Windows.Forms.Control]) { $control.Dispose() }
             }
+        }
+    }
+}
+foreach ($inputMode in @(
+    @{ Android=15; Keyboard='uhid'; Mouse='uhid'; Expected='--keyboard=uhid|--mouse=uhid' },
+    @{ Android=16; Keyboard='aoa'; Mouse='uhid'; Expected='--mouse=uhid' },
+    @{ Android=15; Keyboard='uhid'; Mouse=''; Expected='--keyboard=uhid' },
+    @{ Android=14; Keyboard='uhid'; Mouse='uhid'; Expected='' },
+    @{ Android=0; Keyboard='uhid'; Mouse='uhid'; Expected='' }
+)) {
+    $settings = @{
+        ndMode='landscape'; ndFixed=$true; ndNoDecor=$false; ndAudio='off'
+        keyboard=$inputMode.Keyboard; mouse=$inputMode.Mouse
+    }
+    $fixture = @{ Android=$inputMode.Android; Scans=0; Pickers=0; Starts=0; Saves=0; Picker=$null }
+    try {
+        & $click
+        Check ($fixture.Starts -eq 1) 'Independent window did not launch with saved input settings'
+        $actualInput = $fixture.Options -match '^--(keyboard|mouse)='
+        Check (($actualInput -join '|') -ceq $inputMode.Expected) "Incorrect independent-window input options for Android $($inputMode.Android): $actualInput"
+        Check ($settings.keyboard -ceq $inputMode.Keyboard -and $settings.mouse -ceq $inputMode.Mouse) 'Independent window changed the saved input modes'
+    } finally {
+        foreach ($control in $fixture.Picker.Controls) {
+            if ($control -is [Windows.Forms.Control]) { $control.Dispose() }
         }
     }
 }

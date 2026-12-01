@@ -3593,7 +3593,7 @@ function Show-Settings {
             $btnControlPreset.Tag = 'uhid'
             $btnControlPreset.Text = '改用实体键鼠'
             $capControlPreset.Text = '关闭「USB 调试（安全设置）」时可试用'
-            $tt.SetToolTip($btnControlPreset, '选中「模拟实体键盘」和「模拟实体鼠标」，并关闭「只投屏，不允许控制手机」。点「保存」后重新投屏。')
+            $tt.SetToolTip($btnControlPreset, '选中「模拟实体键盘」和「模拟实体鼠标」，并关闭「只投屏，不允许控制手机」。点「保存」后重新投屏。Android 15 及以上的独立窗口会沿用「模拟实体键盘」和「模拟实体鼠标」的选择。较早的 Android 版本和选了「USB 直连（仅有线）」的键鼠在独立窗口里使用默认模式。')
         }
     }.GetNewClosure()
     $cbKb.Add_SelectedIndexChanged($syncControlPreset)
@@ -4629,7 +4629,13 @@ function Show-NewDisplay {
         $winLabel = (@($friendly, $appLabel) | Where-Object { $_ }) -join ' · '
         $winLabel = ($winLabel -replace '[\r\n\x00-\x1F"]', ' ').Trim()
         $titleArg = if ($winLabel) { @("--window-title=$winLabel") } else { @() }
-        Start-Scrcpy ($pre + @(Get-DisplayCompatibilityArgs) + @(Get-NewDisplayArgs $ndSz $ndDpi $chkFixed.Checked $settings.ndNoDecor -borderless $chkNdBorderless.Checked) + $titleArg + "--start-app=$target") -AudioMode $effAudio
+        $inputArgs = @()
+        # Android 15 起 scrcpy 才能把 UHID 设备绑定到虚拟屏，避免实体键鼠控制到手机主屏。
+        if (($settings.keyboard -eq 'uhid' -or $settings.mouse -eq 'uhid') -and (Get-DevInfo $serial -CachedOnly).Ver -ge 15) {
+            if ($settings.keyboard -eq 'uhid') { $inputArgs += '--keyboard=uhid' }
+            if ($settings.mouse -eq 'uhid') { $inputArgs += '--mouse=uhid' }
+        }
+        Start-Scrcpy ($pre + @(Get-DisplayCompatibilityArgs) + @(Get-NewDisplayArgs $ndSz $ndDpi $chkFixed.Checked $settings.ndNoDecor -borderless $chkNdBorderless.Checked) + $inputArgs + $titleArg + "--start-app=$target") -AudioMode $effAudio
     }
 }
 
