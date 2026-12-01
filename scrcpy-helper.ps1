@@ -198,6 +198,33 @@ private delegate System.IntPtr InputHookProc(int code, System.IntPtr message, Sy
 [System.Runtime.InteropServices.DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
 [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern System.IntPtr WindowFromPhysicalPoint(Point point);
 [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+[System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool AttachThreadInput(uint from, uint to, bool attach);
+
+public static bool IsTopmost(System.IntPtr window) {
+    const uint WS_EX_TOPMOST = 0x00000008;
+    var info = new WindowInfo { Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(WindowInfo)) };
+    return GetWindowInfo(window, ref info) && (info.ExStyle & WS_EX_TOPMOST) != 0;
+}
+public static bool ActivateInputWindow(System.IntPtr target, System.IntPtr previous) {
+    var foreground = GetForegroundWindow();
+    if (foreground == target) return true;
+    if (foreground != previous) return false;
+    SetForegroundWindow(target);
+    if (GetForegroundWindow() == target) return true;
+
+    // 快捷键在 scrcpy 里按下时，助手还没有前台权限。只在发起窗口仍在前台时切换焦点。
+    uint process;
+    uint previousThread = GetWindowThreadProcessId(previous, out process);
+    uint caller = GetCurrentThreadId();
+    if (previousThread == 0 || caller == previousThread || !AttachThreadInput(caller, previousThread, true)) return false;
+    try {
+        if (GetForegroundWindow() != previous) return false;
+        SetForegroundWindow(target);
+        return GetForegroundWindow() == target;
+    } finally {
+        AttachThreadInput(caller, previousThread, false);
+    }
+}
 
 private const uint WM_QUIT = 0x0012, WM_REFRESH_MOVE_HOOK = 0x8001;
 private static readonly System.Collections.Generic.Dictionary<System.IntPtr, uint> moveWindows =
@@ -206,7 +233,10 @@ private static readonly InputHookProc moveCallback = HandleMoveGesture;
 private static readonly InputHookProc closeCallback = HandleBorderlessClose;
 private const int VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_LMENU = 0xA4;
 private static int resizableSupport;
-private static bool leftAltDown, closeKeyDown;
+private static bool leftAltDown, closeKeyDown, textKeyDown;
+private static readonly System.Collections.Generic.HashSet<uint> textInputProcesses =
+    new System.Collections.Generic.HashSet<uint>();
+private static System.IntPtr textInputTarget;
 private static System.Threading.Thread moveThread;
 private static uint moveThreadId;
 private static bool moveStopping;
@@ -237,18 +267,50 @@ private static void ClearDragWindow() {
     PostThreadMessageW(GetCurrentThreadId(), WM_REFRESH_MOVE_HOOK, System.IntPtr.Zero, System.IntPtr.Zero);
 }
 
+// 共用已有的输入钩子线程，快捷键只拦截本助手启动的可控投屏窗口。
+private static void RefreshInputHooks() {
+    if (moveThread == null) {
+        moveThread = new System.Threading.Thread(RunMoveHook) { IsBackground = true };
+        moveThread.Start();
+    } else if (moveThreadId != 0) {
+        PostThreadMessageW(moveThreadId, WM_REFRESH_MOVE_HOOK, System.IntPtr.Zero, System.IntPtr.Zero);
+    }
+}
+public static void TrackTextInput(uint process) {
+    lock (moveWindows) {
+        if (!moveStopping && textInputProcesses.Add(process)) RefreshInputHooks();
+    }
+}
+public static void UntrackTextInput(uint process) {
+    lock (moveWindows) {
+        if (textInputProcesses.Remove(process)) RefreshInputHooks();
+    }
+}
+public static System.IntPtr TakeTextInputTarget() {
+    lock (moveWindows) {
+        var target = textInputTarget;
+        textInputTarget = System.IntPtr.Zero;
+        return target;
+    }
+}
+private static bool QueueTextInput(System.IntPtr window) {
+    uint process;
+    GetWindowThreadProcessId(window, out process);
+    lock (moveWindows) {
+        if (!textInputProcesses.Contains(process)) return false;
+        var name = new System.Text.StringBuilder(32);
+        GetClassNameW(window, name, name.Capacity);
+        if (name.ToString() != "SDL_app") return false;
+        textInputTarget = window;
+        return true;
+    }
+}
 public static void TrackBorderlessMove(System.IntPtr window, uint process) {
     lock (moveWindows) {
         uint previous;
         if (moveStopping || (moveWindows.TryGetValue(window, out previous) && previous == process)) return;
         moveWindows[window] = process;
-        if (moveThread == null) {
-            moveThread = new System.Threading.Thread(RunMoveHook) { IsBackground = true };
-            moveThread.Start();
-        }
-        else if (moveThreadId != 0) {
-            PostThreadMessageW(moveThreadId, WM_REFRESH_MOVE_HOOK, System.IntPtr.Zero, System.IntPtr.Zero);
-        }
+        RefreshInputHooks();
     }
 }
 public static void UntrackBorderlessMove(System.IntPtr window) {
@@ -262,6 +324,8 @@ public static void StopBorderlessMove() {
     lock (moveWindows) {
         moveStopping = true;
         moveWindows.Clear();
+        textInputProcesses.Clear();
+        textInputTarget = System.IntPtr.Zero;
         if (moveThreadId != 0) PostThreadMessageW(moveThreadId, WM_QUIT, System.IntPtr.Zero, System.IntPtr.Zero);
     }
 }
@@ -271,8 +335,8 @@ private static void RunMoveHook() {
     var keyboardHook = System.IntPtr.Zero;
     try {
         // 钩子要独立于助手的 UI 等待。用每显示器 DPI 感知，让鼠标和窗口坐标都按物理像素处理。
-        if (SetThreadDpiAwarenessContext(new System.IntPtr(-4)) == System.IntPtr.Zero &&
-            SetThreadDpiAwarenessContext(new System.IntPtr(-3)) == System.IntPtr.Zero) return;
+        if (SupportsResizableBorderless() && SetThreadDpiAwarenessContext(new System.IntPtr(-4)) == System.IntPtr.Zero)
+            SetThreadDpiAwarenessContext(new System.IntPtr(-3));
         Message message;
         PeekMessageW(out message, System.IntPtr.Zero, 0, 0, 0);
         lock (moveWindows) {
@@ -280,16 +344,21 @@ private static void RunMoveHook() {
             moveThreadId = GetCurrentThreadId();
         }
         do {
-            bool needed;
-            lock (moveWindows) { needed = moveWindows.Count != 0 || dragWindow != System.IntPtr.Zero || closeKeyDown; }
-            if (needed) {
-                var module = GetModuleHandleW(System.IntPtr.Zero);
-                if (mouseHook == System.IntPtr.Zero) mouseHook = SetWindowsHookExW(WH_MOUSE_LL, moveCallback, module, 0);
-                if (keyboardHook == System.IntPtr.Zero) keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, closeCallback, module, 0);
-            } else {
-                if (mouseHook != System.IntPtr.Zero) UnhookWindowsHookEx(mouseHook);
-                if (keyboardHook != System.IntPtr.Zero) UnhookWindowsHookEx(keyboardHook);
-                mouseHook = keyboardHook = System.IntPtr.Zero;
+            bool needMouse, needKeyboard;
+            lock (moveWindows) {
+                needMouse = moveWindows.Count != 0 || dragWindow != System.IntPtr.Zero;
+                needKeyboard = needMouse || closeKeyDown || textKeyDown || textInputProcesses.Count != 0;
+            }
+            var module = GetModuleHandleW(System.IntPtr.Zero);
+            if (needMouse && mouseHook == System.IntPtr.Zero) mouseHook = SetWindowsHookExW(WH_MOUSE_LL, moveCallback, module, 0);
+            if (!needMouse && mouseHook != System.IntPtr.Zero) {
+                UnhookWindowsHookEx(mouseHook);
+                mouseHook = System.IntPtr.Zero;
+            }
+            if (needKeyboard && keyboardHook == System.IntPtr.Zero) keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, closeCallback, module, 0);
+            if (!needKeyboard && keyboardHook != System.IntPtr.Zero) {
+                UnhookWindowsHookEx(keyboardHook);
+                keyboardHook = System.IntPtr.Zero;
                 leftAltDown = false;
             }
         } while (GetMessageW(out message, System.IntPtr.Zero, 0, 0) > 0);
@@ -311,6 +380,7 @@ private static uint GetTrackedWindowProcess(System.IntPtr window) {
 }
 private static System.IntPtr HandleBorderlessClose(int code, System.IntPtr message, System.IntPtr data) {
     const int WM_KEYDOWN = 0x0100, WM_SYSKEYDOWN = 0x0104, VK_Q = 0x51, VK_MENU = 0x12, VK_RMENU = 0xA5;
+    const int VK_F8 = 0x77, VK_LWIN = 0x5B, VK_RWIN = 0x5C;
     const int LLKHF_EXTENDED = 0x01, LLKHF_ALTDOWN = 0x20;
     const uint WM_CLOSE = 0x0010;
     if (code == 0) {
@@ -321,6 +391,20 @@ private static System.IntPtr HandleBorderlessClose(int code, System.IntPtr messa
         // 直接跟踪 Alt 的按键事件，避免合键太快时 SDL 没读到修饰键状态。
         if (key == VK_LMENU || (key == VK_MENU && (flags & LLKHF_EXTENDED) == 0)) {
             leftAltDown = down;
+        } else if (key == VK_F8) {
+            if (textKeyDown) {
+                if (!down) {
+                    textKeyDown = false;
+                    PostThreadMessageW(GetCurrentThreadId(), WM_REFRESH_MOVE_HOOK, System.IntPtr.Zero, System.IntPtr.Zero);
+                }
+                return consumed;
+            }
+            if (down && (flags & LLKHF_ALTDOWN) == 0 && GetAsyncKeyState(VK_CONTROL) < 0 &&
+                GetAsyncKeyState(VK_SHIFT) < 0 && GetAsyncKeyState(VK_LWIN) >= 0 && GetAsyncKeyState(VK_RWIN) >= 0 &&
+                QueueTextInput(GetForegroundWindow())) {
+                textKeyDown = true;
+                return consumed;
+            }
         } else if (key == VK_Q) {
             // 切换窗口期间可能漏掉 Alt 松键，普通 Q 以本次事件的修饰键为准。
             bool altDown = (flags & LLKHF_ALTDOWN) != 0;
@@ -2209,7 +2293,8 @@ function Start-Scrcpy {
         $clean += "--camera-zoom=$ReconnectCameraZoom"
     }
     $Recording=[switch]($Recording -or @($clean | Where-Object { $_ -eq '-r' -or $_ -eq '--record' -or $_ -like '--record=*' }).Count -gt 0)
-    $isCamera = @($clean | Where-Object { $_ -like '--video-source=camera*' }).Count -gt 0
+    $isCamera = $false
+    $keyboardDisabled = $false
     # 解析目标设备序列号（来自 -s），用于「投屏中」标记 / 「停止这台」，并据此给窗口起友好标题
     $serial = ''
     $winTitle = $null
@@ -2224,6 +2309,14 @@ function Start-Scrcpy {
         } elseif ($arg -ceq '--window-title' -and $i + 1 -lt $clean.Count) {
             $i++
             $winTitle = $clean[$i]
+        } elseif ($arg.StartsWith('--video-source=', [StringComparison]::Ordinal)) {
+            $isCamera = $arg -ceq '--video-source=camera'
+        } elseif ($arg -ceq '--video-source' -and $i + 1 -lt $clean.Count) {
+            $isCamera = $clean[++$i] -ceq 'camera'
+        } elseif ($arg.StartsWith('--keyboard=', [StringComparison]::Ordinal)) {
+            $keyboardDisabled = $arg -ceq '--keyboard=disabled'
+        } elseif ($arg -ceq '--keyboard' -and $i + 1 -lt $clean.Count) {
+            $keyboardDisabled = $clean[++$i] -ceq 'disabled'
         } elseif ($arg -cin @('-S', '--turn-screen-off')) {
             $turnsScreenOff = $true
         }
@@ -2310,6 +2403,14 @@ function Start-Scrcpy {
         $entry | Add-Member ResizableFrame @{ Handle=[IntPtr]::Zero }
     }
     [void]$scrcpyProcs.Add($entry)
+    if ($script:textInputWatch -and -not $isCamera -and -not $keyboardDisabled -and
+        -not @($clean | Where-Object { $_ -cin @('-n','-N','--no-control','--no-window','--no-playback','--no-video-playback','--no-video','--no-clipboard-autosync','--legacy-paste','--otg') }).Count) {
+        try {
+            [Native.Win]::TrackTextInput($p.Id)
+            $entry | Add-Member TextInputProcessId $p.Id
+            $script:textInputWatch.Start()
+        } catch {}
+    }
     try {
         if ($PassThru) { $p }
         # 三类不在此等待：摄像头会话有看门狗负责反馈；后台录制本来就没有窗口；勾了「显示控制台」的用户已经在看输出
@@ -2460,7 +2561,13 @@ function Release-ExitedProcess {
         if ($entry.PSObject.Properties['ResizableFrame'] -and $entry.ResizableFrame.Handle -ne [IntPtr]::Zero) {
             try { [Native.Win]::UntrackBorderlessMove($entry.ResizableFrame.Handle) } catch {}
         }
+        if ($entry.PSObject.Properties['TextInputProcessId']) {
+            try { [Native.Win]::UntrackTextInput($entry.TextInputProcessId) } catch {}
+        }
         [void]$scrcpyProcs.Remove($entry)
+    }
+    if ($script:textInputWatch -and -not @($scrcpyProcs | Where-Object { $_.PSObject.Properties['TextInputProcessId'] }).Count) {
+        $script:textInputWatch.Stop()
     }
     if (Get-Command Sync-ResizableFrameWatch -ErrorAction SilentlyContinue) { Sync-ResizableFrameWatch }
     $Process.Dispose()
@@ -3450,6 +3557,71 @@ function New-EscCancel {
     $c = New-Object System.Windows.Forms.Button
     $c.DialogResult = 'Cancel'; $c.Size = New-Object System.Drawing.Size(0, 0); $c.TabStop = $false
     [void]$dlg.Controls.Add($c); $dlg.CancelButton = $c
+}
+
+# ---------------- 快捷输入 ----------------
+function Send-ScrcpyText {
+    param([IntPtr]$Window, [IntPtr]$DialogWindow, $Entry, [string]$Text)
+    if (Test-ProcessExited $Entry.Proc) { return $false }
+    [uint32]$windowProcess = 0
+    [void][Native.Win]::GetWindowThreadProcessId($Window, [ref]$windowProcess)
+    if ($windowProcess -ne $Entry.TextInputProcessId) { return $false }
+    if ([System.Windows.Forms.Control]::ModifierKeys -ne 'None') { return $false }
+
+    # scrcpy 收到 Ctrl+V 才会读取剪贴板，过早还原会把原来的剪贴板内容发到手机。
+    $data = [System.Windows.Forms.DataObject]::new([System.Windows.Forms.DataFormats]::UnicodeText, $Text)
+    [System.Windows.Forms.Clipboard]::SetDataObject($data, $true, 2, 20)
+    [void][Native.Win]::GetWindowThreadProcessId($Window, [ref]$windowProcess)
+    if ($windowProcess -ne $Entry.TextInputProcessId -or (Test-ProcessExited $Entry.Proc)) { return $false }
+    if (-not [Native.Win]::ActivateInputWindow($Window, $DialogWindow)) { return $false }
+    [System.Windows.Forms.SendKeys]::SendWait('^v')
+    return $true
+}
+
+function Show-ScrcpyTextInput {
+    param($Owner, [IntPtr]$Window, $Entry)
+    $dialog = New-Dialog '快捷输入' 390 120 $Owner
+    $dialog.StartPosition = 'CenterScreen'
+    $dialog.TopMost = [Native.Win]::IsTopmost($Window)
+    $caption = New-Caption '用 Windows 输入法打字，选词后按回车发送。' 12 12
+    $inputBox = New-Txt 12 36 366 26
+    $inputBox.AccessibleName = '快捷输入文字'
+    $send = New-PrimaryBtn '发送' 294 76 84 30 10
+    $send.Enabled = $false
+    $inputBox.Add_TextChanged({ $send.Enabled = $inputBox.Text.Length -gt 0 })
+    $send.Add_Click({
+        if (-not $inputBox.Text.Length -or [Native.Win]::GetForegroundWindow() -ne $dialog.Handle) { return }
+        $send.Enabled = $false
+        $sent = $false
+        try { $sent = Send-ScrcpyText $Window $dialog.Handle $Entry $inputBox.Text } catch {}
+        if ($sent) { $dialog.Close(); return }
+        $caption.Text = '无法发送，请确认投屏窗口仍在，再试一次。'
+        $dialog.Activate()
+        $inputBox.Focus() | Out-Null
+        $send.Enabled = $true
+    })
+    $dialog.Controls.AddRange(@($caption, $inputBox, $send))
+    $dialog.AcceptButton = $send
+    New-EscCancel $dialog
+    $dialog.Add_Shown({
+        if ([Native.Win]::ActivateInputWindow($dialog.Handle, $Window)) {
+            $inputBox.Focus() | Out-Null
+        }
+    })
+    try { [void]$dialog.ShowDialog() } finally { $dialog.Dispose() }
+}
+
+function Receive-ScrcpyTextInput {
+    param($Owner)
+    $window = [Native.Win]::TakeTextInputTarget()
+    if ($window -eq [IntPtr]::Zero -or $script:textInputOpen -or $script:closeState.InProgress -or
+        [Native.Win]::GetForegroundWindow() -ne $window) { return }
+    [uint32]$windowProcess = 0
+    [void][Native.Win]::GetWindowThreadProcessId($window, [ref]$windowProcess)
+    $entry = $scrcpyProcs | Where-Object { $_.TextInputProcessId -eq $windowProcess -and -not (Test-ProcessExited $_.Proc) } | Select-Object -First 1
+    if (-not $entry) { return }
+    $script:textInputOpen = $true
+    try { Show-ScrcpyTextInput $Owner $window $entry } finally { $script:textInputOpen = $false }
 }
 
 function Show-Settings {
@@ -4566,7 +4738,7 @@ function Show-NewDisplay {
         $dlg.Controls.AddRange(@($l1, $l2, $cb, $btnMore, $btnManual, $lblMode, $cbMode, $chkFixed, $chkNdBorderless, $capNdMove, $capMode, $lblAudio, $cbAudio, $btnGo))
     }
 
-    $dlgTip.SetToolTip($capMode, '在支持虚拟屏输入法的手机上，点独立窗口里的输入框可调出手机软键盘。使用「模拟实体键盘」时，若软键盘没弹出，可在窗口里按左 Alt+K，打开手机的实体键盘设置并启用「显示屏幕键盘」。想用电脑键盘让手机输入法组词，Android 15 及以上可到「设置 > 控制」选择「模拟实体键盘」，保存并重开独立窗口。把 Windows 输入法切到英文直输，手机输入法切到中文，能否组词取决于手机输入法是否支持实体键盘。若仍只输入字母，可在电脑上的文本编辑器里打好中文并复制，再回独立窗口按 Ctrl+V 粘贴。')
+    $dlgTip.SetToolTip($capMode, '先点手机输入框，按 Ctrl+Shift+F8 打开「快捷输入」，用 Windows 输入法打字，选词后按回车发送。发送的文字会留在剪贴板。在支持虚拟屏输入法的手机上，点独立窗口里的输入框可调出手机软键盘。使用「模拟实体键盘」时，若软键盘没弹出，可在窗口里按左 Alt+K，打开手机的实体键盘设置并启用「显示屏幕键盘」。想用电脑键盘让手机输入法组词，Android 15 及以上可到「设置 > 控制」选择「模拟实体键盘」，保存并重开独立窗口。把 Windows 输入法切到英文直输，手机输入法切到中文，能否组词取决于手机输入法是否支持实体键盘。若仍只输入字母，可在电脑上的文本编辑器里打好中文并复制，再回独立窗口按 Ctrl+V 粘贴。')
     $btnGo.Enabled = $cb.SelectedIndex -ge 0
     $cb.Add_SelectedIndexChanged({ $btnGo.Enabled = $cb.SelectedIndex -ge 0 })
 
@@ -4741,6 +4913,7 @@ function Show-Shortcuts {
             @('锁屏 / 点亮 · 息屏继续投', 'Alt + P · Alt + O'),
             @('唤醒并点亮手机屏幕', 'Alt + Shift + O'),
             @('通知栏 展开 / 收起', 'Alt + N / Shift+N'),
+            @('快捷输入', 'Ctrl + Shift + F8'),
             @('复制到电脑 / 粘贴到手机', 'Alt + C / Alt + V')
         ) },
         @{ Title = '旋转与暂停'; Rows = @(
@@ -8623,6 +8796,12 @@ try {
     $timer.Interval = 8000
     $timer.Add_Tick($updateStatus)
 
+    if ('Native.Win' -as [type]) {
+        $script:textInputWatch = New-Object System.Windows.Forms.Timer
+        $script:textInputWatch.Interval = 80
+        $script:textInputWatch.Add_Tick({ Receive-ScrcpyTextInput $form })
+    }
+
     # 无边框窗口快扫定时器：仅在存在可缩放无边框会话时运行，及时去掉新开或退出全屏后的标题栏
     $script:frameWatch = New-Object System.Windows.Forms.Timer
     $script:frameWatch.Interval = 150
@@ -8799,7 +8978,10 @@ try {
         param($sender,$eventArgs)
         Request-AppClose $sender $eventArgs $updateStatus
     })
-    $form.Add_FormClosed({ try { [Native.Win]::StopBorderlessMove() } catch {} })
+    $form.Add_FormClosed({
+        if ($script:textInputWatch) { $script:textInputWatch.Stop(); $script:textInputWatch.Dispose(); $script:textInputWatch = $null }
+        try { [Native.Win]::StopBorderlessMove() } catch {}
+    })
     $form.Add_FormClosed({ Stop-DeviceScans; Update-ProcessLifecycle; $timer.Stop(); $timer.Dispose(); $script:frameWatch.Stop(); $script:frameWatch.Dispose(); $script:camWatch.Stop(); $script:camWatch.Dispose(); $script:hintRestore.Stop(); $script:hintRestore.Dispose(); Stop-ActivationWaiter; $tray.Visible = $false; $tray.Dispose(); $trayMenu.Dispose() })   # 让激活等待线程退出，否则它阻塞 WaitOne 会钉住进程不退出；托盘图标先隐藏再释放，避免退出后残留幽灵图标
 
     # 必须用非模态消息循环（Show + Application::Run），不能 ShowDialog()：「最小化到托盘」要在

@@ -330,6 +330,10 @@ $dragStubs = @{
     }'
     WindowFromPhysicalPoint = 'private static System.IntPtr WindowFromPhysicalPoint(Point point) { return TestWindow; }'
     GetForegroundWindow = 'public static System.IntPtr GetForegroundWindow() { return TestWindow; }'
+    GetClassNameW = 'public static int GetClassNameW(System.IntPtr h, System.Text.StringBuilder text, int max) {
+        text.Append(TestClass);
+        return TestClass.Length;
+    }'
     GetWindowInfo = 'private static bool GetWindowInfo(System.IntPtr h, ref WindowInfo info) {
         info.Style = WS_THICKFRAME;
         info.Window = new Rect { Left = 20, Top = 30 };
@@ -356,6 +360,18 @@ private static readonly System.IntPtr TestWindow = new System.IntPtr(456);
 public static uint TestProcess = 123;
 public static bool TestLeftAlt = true, TestCtrl = false, TestShift = false;
 public static int TestMoveCount, TestX, TestY;
+public static string TestClass = "SDL_app";
+public static void RegisterTextInputForTest() { textInputProcesses.Add(TestProcess); }
+public static bool SendTextInputKey(int message, int flags) {
+    System.IntPtr data = System.Runtime.InteropServices.Marshal.AllocHGlobal(12);
+    try {
+        System.Runtime.InteropServices.Marshal.WriteInt32(data, 0, 0x77);
+        System.Runtime.InteropServices.Marshal.WriteInt32(data, 8, flags);
+        return HandleBorderlessClose(0, new System.IntPtr(message), data) == consumed;
+    } finally {
+        System.Runtime.InteropServices.Marshal.FreeHGlobal(data);
+    }
+}
 public static void RegisterTestWindow() { moveWindows[TestWindow] = TestProcess; }
 public static bool SendMouseEvent(int message, int x, int y) {
     System.IntPtr data = System.Runtime.InteropServices.Marshal.AllocHGlobal(8);
@@ -405,5 +421,22 @@ foreach ($mod in @('TestCtrl', 'TestShift')) {
     Check ([NativeTest.BorderlessDrag]::TestMoveCount -eq 1) "$mod + Left Alt moved the window"
     [NativeTest.BorderlessDrag]::$mod = $false
 }
+
+[NativeTest.BorderlessDrag]::TestCtrl = $true
+[NativeTest.BorderlessDrag]::TestShift = $true
+Check (-not [NativeTest.BorderlessDrag]::SendTextInputKey(0x0100, 0)) 'Shortcut intercepted an unregistered process'
+[NativeTest.BorderlessDrag]::RegisterTextInputForTest()
+[NativeTest.BorderlessDrag]::TestClass = 'OtherWindow'
+Check (-not [NativeTest.BorderlessDrag]::SendTextInputKey(0x0100, 0)) 'Shortcut intercepted a non-SDL window'
+[NativeTest.BorderlessDrag]::TestClass = 'SDL_app'
+Check (-not [NativeTest.BorderlessDrag]::SendTextInputKey(0x0104, 0x20)) 'Shortcut intercepted an additional Alt modifier'
+[NativeTest.BorderlessDrag]::TestShift = $false
+Check (-not [NativeTest.BorderlessDrag]::SendTextInputKey(0x0100, 0)) 'Shortcut intercepted Ctrl+F8'
+[NativeTest.BorderlessDrag]::TestShift = $true
+Check ([NativeTest.BorderlessDrag]::SendTextInputKey(0x0100, 0)) 'Shortcut did not open on Ctrl+Shift+F8'
+Check ([NativeTest.BorderlessDrag]::TakeTextInputTarget() -eq [IntPtr]456) 'Shortcut did not capture the foreground SDL window'
+Check ([NativeTest.BorderlessDrag]::SendTextInputKey(0x0100, 0)) 'A held shortcut leaked a repeat event'
+Check ([NativeTest.BorderlessDrag]::TakeTextInputTarget() -eq [IntPtr]::Zero) 'A held shortcut queued a duplicate dialog'
+Check ([NativeTest.BorderlessDrag]::SendTextInputKey(0x0101, 0)) 'Shortcut did not consume its release'
 
 'PASS scrcpy command-line argument regression on PowerShell ' + $PSVersionTable.PSVersion
