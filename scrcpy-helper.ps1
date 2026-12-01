@@ -1943,7 +1943,8 @@ function Get-NewDisplayArgs {
     param($sz = $settings.ndSize, $dpi = $settings.ndDpi, [bool]$fixed = $settings.ndFixed, [bool]$noDecor = $settings.ndNoDecor,
         [bool]$borderless = $settings.ndBorderless)
     $nd = if ($sz -and $dpi) { "--new-display=$sz/$dpi" } elseif ($sz) { "--new-display=$sz" } elseif ($dpi) { "--new-display=/$dpi" } else { '--new-display' }
-    $a = @($nd)
+    # 安卓默认可能把虚拟屏的输入法显示在手机主屏。
+    $a = @($nd, '--display-ime-policy=local')
     # 固定分辨率时不加 --flex-display，避免调整电脑窗口大小时安卓应用重新排版。
     if (-not $fixed) { $a += '--flex-display' }
     if ($noDecor) { $a += '--no-vd-system-decorations' }
@@ -4565,6 +4566,7 @@ function Show-NewDisplay {
         $dlg.Controls.AddRange(@($l1, $l2, $cb, $btnMore, $btnManual, $lblMode, $cbMode, $chkFixed, $chkNdBorderless, $capNdMove, $capMode, $lblAudio, $cbAudio, $btnGo))
     }
 
+    $dlgTip.SetToolTip($capMode, '在支持虚拟屏输入法的手机上，点独立窗口里的输入框可调出手机软键盘。使用「模拟实体键盘」时，若软键盘没弹出，可在窗口里按左 Alt+K，打开手机的实体键盘设置并启用「显示屏幕键盘」。也可在电脑上打好中文后，按 Ctrl+V 粘贴到输入框。')
     $btnGo.Enabled = $cb.SelectedIndex -ge 0
     $cb.Add_SelectedIndexChanged({ $btnGo.Enabled = $cb.SelectedIndex -ge 0 })
 

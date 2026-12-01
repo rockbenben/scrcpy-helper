@@ -121,7 +121,7 @@ foreach ($ignoreLimits in @($false,$true)) {
                 Check ($fixture.Scans -eq 1 -and $fixture.Pickers -eq 1 -and $fixture.Starts -eq 1) 'Independent window did not launch'
                 $expected = @('-s','test-device','--hwdec=disabled')
                 if ($ignoreLimits) { $expected += '--ignore-video-encoder-constraints' }
-                $expected += @('--new-display=1280x720/240','--flex-display','--no-vd-system-decorations',
+                $expected += @('--new-display=1280x720/240','--display-ime-policy=local','--flex-display','--no-vd-system-decorations',
                     '--window-title=Test phone · Test app','--start-app=+com.example.app')
                 Check (($fixture.Options -join '|') -ceq ($expected -join '|')) 'Independent window launched with incorrect arguments'
                 Check ($fixture.Options -cnotcontains '--window-borderless') 'Existing settings unexpectedly opened a borderless independent window'
