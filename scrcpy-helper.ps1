@@ -4566,7 +4566,7 @@ function Show-NewDisplay {
         $dlg.Controls.AddRange(@($l1, $l2, $cb, $btnMore, $btnManual, $lblMode, $cbMode, $chkFixed, $chkNdBorderless, $capNdMove, $capMode, $lblAudio, $cbAudio, $btnGo))
     }
 
-    $dlgTip.SetToolTip($capMode, '在支持虚拟屏输入法的手机上，点独立窗口里的输入框可调出手机软键盘。使用「模拟实体键盘」时，若软键盘没弹出，可在窗口里按左 Alt+K，打开手机的实体键盘设置并启用「显示屏幕键盘」。也可在电脑上打好中文后，按 Ctrl+V 粘贴到输入框。')
+    $dlgTip.SetToolTip($capMode, '在支持虚拟屏输入法的手机上，点独立窗口里的输入框可调出手机软键盘。使用「模拟实体键盘」时，若软键盘没弹出，可在窗口里按左 Alt+K，打开手机的实体键盘设置并启用「显示屏幕键盘」。想用电脑键盘让手机输入法组词，Android 15 及以上可到「设置 > 控制」选择「模拟实体键盘」，保存并重开独立窗口。把 Windows 输入法切到英文直输，手机输入法切到中文，能否组词取决于手机输入法是否支持实体键盘。若仍只输入字母，可在电脑上的文本编辑器里打好中文并复制，再回独立窗口按 Ctrl+V 粘贴。')
     $btnGo.Enabled = $cb.SelectedIndex -ge 0
     $cb.Add_SelectedIndexChanged({ $btnGo.Enabled = $cb.SelectedIndex -ge 0 })
 
