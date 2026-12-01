@@ -205,6 +205,11 @@ public static bool IsTopmost(System.IntPtr window) {
     var info = new WindowInfo { Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(WindowInfo)) };
     return GetWindowInfo(window, ref info) && (info.ExStyle & WS_EX_TOPMOST) != 0;
 }
+public static int[] GetWindowBounds(System.IntPtr window) {
+    var info = new WindowInfo { Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(WindowInfo)) };
+    if (!GetWindowInfo(window, ref info)) return null;
+    return new int[] { info.Window.Left, info.Window.Top, info.Window.Right, info.Window.Bottom };
+}
 public static bool ActivateInputWindow(System.IntPtr target, System.IntPtr previous) {
     var foreground = GetForegroundWindow();
     if (foreground == target) return true;
@@ -237,6 +242,8 @@ private static bool leftAltDown, closeKeyDown, textKeyDown;
 private static readonly System.Collections.Generic.HashSet<uint> textInputProcesses =
     new System.Collections.Generic.HashSet<uint>();
 private static System.IntPtr textInputTarget;
+private static long textInputQueuedAt;
+private const int TEXT_INPUT_MAX_AGE_MS = 1500;
 private static System.Threading.Thread moveThread;
 private static uint moveThreadId;
 private static bool moveStopping;
@@ -283,14 +290,21 @@ public static void TrackTextInput(uint process) {
 }
 public static void UntrackTextInput(uint process) {
     lock (moveWindows) {
-        if (textInputProcesses.Remove(process)) RefreshInputHooks();
+        if (textInputProcesses.Remove(process) && moveThreadId != 0) {
+            PostThreadMessageW(moveThreadId, WM_REFRESH_MOVE_HOOK, System.IntPtr.Zero, System.IntPtr.Zero);
+        }
     }
 }
 public static System.IntPtr TakeTextInputTarget() {
     lock (moveWindows) {
         var target = textInputTarget;
+        var queuedAt = textInputQueuedAt;
         textInputTarget = System.IntPtr.Zero;
-        return target;
+        textInputQueuedAt = 0;
+        if (target == System.IntPtr.Zero) return System.IntPtr.Zero;
+        // 模态弹窗期间定时器可能暂停；丢弃过期触发，避免关窗后突然弹出旧请求。
+        long elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - queuedAt) * 1000 / System.Diagnostics.Stopwatch.Frequency;
+        return (elapsedMs >= 0 && elapsedMs <= TEXT_INPUT_MAX_AGE_MS) ? target : System.IntPtr.Zero;
     }
 }
 private static bool QueueTextInput(System.IntPtr window) {
@@ -302,6 +316,7 @@ private static bool QueueTextInput(System.IntPtr window) {
         GetClassNameW(window, name, name.Capacity);
         if (name.ToString() != "SDL_app") return false;
         textInputTarget = window;
+        textInputQueuedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         return true;
     }
 }
@@ -326,6 +341,7 @@ public static void StopBorderlessMove() {
         moveWindows.Clear();
         textInputProcesses.Clear();
         textInputTarget = System.IntPtr.Zero;
+        textInputQueuedAt = 0;
         if (moveThreadId != 0) PostThreadMessageW(moveThreadId, WM_QUIT, System.IntPtr.Zero, System.IntPtr.Zero);
     }
 }
@@ -3562,50 +3578,115 @@ function New-EscCancel {
 # ---------------- 快捷输入 ----------------
 function Send-ScrcpyText {
     param([IntPtr]$Window, [IntPtr]$DialogWindow, $Entry, [string]$Text)
-    if (Test-ProcessExited $Entry.Proc) { return $false }
+    if (Test-ProcessExited $Entry.Proc) { return @{ Ok = $false; Reason = 'window_gone' } }
     [uint32]$windowProcess = 0
     [void][Native.Win]::GetWindowThreadProcessId($Window, [ref]$windowProcess)
-    if ($windowProcess -ne $Entry.TextInputProcessId) { return $false }
-    if ([System.Windows.Forms.Control]::ModifierKeys -ne 'None') { return $false }
+    if ($windowProcess -ne $Entry.TextInputProcessId) { return @{ Ok = $false; Reason = 'window_gone' } }
+    if ([System.Windows.Forms.Control]::ModifierKeys -ne 'None') { return @{ Ok = $false; Reason = 'modifier' } }
 
     # scrcpy 收到 Ctrl+V 才会读取剪贴板，过早还原会把原来的剪贴板内容发到手机。
-    $data = [System.Windows.Forms.DataObject]::new([System.Windows.Forms.DataFormats]::UnicodeText, $Text)
-    [System.Windows.Forms.Clipboard]::SetDataObject($data, $true, 2, 20)
+    try {
+        $data = [System.Windows.Forms.DataObject]::new([System.Windows.Forms.DataFormats]::UnicodeText, $Text)
+        [System.Windows.Forms.Clipboard]::SetDataObject($data, $true, 2, 20)
+    } catch {
+        return @{ Ok = $false; Reason = 'clipboard' }
+    }
     [void][Native.Win]::GetWindowThreadProcessId($Window, [ref]$windowProcess)
-    if ($windowProcess -ne $Entry.TextInputProcessId -or (Test-ProcessExited $Entry.Proc)) { return $false }
-    if (-not [Native.Win]::ActivateInputWindow($Window, $DialogWindow)) { return $false }
-    [System.Windows.Forms.SendKeys]::SendWait('^v')
-    return $true
+    if ($windowProcess -ne $Entry.TextInputProcessId -or (Test-ProcessExited $Entry.Proc)) {
+        return @{ Ok = $false; Reason = 'window_gone' }
+    }
+    if (-not [Native.Win]::ActivateInputWindow($Window, $DialogWindow)) { return @{ Ok = $false; Reason = 'activate' } }
+    try {
+        [System.Windows.Forms.SendKeys]::SendWait('^v')
+    } catch {
+        return @{ Ok = $false; Reason = 'send' }
+    }
+    return @{ Ok = $true; Reason = '' }
 }
 
 function Show-ScrcpyTextInput {
     param($Owner, [IntPtr]$Window, $Entry)
-    $dialog = New-Dialog '快捷输入' 390 120 $Owner
-    $dialog.StartPosition = 'CenterScreen'
+    $dialog = New-Dialog '快捷输入' 400 126 $Owner
+    $dialog.StartPosition = 'Manual'
     $dialog.TopMost = [Native.Win]::IsTopmost($Window)
-    $caption = New-Caption '用 Windows 输入法打字，选词后按回车发送。' 12 12
-    $inputBox = New-Txt 12 36 366 26
+    # 在 DPI 缩放完成后按目标投屏窗口居中，避免多屏或高 DPI 跑偏。
+    $dialog.Add_Load({
+        $bounds = try { [Native.Win]::GetWindowBounds($Window) } catch { $null }
+        $area = try {
+            [System.Windows.Forms.Screen]::FromHandle($Window).WorkingArea
+        } catch {
+            [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+        }
+        if ($bounds -and $bounds.Count -eq 4 -and $bounds[2] -gt $bounds[0] -and $bounds[3] -gt $bounds[1]) {
+            $cx = [int](($bounds[0] + $bounds[2] - $dialog.Width) / 2)
+            $cy = [int](($bounds[1] + $bounds[3] - $dialog.Height) / 2)
+        } else {
+            $cx = [int]($area.Left + ($area.Width - $dialog.Width) / 2)
+            $cy = [int]($area.Top + ($area.Height - $dialog.Height) / 2)
+        }
+        $maxX = [Math]::Max($area.Left, $area.Right - $dialog.Width)
+        $maxY = [Math]::Max($area.Top, $area.Bottom - $dialog.Height)
+        $x = [Math]::Max($area.Left, [Math]::Min($cx, $maxX))
+        $y = [Math]::Max($area.Top, [Math]::Min($cy, $maxY))
+        $dialog.Location = New-Object System.Drawing.Point($x, $y)
+    })
+
+    $defaultPrompt = '用 Windows 输入法打字，选词后按回车发送。'
+    $caption = New-Caption $defaultPrompt 16 14
+    $caption.MaximumSize = New-Object System.Drawing.Size(368, 0)
+    $inputBox = New-Txt 16 38 368 26
+    $inputBox.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
     $inputBox.AccessibleName = '快捷输入文字'
-    $send = New-PrimaryBtn '发送' 294 76 84 30 10
+    $clipHint = New-Caption '发送后留在剪贴板' 16 85
+    $clipHint.MaximumSize = New-Object System.Drawing.Size(192, 0)
+    $cancel = New-SecondaryBtn '取消' 216 78 80 32
+    $send = New-PrimaryBtn '发送' 304 78 80 32 10
     $send.Enabled = $false
-    $inputBox.Add_TextChanged({ $send.Enabled = $inputBox.Text.Length -gt 0 })
+    $state = @{ Sent = $false }
+
+    $cancel.Add_Click({
+        $dialog.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+        $dialog.Close()
+    })
+    $inputBox.Add_TextChanged({
+        $send.Enabled = $inputBox.Text.Length -gt 0
+        if ($caption.Text -ne $defaultPrompt) {
+            $caption.Text = $defaultPrompt
+            $caption.ForeColor = $cMuted
+        }
+    })
     $send.Add_Click({
         if (-not $inputBox.Text.Length -or [Native.Win]::GetForegroundWindow() -ne $dialog.Handle) { return }
         $send.Enabled = $false
-        $sent = $false
-        try { $sent = Send-ScrcpyText $Window $dialog.Handle $Entry $inputBox.Text } catch {}
-        if ($sent) { $dialog.Close(); return }
-        $caption.Text = '无法发送，请确认投屏窗口仍在，再试一次。'
+        $res = try { Send-ScrcpyText $Window $dialog.Handle $Entry $inputBox.Text } catch { @{ Ok = $false; Reason = 'send' } }
+        if ($res -and $res.Ok) {
+            $state.Sent = $true
+            $dialog.Close()
+            return
+        }
+        $reason = if ($res) { [string]$res.Reason } else { 'send' }
+        $caption.Text = switch ($reason) {
+            'modifier'    { '请松开 Shift / Ctrl 等组合键后再发送。' }
+            'clipboard'   { '剪贴板正被占用，请稍后再试。' }
+            'window_gone' { '投屏窗口已关闭，无法发送。' }
+            default       { '无法切回投屏窗口，请确认窗口仍在后再试。' }
+        }
+        $caption.ForeColor = $cRed
         $dialog.Activate()
         $inputBox.Focus() | Out-Null
-        $send.Enabled = $true
+        $send.Enabled = $inputBox.Text.Length -gt 0
     })
-    $dialog.Controls.AddRange(@($caption, $inputBox, $send))
+    $dialog.Controls.AddRange(@($caption, $inputBox, $clipHint, $cancel, $send))
     $dialog.AcceptButton = $send
-    New-EscCancel $dialog
+    $dialog.CancelButton = $cancel
     $dialog.Add_Shown({
         if ([Native.Win]::ActivateInputWindow($dialog.Handle, $Window)) {
             $inputBox.Focus() | Out-Null
+        }
+    })
+    $dialog.Add_FormClosing({
+        if (-not $state.Sent) {
+            try { [void][Native.Win]::ActivateInputWindow($Window, $dialog.Handle) } catch {}
         }
     })
     try { [void]$dialog.ShowDialog() } finally { $dialog.Dispose() }
@@ -3618,7 +3699,9 @@ function Receive-ScrcpyTextInput {
         [Native.Win]::GetForegroundWindow() -ne $window) { return }
     [uint32]$windowProcess = 0
     [void][Native.Win]::GetWindowThreadProcessId($window, [ref]$windowProcess)
-    $entry = $scrcpyProcs | Where-Object { $_.TextInputProcessId -eq $windowProcess -and -not (Test-ProcessExited $_.Proc) } | Select-Object -First 1
+    $entry = $scrcpyProcs | Where-Object {
+        $_.PSObject.Properties['TextInputProcessId'] -and $_.TextInputProcessId -eq $windowProcess -and -not (Test-ProcessExited $_.Proc)
+    } | Select-Object -First 1
     if (-not $entry) { return }
     $script:textInputOpen = $true
     try { Show-ScrcpyTextInput $Owner $window $entry } finally { $script:textInputOpen = $false }
@@ -3766,7 +3849,7 @@ function Show-Settings {
             $btnControlPreset.Tag = 'uhid'
             $btnControlPreset.Text = '改用实体键鼠'
             $capControlPreset.Text = '关闭「USB 调试（安全设置）」时可试用'
-            $tt.SetToolTip($btnControlPreset, '选中「模拟实体键盘」和「模拟实体鼠标」，并关闭「只投屏，不允许控制手机」。点「保存」后重新投屏。Android 15 及以上的独立窗口会沿用「模拟实体键盘」和「模拟实体鼠标」的选择。较早的 Android 版本和选了「USB 直连（仅有线）」的键鼠在独立窗口里使用默认模式。')
+            $tt.SetToolTip($btnControlPreset, "选中「模拟实体键盘」和「模拟实体鼠标」，并关闭「只投屏，不允许控制手机」。点「保存」后重新投屏。`nAndroid 15 及以上的独立窗口会沿用「模拟实体键盘」和「模拟实体鼠标」的选择。`n较早的 Android 版本和选了「USB 直连（仅有线）」的键鼠在独立窗口里使用默认模式。")
         }
     }.GetNewClosure()
     $cbKb.Add_SelectedIndexChanged($syncControlPreset)
@@ -3788,13 +3871,13 @@ function Show-Settings {
         $chkNoCtrl.Checked = $false
     }.GetNewClosure())
     $tt.SetToolTip($chkTouches, '普通投屏和带预览的录制支持「显示触摸点」。只标出手指实际触摸手机的位置。')
-    $tt.SetToolTip($cbKb, "默认键盘通过安卓接口发送输入，可用 Ctrl+V 粘贴中文。模拟实体键盘可用手机输入法。`n$usbInputTip")
+    $tt.SetToolTip($cbKb, "默认键盘通过安卓接口发送输入，可用 Ctrl+Shift+F8 快捷输入或 Ctrl+V 粘贴中文。`n模拟实体键盘可用手机输入法。`n$usbInputTip")
     $tt.SetToolTip($cbMouse, "默认鼠标可直接点画面，移出窗口就能用电脑。`n$releaseMouseTip`n$usbInputTip")
     $tt.SetToolTip($chkNoCtrl, '只看画面、禁止鼠标键盘操作手机；保持唤醒、投屏关屏、显示触摸点和关窗息屏暂不生效。开启「只投屏，不允许控制手机」时，独立窗口不可用。')
     $tt.SetToolTip($chkPowerOff, '结束投屏（关掉投屏窗口）时，顺手把手机屏幕熄灭，省电、防亮屏。')
     $tt.SetToolTip($chkGamepad, '把接到电脑的手柄用在手机上。游戏也得支持手柄。')
     # 说明紧跟「键盘模式」，两行封顶：离得远用户不知道它讲的是哪一项，长段落还会折出孤儿字
-    $capKbCn = New-Caption "中文可用 Ctrl+V 粘贴。`n也可选「模拟实体键盘」，用手机输入法打字。" 14 44
+    $capKbCn = New-Caption "中文可按 Ctrl+Shift+F8 快捷输入，或 Ctrl+V 粘贴。`n也可选「模拟实体键盘」，用手机输入法打字。" 14 44
     $capKbCn.MaximumSize = New-Object System.Drawing.Size(396, 0)   # 不限宽会裁出面板右缘；窄于 396 第一行就折出孤儿字
     $tabCtrl.Controls.AddRange(@(
         (New-Lbl '键盘模式：' 14 16), $cbKb,
@@ -4712,7 +4795,7 @@ function Show-NewDisplay {
         }.GetNewClosure())
         $cardAudio.Controls.AddRange(@($lblAudio, $segAudio))
 
-        $capMode = New-Caption "手机主屏可继续正常使用；应用双开 / 分身若黑屏，`n请改用普通投屏在手机上打开。" 16 358
+        $capMode = New-Caption "手机主屏照常用；打中文可按 Ctrl+Shift+F8 快捷输入。`n应用双开 / 分身若黑屏，请改用普通投屏打开。" 16 358
         $capMode.MaximumSize = New-Object System.Drawing.Size(308, 0)
         $audioTt = '独立窗口播放手机的系统声音，需要 Android 11+。「自动」遵循声音总开关，并在已有窗口播放时静音。「强制播放」允许本窗口播放，即使总开关关闭。'
         $dlgTip.SetToolTip($segAudio, $audioTt); $dlgTip.SetToolTip($lblAudio, $audioTt)
@@ -4729,7 +4812,7 @@ function Show-NewDisplay {
         $chkNdBorderless.Location = New-Object System.Drawing.Point(16, 199)
         $capNdMove.Location = New-Object System.Drawing.Point(34, 224)
         $capNdMove.MaximumSize = New-Object System.Drawing.Size(270, 0)
-        $capMode = New-Caption "勾选「固定分辨率」后，调整窗口大小只改变电脑上的显示。`n应用分身若黑屏，请改用普通投屏，在手机上打开分身。" 16 249
+        $capMode = New-Caption "勾选「固定分辨率」后，缩放只改电脑显示；打中文可按 Ctrl+Shift+F8。`n应用分身若黑屏，请改用普通投屏在手机上打开。" 16 249
         $capMode.MaximumSize = New-Object System.Drawing.Size(288, 0)
         $lblAudio = New-Lbl '声音' 16 317
         $cbAudio = New-Combo @('自动（同设备避免重音）', '播放（允许此窗口出声）', '静音（这扇窗不出声）') @('auto', 'on', 'off') $ndAudioState.Val 84 314 220
@@ -4738,7 +4821,7 @@ function Show-NewDisplay {
         $dlg.Controls.AddRange(@($l1, $l2, $cb, $btnMore, $btnManual, $lblMode, $cbMode, $chkFixed, $chkNdBorderless, $capNdMove, $capMode, $lblAudio, $cbAudio, $btnGo))
     }
 
-    $dlgTip.SetToolTip($capMode, '先点手机输入框，按 Ctrl+Shift+F8 打开「快捷输入」，用 Windows 输入法打字，选词后按回车发送。发送的文字会留在剪贴板。在支持虚拟屏输入法的手机上，点独立窗口里的输入框可调出手机软键盘。使用「模拟实体键盘」时，若软键盘没弹出，可在窗口里按左 Alt+K，打开手机的实体键盘设置并启用「显示屏幕键盘」。想用电脑键盘让手机输入法组词，Android 15 及以上可到「设置 > 控制」选择「模拟实体键盘」，保存并重开独立窗口。把 Windows 输入法切到英文直输，手机输入法切到中文，能否组词取决于手机输入法是否支持实体键盘。若仍只输入字母，可在电脑上的文本编辑器里打好中文并复制，再回独立窗口按 Ctrl+V 粘贴。')
+    $dlgTip.SetToolTip($capMode, "打中文：先点手机输入框，按 Ctrl+Shift+F8 打开「快捷输入」，用 Windows 输入法打字，选词后按回车发送（文字会留在剪贴板）。`n手机软键盘：支持虚拟屏输入法的手机可直接调出；用「模拟实体键盘」若未弹出，按左 Alt+K 启用「显示屏幕键盘」。`n实体键盘组词：Android 15+ 在「设置 > 控制」选「模拟实体键盘」并重开窗口，电脑切英文直输、手机切中文（取决于输入法支持）。")
     $btnGo.Enabled = $cb.SelectedIndex -ge 0
     $cb.Add_SelectedIndexChanged({ $btnGo.Enabled = $cb.SelectedIndex -ge 0 })
 
@@ -4913,7 +4996,7 @@ function Show-Shortcuts {
             @('锁屏 / 点亮 · 息屏继续投', 'Alt + P · Alt + O'),
             @('唤醒并点亮手机屏幕', 'Alt + Shift + O'),
             @('通知栏 展开 / 收起', 'Alt + N / Shift+N'),
-            @('快捷输入', 'Ctrl + Shift + F8'),
+            @('快捷输入中文', 'Ctrl + Shift + F8'),
             @('复制到电脑 / 粘贴到手机', 'Alt + C / Alt + V')
         ) },
         @{ Title = '旋转与暂停'; Rows = @(
@@ -8262,7 +8345,8 @@ try {
                 $serial = $sender.Tag
                 Select-CurrentDeviceConnection $serial
                 if ($script:uiState.LastResult) { & $syncDeviceCard $script:uiState.LastResult }
-                & $script:showTempHint "已切换当前设备：$(Get-FriendlyName $serial -CachedOnly)" $cText2 4000
+                $connType = if (Test-Wireless $serial) { 'Wi-Fi' } else { 'USB' }
+                & $script:showTempHint "已切换当前设备：$(Get-FriendlyName $serial -CachedOnly) · $connType" $cText2 4000
             })
             [void]$devMenu.Items.Add($mi)
         }

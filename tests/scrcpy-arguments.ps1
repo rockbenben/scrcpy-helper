@@ -336,7 +336,7 @@ $dragStubs = @{
     }'
     GetWindowInfo = 'private static bool GetWindowInfo(System.IntPtr h, ref WindowInfo info) {
         info.Style = WS_THICKFRAME;
-        info.Window = new Rect { Left = 20, Top = 30 };
+        info.Window = new Rect { Left = 20, Top = 30, Right = 420, Bottom = 830 };
         info.Client = new Rect { Left = 25, Top = 35, Right = 300, Bottom = 300 };
         return true;
     }'
@@ -362,6 +362,8 @@ public static bool TestLeftAlt = true, TestCtrl = false, TestShift = false;
 public static int TestMoveCount, TestX, TestY;
 public static string TestClass = "SDL_app";
 public static void RegisterTextInputForTest() { textInputProcesses.Add(TestProcess); }
+public static void ExpireTextInputForTest() { textInputQueuedAt -= System.Diagnostics.Stopwatch.Frequency * 2; }
+public static bool HasMoveThreadForTest() { return moveThread != null; }
 public static bool SendTextInputKey(int message, int flags) {
     System.IntPtr data = System.Runtime.InteropServices.Marshal.AllocHGlobal(12);
     try {
@@ -438,5 +440,13 @@ Check ([NativeTest.BorderlessDrag]::TakeTextInputTarget() -eq [IntPtr]456) 'Shor
 Check ([NativeTest.BorderlessDrag]::SendTextInputKey(0x0100, 0)) 'A held shortcut leaked a repeat event'
 Check ([NativeTest.BorderlessDrag]::TakeTextInputTarget() -eq [IntPtr]::Zero) 'A held shortcut queued a duplicate dialog'
 Check ([NativeTest.BorderlessDrag]::SendTextInputKey(0x0101, 0)) 'Shortcut did not consume its release'
+Check ([NativeTest.BorderlessDrag]::SendTextInputKey(0x0100, 0)) 'Second shortcut did not queue'
+[NativeTest.BorderlessDrag]::ExpireTextInputForTest()
+Check ([NativeTest.BorderlessDrag]::TakeTextInputTarget() -eq [IntPtr]::Zero) 'Stale quick-input trigger was not expired'
+Check ([NativeTest.BorderlessDrag]::SendTextInputKey(0x0101, 0)) 'Second shortcut did not consume its release'
+$winBounds = [NativeTest.BorderlessDrag]::GetWindowBounds([IntPtr]456)
+Check ($winBounds.Count -eq 4 -and $winBounds[0] -eq 20 -and $winBounds[1] -eq 30 -and $winBounds[2] -eq 420 -and $winBounds[3] -eq 830) 'GetWindowBounds did not return expected bounds'
+[NativeTest.BorderlessDrag]::UntrackTextInput([NativeTest.BorderlessDrag]::TestProcess)
+Check (-not [NativeTest.BorderlessDrag]::HasMoveThreadForTest()) 'UntrackTextInput unexpectedly spawned a hook thread'
 
 'PASS scrcpy command-line argument regression on PowerShell ' + $PSVersionTable.PSVersion

@@ -23,7 +23,7 @@ foreach ($varName in @(
 foreach ($name in @(
     'Enable-DoubleBuffer','New-RoundedPath','Draw-Glyph','Set-CardStyle','New-Lbl','New-ErrCaption','New-Caption',
     'New-Combo','New-Nud','New-Txt','New-Chk','Add-RoundedButtonPaint','New-PrimaryBtn','New-SecondaryBtn','New-LinkBtn',
-    'New-SegSwitch','New-EscCancel','Get-AppFavorites','Show-Shortcuts','Show-Settings','Show-NewDisplay','Get-BorderlessWindowHelp'
+    'New-SegSwitch','New-EscCancel','Get-AppFavorites','Show-Shortcuts','Show-Settings','Show-NewDisplay','Show-ScrcpyTextInput','Get-BorderlessWindowHelp'
 )) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
@@ -58,18 +58,56 @@ $owner = [pscustomobject]@{ Font = [Drawing.Font]::new('Microsoft YaHei UI', 10)
 $fixture = @{ OnShowDialog = $null; Dialog = $null; ResizableSupported = $true }
 function Test-ResizableBorderlessSupported { return $fixture.ResizableSupported }
 
+if (-not ('Native.Win' -as [type])) {
+    Add-Type -Namespace Native -Name Win -MemberDefinition @'
+public static bool TestTopmost = false;
+public static System.IntPtr TestForeground = System.IntPtr.Zero;
+public static int[] TestBounds = new int[] { 100, 120, 500, 720 };
+public static int ActivateCount = 0;
+public static System.IntPtr LastActivateTarget = System.IntPtr.Zero;
+public static System.IntPtr LastActivatePrevious = System.IntPtr.Zero;
+public static bool IsTopmost(System.IntPtr window) { return TestTopmost; }
+public static int[] GetWindowBounds(System.IntPtr window) { return TestBounds; }
+public static System.IntPtr GetForegroundWindow() { return TestForeground; }
+public static bool ActivateInputWindow(System.IntPtr target, System.IntPtr previous) {
+    ActivateCount++;
+    LastActivateTarget = target;
+    LastActivatePrevious = previous;
+    return true;
+}
+'@
+}
+
 function New-Dialog($Title, $W, $H, $Owner) {
     $dialog = [pscustomobject]@{
-        Title=$Title; ClientSize=[Drawing.Size]::new($W, $H); Font=$Owner.Font; BackColor=$cPaper
+        Title=$Title; ClientSize=[Drawing.Size]::new($W, $H); Width=$W; Height=$H
+        Location=[Drawing.Point]::new(0, 0); TopMost=$false; StartPosition='CenterParent'
+        Handle=[IntPtr]900; Font=$Owner.Font; BackColor=$cPaper
         AcceptButton=$null; CancelButton=$null; DialogResult=[Windows.Forms.DialogResult]::Cancel
         Controls=[Collections.ArrayList]::new()
+        _LoadHandlers=[Collections.ArrayList]::new()
+        _ShownHandlers=[Collections.ArrayList]::new()
+        _ClosingHandlers=[Collections.ArrayList]::new()
+        _Closed=$false
     }
+    $dialog | Add-Member ScriptMethod Add_Load { param($h) [void]$this._LoadHandlers.Add($h) }
+    $dialog | Add-Member ScriptMethod Add_Shown { param($h) [void]$this._ShownHandlers.Add($h) }
+    $dialog | Add-Member ScriptMethod Add_FormClosing { param($h) [void]$this._ClosingHandlers.Add($h) }
+    $dialog | Add-Member ScriptMethod Activate {}
+    $dialog | Add-Member ScriptMethod Dispose {}
     $dialog | Add-Member ScriptMethod ShowDialog {
         param($Parent)
+        foreach ($h in $this._LoadHandlers) { & $h $this ([EventArgs]::Empty) }
+        foreach ($h in $this._ShownHandlers) { & $h $this ([EventArgs]::Empty) }
         if ($fixture.OnShowDialog) { & $fixture.OnShowDialog $this }
+        $this.Close()
         return $this.DialogResult
     }
-    $dialog | Add-Member ScriptMethod Close {}
+    $dialog | Add-Member ScriptMethod Close {
+        if ($this._Closed) { return }
+        $this._Closed = $true
+        foreach ($h in $this._ClosingHandlers) { & $h $this ([EventArgs]::Empty) }
+    }
     $fixture.Dialog = $dialog
     return $dialog
 }
@@ -83,6 +121,7 @@ try {
         $cards = @($scroll.Controls | Where-Object { $_ -is [Windows.Forms.Panel] })
         Check ($cards.Count -ge 4) 'Shortcuts cards were missing'
         $foundExitRow = $false
+        $foundQuickInputRow = $false
         $foundMoveRow = $false
         foreach ($card in $cards) {
             $acts = @($card.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Left -eq 12 -and -not $_.AutoSize })
@@ -94,6 +133,10 @@ try {
                 if ($act.Text -ceq '退出投屏窗口') {
                     $foundExitRow = $true
                     Check ($kbd.Text -ceq '左 Alt + Q') "Expected '左 Alt + Q' for exit shortcut, got '$($kbd.Text)'"
+                }
+                if ($act.Text -ceq '快捷输入中文') {
+                    $foundQuickInputRow = $true
+                    Check ($kbd.Text -ceq 'Ctrl + Shift + F8') "Expected 'Ctrl + Shift + F8' for quick input shortcut, got '$($kbd.Text)'"
                 }
                 if ($act.Text -ceq '移动无边框窗口') {
                     $foundMoveRow = $true
@@ -107,6 +150,7 @@ try {
             }
         }
         Check $foundExitRow 'Exit shortcut row was not found in Show-Shortcuts'
+        Check $foundQuickInputRow 'Quick input shortcut row was not found in Show-Shortcuts'
         Check ($foundMoveRow -eq $fixture.ResizableSupported) 'Shortcuts advertised the wrong borderless capabilities'
     }
     foreach ($supported in @($true, $false)) {
@@ -160,6 +204,10 @@ try {
         $combos = @($tabCtrl.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] } | Sort-Object Top)
         $cbKb = $combos[0]
         $cbMouse = $combos[1]
+        $capKbCn = $tabCtrl.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Top -eq 44 } | Select-Object -First 1
+        Check ($null -ne $capKbCn -and $capKbCn.Text -like '*Ctrl+Shift+F8*') 'Keyboard mode caption did not mention Ctrl+Shift+F8'
+        Check ($capKbCn.Bottom -lt $cbMouse.Top) "Keyboard mode caption ($($capKbCn.Bottom)) overlapped mouse combo ($($cbMouse.Top))"
+        Check ((Get-Command Show-Settings).Definition.Contains('`nAndroid 15 及以上的独立窗口')) 'Control preset tooltip was not broken into multiple lines'
         $chkNoCtrl = $tabCtrl.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -like '只投屏*' } | Select-Object -First 1
         $chkPowerOff = $tabCtrl.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -like '结束投屏*' } | Select-Object -First 1
         $chkTouches = $tabCtrl.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -ceq '显示触摸点' } | Select-Object -First 1
@@ -217,6 +265,11 @@ try {
         $capW = [Windows.Forms.TextRenderer]::MeasureText($capNdMove.Text, $capNdMove.Font).Width
         Check (($capNdMove.Left + $capW) -lt $cardMode.Width) 'Card mode borderless hint exceeded card width'
         Check ($capNdMove.Bottom -lt $cardMode.Height) 'Card mode borderless hint clipped past card height'
+        $capMode = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Text -like '*Ctrl+Shift+F8*' } | Select-Object -First 1
+        $btnGo = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -ceq '打开独立窗口' } | Select-Object -First 1
+        Check ($null -ne $capMode -and $capMode.MaximumSize.Width -gt 0) 'NewDisplay caption lacked Ctrl+Shift+F8 hint or MaximumSize'
+        Check ($capMode.Bottom -lt $btnGo.Top) "NewDisplay caption ($($capMode.Bottom)) overlapped launch button ($($btnGo.Top))"
+        Check ((Get-Command Show-NewDisplay).Definition.Contains('`n手机软键盘：')) 'NewDisplay tooltip was not broken into multiple lines'
     }
     foreach ($supported in @($true, $false)) {
         $fixture.ResizableSupported = $supported
@@ -232,6 +285,75 @@ try {
             Dispose-ControlTree $fixture.Dialog
         }
     }
+
+    # 4. Show-ScrcpyTextInput: positioning, layout margins, error recovery, and focus restoration
+    $textSendStub = @{ Result = @{ Ok=$false; Reason='modifier' }; Calls = 0 }
+    function Send-ScrcpyText {
+        param([IntPtr]$Window, [IntPtr]$DialogWindow, $Entry, [string]$Text)
+        $textSendStub.Calls++
+        return $textSendStub.Result
+    }
+    $targetWin = [IntPtr]123
+    $entryStub = [pscustomobject]@{ TextInputProcessId = 456 }
+    [Native.Win]::TestTopmost = $true
+    [Native.Win]::TestBounds = @(100, 120, 500, 720)
+    [Native.Win]::ActivateCount = 0
+    $fixture.OnShowDialog = {
+        param($dlg)
+        Check ($dlg.StartPosition -eq 'Manual') 'Quick input did not use Manual positioning'
+        Check $dlg.TopMost 'Quick input did not inherit topmost state'
+        $area = [Windows.Forms.Screen]::FromHandle($targetWin).WorkingArea
+        $expX = [Math]::Max($area.Left, [Math]::Min([int]((100 + 500 - $dlg.Width) / 2), [Math]::Max($area.Left, $area.Right - $dlg.Width)))
+        $expY = [Math]::Max($area.Top, [Math]::Min([int]((120 + 720 - $dlg.Height) / 2), [Math]::Max($area.Top, $area.Bottom - $dlg.Height)))
+        Check ($dlg.Location.X -eq $expX -and $dlg.Location.Y -eq $expY) "Quick input position ($($dlg.Location.X),$($dlg.Location.Y)) did not match target window center ($expX,$expY)"
+
+        $labels = @($dlg.Controls | Where-Object { $_ -is [Windows.Forms.Label] } | Sort-Object Top)
+        $caption = $labels[0]
+        $clipHint = $labels[1]
+        $inputBox = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.TextBox] } | Select-Object -First 1
+        $cancel = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -ceq '取消' } | Select-Object -First 1
+        $send = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -ceq '发送' } | Select-Object -First 1
+
+        Check ($caption.Left -eq 16 -and $caption.MaximumSize.Width -gt 0 -and $caption.Right -le ($dlg.ClientSize.Width - 16)) 'Quick input caption exceeded horizontal margins'
+        Check ($inputBox.Left -eq 16 -and $inputBox.Right -eq ($dlg.ClientSize.Width - 16) -and $inputBox.Top -gt $caption.Bottom) 'Quick input textbox misaligned or overlapped caption'
+        Check ($clipHint.Left -eq 16 -and $clipHint.MaximumSize.Width -gt 0 -and $clipHint.Right -lt $cancel.Left) 'Quick input clipboard hint overlapped cancel button'
+        Check ($cancel.Right -lt $send.Left -and $send.Right -eq ($dlg.ClientSize.Width - 16) -and $send.Bottom -le ($dlg.ClientSize.Height - 16)) 'Quick input buttons misaligned'
+        Check (-not $send.Enabled) 'Send button should start disabled'
+
+        $inputBox.Text = '你好'
+        Check $send.Enabled 'Send button did not enable after typing'
+        [Native.Win]::TestForeground = $dlg.Handle
+        $send.PerformClick()
+        Check ($textSendStub.Calls -eq 1) 'Send click did not invoke Send-ScrcpyText'
+        Check ($caption.Text -like '*组合键*' -and $caption.ForeColor -eq $cRed -and $send.Enabled) 'Quick input did not show red modifier error and re-enable send'
+
+        $inputBox.Text = '你好世界'
+        Check ($caption.Text -ceq '用 Windows 输入法打字，选词后按回车发送。' -and $caption.ForeColor -eq $cMuted) 'Quick input did not restore default caption on edit'
+        $cancel.PerformClick()
+    }
+    try {
+        [void](Show-ScrcpyTextInput $owner $targetWin $entryStub)
+    } finally {
+        Dispose-ControlTree $fixture.Dialog
+    }
+    Check ([Native.Win]::ActivateCount -eq 2 -and [Native.Win]::LastActivateTarget -eq $targetWin -and [Native.Win]::LastActivatePrevious -eq [IntPtr]900) 'Canceling quick input did not restore focus to the target scrcpy window'
+
+    $textSendStub.Result = @{ Ok=$true; Reason='' }
+    [Native.Win]::ActivateCount = 0
+    $fixture.OnShowDialog = {
+        param($dlg)
+        $inputBox = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.TextBox] } | Select-Object -First 1
+        $send = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -ceq '发送' } | Select-Object -First 1
+        $inputBox.Text = '测试'
+        [Native.Win]::TestForeground = $dlg.Handle
+        $send.PerformClick()
+    }
+    try {
+        [void](Show-ScrcpyTextInput $owner $targetWin $entryStub)
+    } finally {
+        Dispose-ControlTree $fixture.Dialog
+    }
+    Check ([Native.Win]::ActivateCount -eq 1 -and [Native.Win]::LastActivateTarget -eq [IntPtr]900) 'Successful quick input unexpectedly ran cancel focus restoration'
 } finally {
     $owner.Font.Dispose()
 }
