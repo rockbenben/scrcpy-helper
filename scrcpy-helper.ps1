@@ -2308,7 +2308,8 @@ function Start-Scrcpy {
         # scrcpy 以最后一个 --camera-zoom 为准，恢复值放在面板和自定义参数之后才会生效。
         $clean += "--camera-zoom=$ReconnectCameraZoom"
     }
-    $Recording=[switch]($Recording -or @($clean | Where-Object { $_ -eq '-r' -or $_ -eq '--record' -or $_ -like '--record=*' }).Count -gt 0)
+    $hasWindow = $true
+    $playsAudio = $true
     $isCamera = $false
     $keyboardDisabled = $false
     # 解析目标设备序列号（来自 -s），用于「投屏中」标记 / 「停止这台」，并据此给窗口起友好标题
@@ -2320,6 +2321,11 @@ function Start-Scrcpy {
         if ($arg -ceq '-s' -and $i + 1 -lt $clean.Count) {
             if (-not $serial) { $serial = $clean[$i + 1] }
             $i++
+        } elseif ($arg -cin @('-r','--record')) {
+            $Recording = $true
+            $i++
+        } elseif ($arg.StartsWith('-r', [StringComparison]::Ordinal) -or $arg.StartsWith('--record=', [StringComparison]::Ordinal)) {
+            $Recording = $true
         } elseif ($arg.StartsWith('--window-title=', [StringComparison]::Ordinal)) {
             $winTitle = $arg.Substring('--window-title='.Length)
         } elseif ($arg -ceq '--window-title' -and $i + 1 -lt $clean.Count) {
@@ -2335,6 +2341,10 @@ function Start-Scrcpy {
             $keyboardDisabled = $clean[++$i] -ceq 'disabled'
         } elseif ($arg -cin @('-S', '--turn-screen-off')) {
             $turnsScreenOff = $true
+        } elseif ($arg -ceq '--no-window') {
+            $hasWindow = $false
+        } elseif ($arg -cin @('--no-audio','--no-audio-playback','--no-playback','-N','--otg')) {
+            $playsAudio = $false
         }
     }
     # 后面的自定义标题会覆盖默认标题，检测窗口时要用 scrcpy 最终收到的值。
@@ -2351,11 +2361,12 @@ function Start-Scrcpy {
     # 声音三态：Off=强制静音；On=用户显式选了「播放」，不参与多开去重（但已有窗口出声时会提示可能重音）；
     # Auto=同一台手机只保留第一路在电脑出声——scrcpy 捕获整机一路混音，与主屏幕/虚拟屏无关，
     # 同设备开第二个会话等于把同一份声音再播一遍，音量叠加、发重音。
-    # --no-playback（后台录制）不在电脑播放，不占位也不参与判定。
-    # 录制会话(-Recording)即使传了模式也不静音：--no-audio 会连录进文件的声音一起掐掉，宁可短暂多播一路也不能毁录音。
-    if ($AudioMode -eq 'Off' -and -not $Recording -and -not @($clean | Where-Object { $_ -eq '--no-audio' }).Count) { $clean += '--no-audio' }
-    $playsAudio = (@($clean | Where-Object { $_ -eq '--no-audio' -or $_ -eq '--no-playback' }).Count -eq 0)
-    if ($serial -and $playsAudio -and -not $Recording) {
+    # 窗口静音只关电脑端播放，已经启用的录制音轨仍由 scrcpy 写入文件。
+    if ($AudioMode -eq 'Off' -and $playsAudio) {
+        $clean += '--no-audio-playback'
+        $playsAudio = $false
+    }
+    if ($serial -and $playsAudio) {
         $otherLive = $false
         foreach ($it in @($scrcpyProcs)) {
             if ($it.Serial -ne $serial -or -not $it.Audio) { continue }
@@ -2363,7 +2374,7 @@ function Start-Scrcpy {
         }
         if ($otherLive) {
             if ($AudioMode -eq 'Auto') {
-                $clean += '--no-audio'; $playsAudio = $false
+                $clean += '--no-audio-playback'; $playsAudio = $false
                 if ($script:showTempHint) { & $script:showTempHint '这台手机已有窗口在出声，本窗口已静音（防重音）' $cMuted 8000 }
             }
             elseif ($AudioMode -eq 'On') {
@@ -2414,8 +2425,8 @@ function Start-Scrcpy {
     }
     # Audio=本会话是否在电脑上出声（被自动静音的新会话记 false，供后续同设备会话判定「是否已有出声窗口」）
     if (-not $p) { return }
-    $entry=[pscustomobject]@{ Proc=$p; Rec=[bool]$Recording; RecBg=[bool]($Recording -and (@($clean | Where-Object { $_ -eq '--no-window' }).Count -gt 0)); Serial=$serial; Audio=[bool]$playsAudio; TurnsScreenOff=$turnsScreenOff; Starting=$true; StopInProgress=$false; StopSignalSent=$false; Forced=$false; ExitReported=$false }
-    if ($resizableBorderless -and $clean -cnotcontains '--no-window' -and $clean -cnotcontains '--no-playback') {
+    $entry=[pscustomobject]@{ Proc=$p; Rec=[bool]$Recording; RecBg=[bool]($Recording -and -not $hasWindow); Serial=$serial; Audio=[bool]$playsAudio; TurnsScreenOff=$turnsScreenOff; Starting=$true; StopInProgress=$false; StopSignalSent=$false; Forced=$false; ExitReported=$false }
+    if ($resizableBorderless -and $hasWindow) {
         $entry | Add-Member ResizableFrame @{ Handle=[IntPtr]::Zero }
     }
     [void]$scrcpyProcs.Add($entry)
@@ -2431,7 +2442,7 @@ function Start-Scrcpy {
         if ($PassThru) { $p }
         # 三类不在此等待：摄像头会话有看门狗负责反馈；后台录制本来就没有窗口；勾了「显示控制台」的用户已经在看输出
         if ($StderrFile -and $StdoutFile) { return }
-        if (@($clean | Where-Object { $_ -eq '--no-playback' }).Count) { return }
+        if (-not $hasWindow) { return }
         if ($settings.showConsole) { return }
         if ($script:showTempHint) { & $script:showTempHint '正在打开投屏窗口…' $cMuted $null; $script:hintHeld = $true }
         if ((Wait-ScrcpyWindow $p $winTitle) -ne 'exited') { return }

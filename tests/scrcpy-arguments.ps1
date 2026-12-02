@@ -102,6 +102,18 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
             Extra='--record="C:\My Videos\bg.mp4" --no-window --no-playback'
             Title=$null; Rec=$true; RecBg=$true; BuiltInTitle=''
             Values=@('-s','test-device','--record=C:\My Videos\bg.mp4','--no-window','--no-playback','--window-title=Test-phone · 录制')
+        },
+        @{
+            Extra='--no-window -r audio.mp4'; Title=$null; Rec=$true; RecBg=$true; Audio=$true
+            Values=@('-s','test-device','--no-window','-r','audio.mp4','--window-title=Test-phone · 录制')
+        },
+        @{
+            Extra='-N -rclip.mp4'; Title='Test-phone · 录制'; Rec=$true; RecBg=$false; Audio=$false
+            Values=@('-s','test-device','-N','-rclip.mp4','--window-title=Test-phone · 录制')
+        },
+        @{
+            Extra='--window-title --no-audio-playback -n'; Title='--no-audio-playback'; Rec=$false; RecBg=$false; Audio=$true
+            Values=@('-s','test-device','--window-title','--no-audio-playback','-n')
         }
     )
     foreach ($case in $launchCases) {
@@ -114,6 +126,7 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
         if ($null -ne $case.Title) { Check ($fixture.Title -ceq $case.Title) 'Startup used the wrong window title' }
         else { Check (-not $fixture.ContainsKey('Title')) 'Background playback unexpectedly waited for a window' }
         Check ($scrcpyProcs.Count -eq 1 -and $scrcpyProcs[0].Rec -eq $case.Rec -and $scrcpyProcs[0].RecBg -eq $case.RecBg) 'Process registration did not use the parsed options'
+        if ($case.ContainsKey('Audio')) { Check ($scrcpyProcs[0].Audio -eq $case.Audio) "Wrong audio playback state for [$($case.Extra)]" }
         Check (-not $fixture.FrameEntry) 'Custom arguments alone opted the session into helper resizing'
     }
 
@@ -179,8 +192,9 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
     Check (-not $fixture.LaunchError) "Argument spy failed: $($fixture.LaunchError)"
     Assert-Arguments $fixture.Actual @(
         '-s','usb-1','-r','C:\rec\a.mp4','--keyboard=uhid','--mouse=uhid','--gamepad=uhid','--no-power-on','--show-touches','-w','--time-limit=120','--always-on-top',
-        '--window-title=Test-phone · 录制'
+        '--window-title=Test-phone · 录制','--no-audio-playback'
     ) 'Recording alongside a screen-off mirror'
+    Check (-not $scrcpyProcs[1].Audio -and $scrcpyProcs[1].Rec) 'Muted preview should still record audio without counting as a playing window'
     Check ($fixture.FrameEntry -eq $scrcpyProcs[1]) 'Recording preview did not register a resizable frame'
     $scrcpyProcs[1].Proc.HasExited = $true
 
@@ -224,6 +238,18 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
     $settings.borderless = $false
     Start-Scrcpy (@('-s','usb-1') + @(Get-MirrorArgs -Wireless $false))
     Check (-not $fixture.LaunchError -and -not $fixture.FrameEntry -and -not $script:frameWatch.Enabled) 'The mirror did not honor the unchecked borderless setting'
+
+    $scrcpyProcs = [Collections.ArrayList]::new()
+    Start-Scrcpy @('-s','usb-1','--no-audio-playback')
+    Start-Scrcpy @('-s','usb-1')
+    Check (-not $fixture.LaunchError -and -not $scrcpyProcs[0].Audio -and $scrcpyProcs[1].Audio) 'A silent first session muted the next mirror'
+    Start-Scrcpy @('-s','usb-2','-r','other.mp4') -Recording
+    Check ($scrcpyProcs[2].Audio -and $fixture.Actual -cnotcontains '--no-audio-playback') 'A mirror on a different device muted the recording preview'
+    Start-Scrcpy @('-s','usb-1') -AudioMode On
+    Check ($scrcpyProcs[3].Audio) 'Forced playback was muted by another session'
+    Start-Scrcpy @('-s','usb-2','--record=quiet.mp4') -AudioMode Off
+    Check ($scrcpyProcs[4].Rec -and -not $scrcpyProcs[4].Audio -and $fixture.Actual -ccontains '--no-audio-playback' -and
+        $fixture.Actual -cnotcontains '--no-audio') 'Explicitly muting the recording preview disabled capture or left playback on'
 
     $promptTarget = Resolve-RecordingPath 'mp4' '20261128-053000'
     Check ($promptTarget.Mode -ceq 'prompt') 'Empty recDir did not prompt'
