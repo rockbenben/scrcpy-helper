@@ -11,7 +11,7 @@ $cGreen = [Drawing.Color]::Green; $cRed = [Drawing.Color]::Red
 $fixture = @{}
 function Reset-Fixture([string]$Name) {
     $fixture.Clear()
-    $fixture.Prompts=0; $fixture.Errors=0; $fixture.Transfers=0; $fixture.Checks=0
+    $fixture.Prompts=0; $fixture.Errors=0; $fixture.Transfers=0; $fixture.Checks=0; $fixture.Snapshots=0
     $fixture.Choices=@('overwrite'); $fixture.Remote=@{}; $fixture.Closed=$false
     $fixture.Confirmations=[Collections.ArrayList]::new()
     $fixture.Writes=[Collections.ArrayList]::new()
@@ -35,8 +35,10 @@ function New-TestFolderDialog {
     return $dialog
 }
 function Show-ResultDialog {
+    param($Owner, $Action, $Heading, $Message, $Detail)
     Check (-not $dlg.IsDisposed) 'Result popup attempted after close'
     $fixture.Errors++
+    $fixture.LastDetail=$Detail
     return 'ok'
 }
 function Fm-ConfirmOverwrite {
@@ -50,6 +52,7 @@ function Fm-ConfirmOverwrite {
 }
 function Invoke-FmTask {
     param($Owner, $Work, $Inputs, $Functions)
+    if ($Inputs.Paths.Count) { $fixture.Snapshots++ }
     $shouldClose = ($fixture.ClosePhase -eq 'snapshot' -and $Inputs.ContainsKey('Paths')) -or
                    ($fixture.ClosePhase -eq 'conflicts' -and $Inputs.From -and -not $Inputs.ContainsKey('To')) -or
                    ($fixture.ClosePhase -eq 'copy' -and $Inputs.ContainsKey('To'))
@@ -116,6 +119,7 @@ foreach ($case in @('new', 'overwrite', 'skip', 'cancel', 'late-yes', 'late-skip
     $lv = @{ SelectedItems=$files }
     & $download
     Check ($settings.lastDownloadDir -eq $selected -and $cmbDev.Enabled -and -not $progState.Bar.Visible) 'Download did not remember the folder or clear its busy state'
+    Check ($fixture.Snapshots -eq 1) 'The initial conflict check should use one background task for the entire selection'
     $a = Join-Path $physical 'a.txt'; $b = Join-Path $physical 'b.txt'
     if ($case -eq 'cancel') {
         Check ($fixture.Transfers -eq 0 -and [IO.File]::ReadAllText($a) -eq 'old-a') 'Cancel changed an existing file'
@@ -133,6 +137,29 @@ foreach ($case in @('new', 'overwrite', 'skip', 'cancel', 'late-yes', 'late-skip
     }
     Check (@(Get-ChildItem -LiteralPath $physical -Filter '__scrcpy_pull_*' -Force).Count -eq 0) 'Download left staging files'
     "PASS download $case"
+}
+$invalid = [pscustomobject]@{ Tag=@{ Name='bad?.txt'; Path='/sdcard/bad?.txt'; IsDir=$false } }
+function Fm-ListDir {
+    return @{ Ok=$true; Items=@(@{ Name='NUL.txt'; IsDir=$false; IsLink=$false }); Hidden=0 }
+}
+foreach ($case in @('mixed-names', 'invalid-child', 'all-invalid', 'case-collision')) {
+    $selected = Reset-Fixture $case
+    $physical = $selected
+    $lv = @{ SelectedItems = switch ($case) {
+        'mixed-names' { $invalid; $files[1] }
+        'invalid-child' { [pscustomobject]@{ Tag=@{ Name='folder'; Path='/sdcard/folder'; IsDir=$true } }; $files[1] }
+        'all-invalid' { $invalid }
+        'case-collision' { $files[0]; [pscustomobject]@{ Tag=@{ Name='A.txt'; Path='/sdcard/A.txt'; IsDir=$false } } }
+    } }
+    & $download
+    Check ($fixture.Errors -eq 1) "The rejected names were not reported: $case"
+    if ($case -in @('mixed-names', 'all-invalid')) { Check ($fixture.LastDetail.Contains('bad?.txt')) 'Missing skipped filename in download details' }
+    if ($case -eq 'invalid-child') { Check ($fixture.LastDetail.Contains('folder') -and $fixture.LastDetail.Contains('NUL.txt')) 'Missing skipped folder or invalid child in download details' }
+    if ($case -in @('mixed-names', 'invalid-child')) {
+        Check ($fixture.Transfers -eq 1 -and [IO.File]::ReadAllText((Join-Path $selected 'b.txt')) -ceq 'new-b.txt') 'An unsupported name blocked a valid sibling'
+    } else {
+        Check ($fixture.Transfers -eq 0 -and @(Get-ChildItem -LiteralPath $selected -Force).Count -eq 0) "Rejected batch wrote files: $case"
+    }
 }
 foreach ($phase in @('snapshot', 'transfer', 'conflicts', 'copy')) {
     $physical = Reset-Fixture ('close-' + $phase)

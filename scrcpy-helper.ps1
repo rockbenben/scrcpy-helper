@@ -5847,10 +5847,11 @@ function Fm-NormPath {
 # 反斜杠在设备端本身无害，但它紧挨内嵌双引号时会扰乱 Windows 命令行的 \" 转义，一并排除；
 # 这类名字只会被隐藏（不可删），不会造成误判。
 function Fm-ValidName {
-    param([string]$s)
+    param([string]$s, [switch]$ForWindows)
     if ([string]::IsNullOrEmpty($s)) { return $false }
     if ($s -eq '.' -or $s -eq '..') { return $false }
     if ($s.IndexOf('/') -ge 0 -or $s.IndexOf([char]92) -ge 0) { return $false }
+    if ($ForWindows -and $s -match '[:*?"<>|]|[. ]$|^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)') { return $false }
     foreach ($ch in $s.ToCharArray()) {
         $c = [int]$ch
         if ($c -lt 32 -or $c -eq 127) { return $false }
@@ -6270,7 +6271,7 @@ function Get-FmUnapprovedTargets {
     }
 }
 function Get-FmTargetPaths {
-    param($Owner, [string]$Path, [string]$From = '', $Approved = @{}, [hashtable]$Paths = @{}, $Skipped = @{})
+    param($Owner, [string]$Path, [string]$From = '', $Approved = @{}, [Collections.IDictionary]$Paths, $Skipped = @{})
     return (Invoke-FmTask $Owner -Functions @('Get-FmExistingTargets','Get-FmUnapprovedTargets','Test-FmOverwrite','Assert-FmLocalPath') -Inputs @{ Path=$Path; From=$From; Approved=$Approved; Paths=$Paths; Skipped=$Skipped } -Work {
         try {
             $paths = @(if ($Inputs.From) { Get-FmUnapprovedTargets $Inputs.From $Inputs.Path $Inputs.Approved $Control $Inputs.Skipped }
@@ -6349,7 +6350,7 @@ function Assert-FmNames {
     param([string[]]$Names)
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($name in $Names) {
-        if (-not (Fm-ValidName $name) -or $name -match '[:*?"<>|]|[. ]$|^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)') {
+        if (-not (Fm-ValidName $name -ForWindows)) {
             throw "无法保存这个名称：$name"
         }
         if (-not $seen.Add($name)) { throw "同一批文件存在重名（含大小写冲突）：$name" }
@@ -6373,6 +6374,16 @@ function Assert-FmTree {
         foreach ($child in $children) { Assert-FmTree $child.FullName (Join-Path $To $child.Name) $Overwrite $Control $Skipped }
     }
 }
+function Move-FmStagedFile {
+    param([string]$From, [string]$To, $Overwrite, $Control)
+    Assert-FmLocalPath $To
+    if ($Control -and $Control.Cancelled) { throw '操作已取消' }
+    if ([IO.File]::Exists($To) -and (Test-FmOverwrite $Overwrite $To)) {
+        [IO.File]::Replace($From, $To, [System.Management.Automation.Language.NullString]::Value)
+    } else {
+        [IO.File]::Move($From, $To)
+    }
+}
 function Copy-FmFile {
     param([string]$From, [string]$To, $Overwrite, $Control, $Skipped = @{})
     if ($Skipped.ContainsKey([IO.Path]::GetFullPath($To))) { return }
@@ -6388,10 +6399,7 @@ function Copy-FmFile {
             $outputStream.Write($buffer,0,$read)
         }
         $outputStream.Dispose(); $outputStream=$null
-        if ($Control -and $Control.Cancelled) { throw '操作已取消' }
-        Assert-FmLocalPath $To
-        if ([IO.File]::Exists($To) -and (Test-FmOverwrite $Overwrite $To)) { [IO.File]::Replace($temp,$To,[System.Management.Automation.Language.NullString]::Value) }
-        else { [IO.File]::Move($temp,$To) }
+        Move-FmStagedFile $temp $To $Overwrite $Control
     } finally {
         if ($inputStream) { $inputStream.Dispose() }
         if ($outputStream) { $outputStream.Dispose() }
@@ -6418,6 +6426,10 @@ function Move-FmPulledItem {
         Assert-FmTree $From $To $Overwrite $Control $Skipped
         $a = Get-Item -LiteralPath $From -Force -ErrorAction Stop
         if ($a.PSIsContainer) { Merge-FmDirectory $From $To $Overwrite $Control $Skipped }
+        # 单文件 pull 的暂存文件已在目标目录，直接改名可避免大文件占用两份磁盘空间。
+        elseif ($a.DirectoryName -eq [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($To))) {
+            Move-FmStagedFile $From $To $Overwrite $Control
+        }
         else { Copy-FmFile $From $To $Overwrite $Control $Skipped }
         return $true
     } catch { return $false }
@@ -6780,16 +6792,32 @@ function Invoke-FmUploadRequest {
 function Invoke-FmDownloadRequest {
     param($request, $dlg, $lblInfo, $progState, $cmbDev)
     $batchSerial = $request.Serial
-    $entries = $request.Entries
     $dest = $request.Destination
-    $relativeTargets = @{}
+    $fail = @()
     try {
         $dest = Get-FmSaveRoot $dest
+        $entries = @(foreach ($item in $request.Entries) {
+            if (Fm-ValidName $item.Name -ForWindows) { $item }
+            else { $fail += "$($item.Name) → Windows 无法保存这个名称，请在手机上改名后再下载" }
+        })
         Assert-FmNames @($entries | ForEach-Object { $_.Name })
-        foreach ($item in $entries) {
-            if ($item.IsLink) { throw '下载暂不支持链接，请选择原文件。' }
-            if ($item.IsDir) { $relativeTargets[$item.Name] = @(Assert-FmRemoteTree $dlg $batchSerial $item.Path) }
-        }
+        $targets = [ordered]@{}
+        $entries = @(foreach ($item in $entries) {
+            if ($item.IsLink) { $fail += "$($item.Name) → 下载暂不支持链接，请选择原文件。"; continue }
+            $target = Join-Path $dest $item.Name
+            if ($item.IsDir) {
+                # adb 按整个目录下载，必须先检查完所有子项，再把这个目录纳入本批。
+                try { $children = @(Assert-FmRemoteTree $dlg $batchSerial $item.Path) }
+                catch {
+                    if ($dlg.IsDisposed -or -not $dlg.Visible) { return }
+                    $fail += "$($item.Name) → $($_.Exception.Message)"
+                    continue
+                }
+                foreach ($child in $children) { $targets[(Join-Path $target $child.Relative)] = $child.IsDir }
+            }
+            $targets[$target] = [bool]$item.IsDir
+            $item
+        })
     } catch {
         if ($dlg.IsDisposed -or -not $dlg.Visible) { return }
         [void](Show-ResultDialog $dlg '下载' '无法安全保存这批文件' $_.Exception.Message '' @('ok'))
@@ -6797,47 +6825,36 @@ function Invoke-FmDownloadRequest {
     }
     $approvedTargets = @{}
     $skippedTargets = @{}
-    # 同名目录可以共存，只有将被替换或挡住写入的具体路径才算冲突。
-    $conflicts = @(foreach ($item in $entries) {
-        $target = Join-Path $dest $item.Name
-        $targets = @{}
-        $targets[$target] = [bool]$item.IsDir
-        foreach ($entry in $relativeTargets[$item.Name]) {
-            $targets[(Join-Path $target $entry.Relative)] = $entry.IsDir
-        }
-        $check = Get-FmTargetPaths $dlg $target -Paths $targets
+    $conflicts = @()
+    if ($targets.Count) {
+        # 所有选中项共用一次后台检查，保留传输后逐项复查新冲突的机会。
+        $check = Get-FmTargetPaths $dlg -Paths $targets
         if ($dlg.IsDisposed -or -not $dlg.Visible -or $check.Cancelled) { return }
         if (-not $check.Ok) {
             [void](Show-ResultDialog $dlg '下载' '无法安全保存这批文件' $check.Error '' @('ok'))
             return
         }
-        $check.Paths
-    })
+        $conflicts = @($check.Paths)
+    }
     if ($conflicts.Count -gt 0) {
         $choice = Fm-ConfirmOverwrite $dlg '下载' $conflicts "电脑上的 $dest"
         if ($choice -eq 'cancel') { return }
         if ($choice -eq 'skip') {
             foreach ($path in $conflicts) { $skippedTargets[$path] = $true }
             $entries = @($entries | Where-Object { -not $skippedTargets.ContainsKey([IO.Path]::GetFullPath((Join-Path $dest $_.Name))) })
-            if ($entries.Count -eq 0) { $lblInfo.ForeColor = $cMuted; $lblInfo.Text = '同名项都跳过了，没有下载任何文件'; return }
+            if ($entries.Count -eq 0 -and $fail.Count -eq 0) { $lblInfo.ForeColor = $cMuted; $lblInfo.Text = '同名项都跳过了，没有下载任何文件'; return }
         } else {
             foreach ($path in $conflicts) { $approvedTargets[$path] = $true }
         }
     }
-    Start-FmProgress $progState $entries.Count
+    if ($entries.Count) { Start-FmProgress $progState $entries.Count }
     try {
         Set-FmDeviceLock $dlg $cmbDev $true
-        $okN = 0; $fail = @(); $i = 0; $aborted = $false
+        $okN = 0; $i = 0; $aborted = $false
         foreach ($e in $entries) {
             # 每项开始前先看窗口：关窗后不再启动新的 pull，短传输也不会漏网。
             if ($dlg.IsDisposed -or -not $dlg.Visible) { $aborted = $true; break }
             $i++
-            # 设备端合法、Windows 非法的名字（: * ? " < > |、结尾的点或空格）会让 adb 报
-            # 「cannot create ...」这种看不懂的错。提前拦下并说明原因，别把锅甩给存储权限。
-            if ($e.Name -match '[:*?"<>|]' -or $e.Name -match '[. ]$') {
-                $fail += "$($e.Name) → 文件名含 Windows 不允许的字符，无法直接保存；请在手机上改名后再下载"
-                continue
-            }
             $local = Join-Path $dest $e.Name
             # Unicode 父目录由 Windows 设置，adb 只接收相对临时名，无需写盘符根目录。
             $stageName = '__scrcpy_pull_' + [guid]::NewGuid().ToString('N')
@@ -6870,7 +6887,7 @@ function Invoke-FmDownloadRequest {
                                 foreach ($path in $conflicts) { $approvedTargets[$path] = $true }
                             }
                         }
-                        $commit = Invoke-FmTask $dlg -Functions @('Fm-ValidName','Assert-FmNames','Assert-FmLocalPath','Assert-FmTree','Test-FmOverwrite','Copy-FmFile','Merge-FmDirectory','Move-FmPulledItem') -Inputs @{ From=$stage; To=$local; Overwrite=$approvedTargets; Skipped=$skippedTargets } -Work {
+                        $commit = Invoke-FmTask $dlg -Functions @('Fm-ValidName','Assert-FmNames','Assert-FmLocalPath','Assert-FmTree','Test-FmOverwrite','Move-FmStagedFile','Copy-FmFile','Merge-FmDirectory','Move-FmPulledItem') -Inputs @{ From=$stage; To=$local; Overwrite=$approvedTargets; Skipped=$skippedTargets } -Work {
                             $ok=Move-FmPulledItem $Inputs.From $Inputs.To $Inputs.Overwrite $Control $Inputs.Skipped
                             [pscustomobject]@{ Info=@{}; Connected=@(); Ok=$ok; Cancelled=[bool]$Control.Cancelled }
                         }
@@ -6901,7 +6918,7 @@ function Invoke-FmDownloadRequest {
         # 关窗 / 中止后整批到此为止，不碰可能已经释放的控件。
         if ($aborted -or $dlg.IsDisposed -or -not $dlg.Visible) { return }
         if ($fail.Count -gt 0) {
-            [void](Show-ResultDialog $dlg '下载' "有 $($fail.Count) 项没下载成功" '确认电脑磁盘空间充足、保存位置可写；手机上的文件若刚被移走，点「刷新」后再试。' ($fail -join "`r`n") @('ok'))
+            [void](Show-ResultDialog $dlg '下载' "有 $($fail.Count) 项没下载成功" '点「查看原因」核对失败的文件或文件夹。处理后可以只选这些项目重试。' ($fail -join "`r`n") @('ok'))
         }
         $lblInfo.ForeColor = $(if ($fail.Count -gt 0) { $cRed } else { $cGreen })
         $lblInfo.Text = "已下载 $okN 项到 $dest"

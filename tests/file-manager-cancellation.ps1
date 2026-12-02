@@ -137,19 +137,29 @@ try { Copy-FmFile $from $to $true $control } catch { $cancelled=$true }
 Check ($cancelled -and $cancelState.Reads -gt 3) 'Copy did not observe cancellation between chunks'
 Check ([IO.File]::ReadAllText($to) -eq 'original') 'Cancelled copy damaged the original file'
 Check (@(Get-ChildItem -LiteralPath $root -Force -Filter '.scrcpy-*').Count -eq 0) 'Cancelled copy left an intermediate file'
+# Cancel after preflight, just before committing a staged file in the destination directory.
+$cancelState.Reads=0
+$control = New-Object psobject
+$control | Add-Member ScriptProperty Cancelled { $cancelState.Reads++; return $cancelState.Reads -gt 1 }
+Check (-not (Move-FmPulledItem $from $to $true $control)) 'A cancelled rename was reported as successful'
+Check ([IO.File]::Exists($from) -and [IO.File]::ReadAllText($to) -eq 'original') 'Cancellation consumed the stage or replaced the original'
 # Verify that scoped grants survive a real runspace boundary as well as the synchronous doubles.
 $script:deviceScanState = @{ Active=$null; Pending=(New-Object Collections.ArrayList); Closing=$false; Paused=$false }
 $owner = New-Object Windows.Forms.Form
 try {
-    $snapshot = Get-FmTargetPaths $owner $to
-    Check ($snapshot.Ok -and $snapshot.Paths.Count -eq 1) 'Background snapshot did not return the target'
+    $targets = [ordered]@{}
+    $targets[$to]=$false
+    $targets[(Join-Path $root 'new.bin')]=$false
+    $snapshot = Get-FmTargetPaths $owner -Paths $targets
+    Check ($snapshot.Ok -and $snapshot.Paths.Count -eq 1 -and $snapshot.Paths[0] -eq $to) 'Background batch snapshot did not return the existing target'
     $grants = @{}; foreach ($path in $snapshot.Paths) { $grants[$path]=$true }
     $result = Invoke-FmTask $owner -Functions @('Fm-ValidName', 'Assert-FmNames', 'Assert-FmLocalPath', 'Assert-FmTree',
-        'Test-FmOverwrite', 'Copy-FmFile', 'Merge-FmDirectory', 'Move-FmPulledItem') -Inputs @{ From=$from; To=$to; Approved=$grants } -Work {
+        'Test-FmOverwrite', 'Move-FmStagedFile', 'Copy-FmFile', 'Merge-FmDirectory', 'Move-FmPulledItem') -Inputs @{ From=$from; To=$to; Approved=$grants } -Work {
         $ok = Move-FmPulledItem $Inputs.From $Inputs.To $Inputs.Approved $Control
         [pscustomobject]@{ Info=@{}; Connected=@(); Ok=$ok }
     }
     Check ($result.Ok -and (Get-Item -LiteralPath $to).Length -eq 8MB) 'Background writer lost the specific target grant'
+    Check (-not [IO.File]::Exists($from)) 'A single-file download was copied again instead of committing the staged file'
 } finally {
     $owner.Dispose()
     Stop-DeviceScans
