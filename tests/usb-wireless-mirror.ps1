@@ -184,6 +184,19 @@ foreach ($case in @('enable-tcpip', 'existing-port', 'no-wifi', 'cancel', 'unaut
     Assert-Equal $otherProcess.Closed 0 'Stop closed a different wireless session'
     $row = $lv.Items | Where-Object { $_.Tag.Serial -ceq $fixture.Address }
     Assert-Equal $row.SubItems[2].Text '无线 · Android 13' 'Wireless row still showed mirroring after stop'
+
+    Start-Scrcpy @('-s',$fixture.Address,'--no-window','--no-playback','-r','background.mp4')
+    & $refresh
+    $row = $lv.Items | Where-Object { $_.Tag.Serial -ceq $fixture.Address }
+    $lv.SelectedItems = @($row)
+    & $updateButtons
+    Assert-Equal $row.SubItems[2].Text '无线 · Android 13  后台录屏中' 'A background recorder was labelled as a mirror'
+    Assert-Equal ($btnCast.Enabled -and $btnAll.Enabled -and $btnStop.Enabled) $true 'A background recorder must allow both mirroring and stopping'
+    $before = $fixture.Launches.Count
+    & (Get-ManagerAction 'castAll')
+    Assert-Equal $fixture.Launches.Count ($before + 1) 'Cast all did not open exactly one missing mirror'
+    Assert-Equal $scrcpyProcs[-1].Serial $fixture.Address 'Cast all chose the wrong device during background recording'
+    Assert-Equal $btnAll.Enabled $false 'Cast all permitted another copy of the new mirror'
 }
 
 'PASS USB-to-wireless mirroring regression on PowerShell ' + $PSVersionTable.PSVersion

@@ -366,6 +366,11 @@ function Fm-ListDir {
         & $castClick
         Check (($fixture.Mirror[0..1] -join ' ') -ceq "-s $($target.Serial)") 'Start mirroring did not use the connection chosen in the device menu'
     }
+    & $syncDeviceCard @{ Success=$true; Devices=@() }
+    $singleUsb = 'USB-RECONNECTED'
+    & $syncDeviceCard @{ Success=$true; Devices=@($singleUsb) }
+    Check ($script:uiState.SelectedSerial -ceq $singleUsb -and $script:uiState.DevTitle -ceq $singleUsb) 'The first USB device after disconnect was reduced to its first character'
+    Check ($script:uiState.OnlineDevices[0] -ceq $singleUsb) 'The single-device snapshot lost its array shape'
 }
 
 function Start-WirelessMirror { param($Owner, $Serial) $fixture.WirelessTarget = $Serial }

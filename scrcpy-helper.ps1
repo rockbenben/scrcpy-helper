@@ -1977,7 +1977,9 @@ function Get-RecordingExtension {
 }
 function Get-RecordingArgs {
     param([string]$Serial, [string]$Path, [bool]$Wireless)
-    $a = @('-s', $Serial, '-r', $Path) + @(Get-VideoArgs) + @(Get-AudioArgs)
+    # 保存框接受大小写混合的后缀，但 scrcpy 自动识别格式时只认小写。
+    $format = [IO.Path]::GetExtension($Path).TrimStart('.').ToLowerInvariant()
+    $a = @('-s', $Serial, '-r', $Path, "--record-format=$format") + @(Get-VideoArgs) + @(Get-AudioArgs)
     $a += @(Get-ControlArgs -Wireless:$Wireless -Recording -Serial $Serial)
     if ([int]$settings.recTimeLimit -gt 0) { $a += "--time-limit=$($settings.recTimeLimit)" }
     if ($settings.recBackground) { $a += @('--no-window', '--no-playback') }
@@ -2731,10 +2733,12 @@ function Stop-AllScrcpy {
     param($Owner=$form)
     return (Stop-DevicesUi -Owner $Owner -All -ForExit)
 }
-# 当前正在投屏的设备序列号列表（进程还活着的）——「设备管理」据此标「▶ 投屏中」
+# 后台录制可从「设备管理」停止，同时仍允许为同一台手机打开投屏窗口。
 function Get-ActiveSerials {
+    param([switch]$ExcludeBackgroundRecording)
     $res = @()
     foreach ($it in @($scrcpyProcs)) {
+        if ($ExcludeBackgroundRecording -and $it.RecBg) { continue }
         if ($it.Serial -and $it.Proc -and -not $it.Proc.HasExited) { $res += $it.Serial }
     }
     return $res
@@ -5402,7 +5406,7 @@ function Show-DeviceManager {
 
     # 展开和选择在本地重绘，只有刷新才查 ADB。
     $state = @{
-        Active = @(); Groups = @()
+        Active = @(); Mirroring = @(); Groups = @()
         Expanded = [Collections.Generic.Dictionary[string,bool]]::new([StringComparer]::Ordinal)
         SnapshotReady = $false; Rebuilding = $false
     }
@@ -5415,9 +5419,9 @@ function Show-DeviceManager {
         # ADB 读不到时仍可停止正在运行的本地进程。
         $active = @(if ($ready) { $state.Active } else { Get-ActiveSerials })
         $btnConnect.Enabled = $ready -and @($items | Where-Object { -not $_.Tag.Connected }).Count -gt 0
-        $btnCast.Enabled    = $ready -and @($items | Where-Object { $_.Tag.Connected -and ($active -notcontains $_.Tag.Serial) }).Count -gt 0
+        $btnCast.Enabled    = $ready -and @($items | Where-Object { $_.Tag.Connected -and ($state.Mirroring -notcontains $_.Tag.Serial) }).Count -gt 0
         $btnStop.Enabled    = @($items | Where-Object { $active -contains $_.Tag.Serial }).Count -gt 0
-        $btnAll.Enabled     = $ready -and @(Get-DeviceMirrorTargets $state.Groups $active).Count -gt 0
+        $btnAll.Enabled     = $ready -and @(Get-DeviceMirrorTargets $state.Groups $state.Mirroring).Count -gt 0
         # 设为默认 ↔ 取消默认：选中的就是当前默认时，按钮变「取消默认」，让人知道再点是取消
         if ($ready -and $one -and $one.Connected) {
             $btnDefault.Enabled = $true
@@ -5435,6 +5439,7 @@ function Show-DeviceManager {
     }
     $renderDevices = {
         $state.Active = @(Get-ActiveSerials)
+        $state.Mirroring = @(Get-ActiveSerials -ExcludeBackgroundRecording)
         $focusedTag = $lv.FocusedItem.Tag
         $selectedSerials = @($lv.SelectedItems | ForEach-Object { $_.Tag.Serial } | Where-Object { $_ })
         $selectedGroups = @($lv.SelectedItems | ForEach-Object { $_.Tag.GroupKey } | Where-Object { $_ })
@@ -5464,7 +5469,8 @@ function Show-DeviceManager {
                         $members = @($group.Connections | Where-Object { (Test-Wireless $_) -eq $wireless })
                         if (-not $members.Count) { continue }
                         $type = if ($wireless) { 'Wi-Fi' } else { 'USB' }
-                        if (@($members | Where-Object { $state.Active -contains $_ }).Count) { $type += ' ▶ 投屏中' }
+                        if (@($members | Where-Object { $state.Mirroring -contains $_ }).Count) { $type += ' ▶ 投屏中' }
+                        elseif (@($members | Where-Object { $state.Active -contains $_ }).Count) { $type += ' 后台录屏中' }
                         $type
                     }
                     [void]$parent.SubItems.Add($connectionStatus -join ' / ')
@@ -5484,7 +5490,8 @@ function Show-DeviceManager {
                     [void]$it.SubItems.Add($s)
                     $sys = if ($info.Ver -gt 0) { "Android $($info.Ver)" } else { '' }
                     $typ = $(if ($wl) { '无线' } else { 'USB' }) + $(if ($sys) { " · $sys" } else { '' })
-                    if ($state.Active -contains $s) { $typ += '  ▶ 投屏中' }
+                    if ($state.Mirroring -contains $s) { $typ += '  ▶ 投屏中' }
+                    elseif ($state.Active -contains $s) { $typ += '  后台录屏中' }
                     if (Test-AutoConnectExcluded $s) { $typ += '  ⊘ 不自动连' }
                     [void]$it.SubItems.Add($typ)
                     $it.ToolTipText = "$s · $typ"
@@ -5572,7 +5579,7 @@ function Show-DeviceManager {
     $castSelected = {
         foreach ($it in @($lv.SelectedItems | Where-Object { $_.Tag -and $_.Tag.Connected })) {
             $addr = $it.Tag.Serial
-            if ($state.Active -contains $addr) { continue }
+            if ($state.Mirroring -contains $addr) { continue }
             Start-Scrcpy (@('-s', $addr) + (Get-MirrorArgs -Wireless:(Test-Wireless $addr)))
         }
         & $refresh
@@ -5580,7 +5587,7 @@ function Show-DeviceManager {
     $castAll = {
         & $refresh
         if (-not $state.SnapshotReady) { return }
-        foreach ($s in @(Get-DeviceMirrorTargets $state.Groups @(Get-ActiveSerials))) {
+        foreach ($s in @(Get-DeviceMirrorTargets $state.Groups $state.Mirroring)) {
             Start-Scrcpy (@('-s', $s) + (Get-MirrorArgs -Wireless:(Test-Wireless $s)))
         }
         & $refresh
@@ -5596,7 +5603,7 @@ function Show-DeviceManager {
         $items = @($lv.SelectedItems | Where-Object { $_.Tag.Serial }); if ($items.Count -ne 1) { return }
         $tag = $items[0].Tag
         if (-not $tag.Connected) { & $connectSelected }
-        elseif ($state.Active -notcontains $tag.Serial) { & $castSelected }
+        elseif ($state.Mirroring -notcontains $tag.Serial) { & $castSelected }
     }
 
     $selectConnection = {
@@ -8070,7 +8077,7 @@ try {
 
     $syncDeviceCard = {
         param($result)
-        $devs = if ($result -and $result.Success) { @($result.Devices) } else { @() }
+        $devs = @(if ($result -and $result.Success) { $result.Devices })
         $script:uiState.OnlineDevices = $devs
         $script:uiState.LastResult = $result
 

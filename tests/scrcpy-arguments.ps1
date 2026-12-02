@@ -160,8 +160,8 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
 
     $fixture.ResizableSupported = $true
     $scrcpyProcs = [Collections.ArrayList]::new()
-    Assert-Arguments @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\a.mp4' -Wireless $false) @(
-        '-s','usb-1','-r','C:\rec\a.mp4','--turn-screen-off','-w','--time-limit=120','--always-on-top','--window-borderless'
+    Assert-Arguments @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\a.MP4' -Wireless $false) @(
+        '-s','usb-1','-r','C:\rec\a.MP4','--record-format=mp4','--turn-screen-off','-w','--time-limit=120','--always-on-top','--window-borderless'
     ) 'Windowed USB recording arguments'
 
     $fixture.Clear()
@@ -191,7 +191,7 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
     Start-Scrcpy $recordingArgs -Recording
     Check (-not $fixture.LaunchError) "Argument spy failed: $($fixture.LaunchError)"
     Assert-Arguments $fixture.Actual @(
-        '-s','usb-1','-r','C:\rec\a.mp4','--keyboard=uhid','--mouse=uhid','--gamepad=uhid','--no-power-on','--show-touches','-w','--time-limit=120','--always-on-top',
+        '-s','usb-1','-r','C:\rec\a.mp4','--record-format=mp4','--keyboard=uhid','--mouse=uhid','--gamepad=uhid','--no-power-on','--show-touches','-w','--time-limit=120','--always-on-top',
         '--window-title=Test-phone · 录制','--no-audio-playback'
     ) 'Recording alongside a screen-off mirror'
     Check (-not $scrcpyProcs[1].Audio -and $scrcpyProcs[1].Rec) 'Muted preview should still record audio without counting as a playing window'
@@ -199,15 +199,15 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
     $scrcpyProcs[1].Proc.HasExited = $true
 
     $settings.keyboard = 'aoa'
-    Assert-Arguments @(Get-RecordingArgs -Serial '192.0.2.5:5555' -Path 'C:\rec\b.mp4' -Wireless $true) @(
-        '-s','192.0.2.5:5555','-r','C:\rec\b.mp4','--mouse=uhid','--gamepad=uhid','--turn-screen-off','--show-touches','--keep-active','--time-limit=120','--always-on-top','--window-borderless'
+    Assert-Arguments @(Get-RecordingArgs -Serial '192.0.2.5:5555' -Path 'C:\rec\b.MkV' -Wireless $true) @(
+        '-s','192.0.2.5:5555','-r','C:\rec\b.MkV','--record-format=mkv','--mouse=uhid','--gamepad=uhid','--turn-screen-off','--show-touches','--keep-active','--time-limit=120','--always-on-top','--window-borderless'
     ) 'Wireless recording with USB-only keyboard mode and a mirror on another device'
     $settings.keyboard = 'uhid'
 
     $settings.recBackground = $true
     $settings.screenOff = $false
     Assert-Arguments @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\c.mp4' -Wireless $false) @(
-        '-s','usb-1','-r','C:\rec\c.mp4','--no-power-on','-w','--time-limit=120','--no-window','--no-playback'
+        '-s','usb-1','-r','C:\rec\c.mp4','--record-format=mp4','--no-power-on','-w','--time-limit=120','--no-window','--no-playback'
     ) 'Background recording after changing the screen-off setting during mirroring'
 
     $settings.screenOff = $true
@@ -215,17 +215,17 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
     Sync-ResizableFrameWatch
     Check (-not $script:frameWatch.Enabled) 'frameWatch stayed enabled after all resizable borderless sessions exited'
     Assert-Arguments @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\c.mp4' -Wireless $false) @(
-        '-s','usb-1','-r','C:\rec\c.mp4','--turn-screen-off','-w','--time-limit=120','--no-window','--no-playback'
+        '-s','usb-1','-r','C:\rec\c.mp4','--record-format=mp4','--turn-screen-off','-w','--time-limit=120','--no-window','--no-playback'
     ) 'Background recording after the mirror exited'
 
     $settings.recBackground = $false
     $settings.noControl = $true
     Assert-Arguments @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\d.mp4' -Wireless $false) @(
-        '-s','usb-1','-r','C:\rec\d.mp4','--no-control','--time-limit=120','--always-on-top','--window-borderless'
+        '-s','usb-1','-r','C:\rec\d.mp4','--record-format=mp4','--no-control','--time-limit=120','--always-on-top','--window-borderless'
     ) 'Read-only preview recording arguments'
     $settings.recBackground = $true
     Assert-Arguments @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\d.mp4' -Wireless $false) @(
-        '-s','usb-1','-r','C:\rec\d.mp4','--no-control','--time-limit=120','--no-window','--no-playback'
+        '-s','usb-1','-r','C:\rec\d.mp4','--record-format=mp4','--no-control','--time-limit=120','--no-window','--no-playback'
     ) 'No-control recording arguments'
 
     $fixture.Clear()
