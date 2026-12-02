@@ -6262,7 +6262,7 @@ function Get-FmExistingTargets {
     if (-not (Test-Path -LiteralPath $Path)) { return @() }
     $target = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
     if ($SourceIsDir -and $target.PSIsContainer) { return @() }
-    return @([IO.Path]::GetFullPath($Path))
+    return [pscustomobject]@{ Path=[IO.Path]::GetFullPath($Path); TypeMismatch=($SourceIsDir -ne $target.PSIsContainer) }
 }
 function Get-FmUnapprovedTargets {
     param([string]$From, [string]$To, $Approved, $Control, $Skipped)
@@ -6270,10 +6270,10 @@ function Get-FmUnapprovedTargets {
     if ($Skipped.ContainsKey([IO.Path]::GetFullPath($To))) { return @() }
     Assert-FmLocalPath $From
     $sourceIsDir = (Get-Item -LiteralPath $From -Force -ErrorAction Stop).PSIsContainer
-    $existing = @(Get-FmExistingTargets $To $Control $sourceIsDir)
-    if ($existing.Count) {
-        if (-not (Test-FmOverwrite $Approved $To)) { return @($existing) }
-        return @()
+    $existing = Get-FmExistingTargets $To $Control $sourceIsDir
+    if ($existing) {
+        if ($existing.TypeMismatch -or -not (Test-FmOverwrite $Approved $To)) { return $existing }
+        return
     }
     if ($sourceIsDir) {
         foreach ($child in @(Get-ChildItem -LiteralPath $From -Force -ErrorAction Stop)) {
@@ -6285,18 +6285,38 @@ function Get-FmTargetPaths {
     param($Owner, [string]$Path, [string]$From = '', $Approved = @{}, [Collections.IDictionary]$Paths, $Skipped = @{})
     return (Invoke-FmTask $Owner -Functions @('Get-FmExistingTargets','Get-FmUnapprovedTargets','Test-FmOverwrite','Assert-FmLocalPath') -Inputs @{ Path=$Path; From=$From; Approved=$Approved; Paths=$Paths; Skipped=$Skipped } -Work {
         try {
-            $paths = @(if ($Inputs.From) { Get-FmUnapprovedTargets $Inputs.From $Inputs.Path $Inputs.Approved $Control $Inputs.Skipped }
+            $conflicts = @(if ($Inputs.From) { Get-FmUnapprovedTargets $Inputs.From $Inputs.Path $Inputs.Approved $Control $Inputs.Skipped }
                      else {
                          # 只扫描远端清单对应的目标，已有目录中的无关内容不会被访问。
                          if ($Inputs.Paths.Count) {
                              foreach ($target in $Inputs.Paths.Keys) { Get-FmExistingTargets $target $Control $Inputs.Paths[$target] }
                          } else { Get-FmExistingTargets $Inputs.Path $Control }
                      })
-            [pscustomobject]@{ Info=@{}; Connected=@(); Ok=$true; Paths=@($paths) }
+            [pscustomobject]@{ Info=@{}; Connected=@(); Ok=$true
+                Paths=@(foreach ($conflict in $conflicts) { if (-not $conflict.TypeMismatch) { $conflict.Path } })
+                TypeConflicts=@(foreach ($conflict in $conflicts) { if ($conflict.TypeMismatch) { $conflict.Path } })
+            }
         } catch {
             [pscustomobject]@{ Info=@{}; Connected=@(); Ok=$false; Cancelled=[bool]$Control.Cancelled; Error=$_.Exception.Message }
         }
     })
+}
+function Fm-ConfirmDownloadTargets {
+    param($Owner, $Check, [string]$Destination, $Approved, $Skipped, $Failures)
+    # 同名文件和文件夹不能互相替换。两次检查都要跳过这一项，保留可合并的兄弟项。
+    foreach ($path in $Check.TypeConflicts) {
+        $Skipped[$path] = $true
+        $Failures.Add("文件与文件夹同名，已跳过：$path")
+    }
+    if (-not $Check.Paths.Count) { return $true }
+    $choice = Fm-ConfirmOverwrite $Owner '下载' $Check.Paths "电脑上的 $Destination"
+    if ($Owner.IsDisposed -or -not $Owner.Visible) { return $false }
+    switch ($choice) {
+        'overwrite' { foreach ($path in $Check.Paths) { $Approved[$path] = $true } }
+        'skip'      { foreach ($path in $Check.Paths) { $Skipped[$path] = $true } }
+        default     { return $false }
+    }
+    return $true
 }
 function Get-FmUploadTree {
     param($Item, [string]$Relative, $Control)
@@ -6389,10 +6409,19 @@ function Move-FmStagedFile {
     param([string]$From, [string]$To, $Overwrite, $Control)
     Assert-FmLocalPath $To
     if ($Control -and $Control.Cancelled) { throw '操作已取消' }
-    if ([IO.File]::Exists($To) -and (Test-FmOverwrite $Overwrite $To)) {
-        [IO.File]::Replace($From, $To, [System.Management.Automation.Language.NullString]::Value)
-    } else {
-        [IO.File]::Move($From, $To)
+    try {
+        if ([IO.File]::Exists($To) -and (Test-FmOverwrite $Overwrite $To)) {
+            [IO.File]::Replace($From, $To, [System.Management.Automation.Language.NullString]::Value)
+        } else {
+            [IO.File]::Move($From, $To)
+        }
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        # Windows 的共享冲突和锁冲突消息可能不含文件名。
+        $detail = if ($cause -is [IO.IOException] -and ($cause.HResult -band 0xFFFF) -in @(32,33)) {
+            '文件被占用，请关闭正在使用它的程序后重试。'
+        } else { $cause.Message }
+        throw "无法保存到「$To」：$detail"
     }
 }
 function Copy-FmFile {
@@ -6431,7 +6460,7 @@ function Merge-FmDirectory {
     }
 }
 function Move-FmPulledItem {
-    param([string]$From, [string]$To, $Overwrite = $false, $Control, $Skipped = @{})
+    param([string]$From, [string]$To, $Overwrite = $false, $Control, $Skipped = @{}, [ref]$FailureReason)
     if ($Skipped.ContainsKey([IO.Path]::GetFullPath($To))) { return }
     try {
         Assert-FmTree $From $To $Overwrite $Control $Skipped
@@ -6443,7 +6472,10 @@ function Move-FmPulledItem {
         }
         else { Copy-FmFile $From $To $Overwrite $Control $Skipped }
         return $true
-    } catch { return $false }
+    } catch {
+        if ($null -ne $FailureReason) { $FailureReason.Value = $_.Exception.GetBaseException().Message }
+        return $false
+    }
 }
 function Assert-FmRemoteTree {
     param($Owner, $Serial, [string]$Path, [string]$Prefix = '')
@@ -6754,7 +6786,9 @@ function Invoke-FmUploadRequest {
             }
             try {
                 $progState.Index = $i; $progState.WatchPath = ''; $progState.TotalBytes = 0L
-                $r = Fm-Transfer (@('-s', $batchSerial, 'push', $plan.Local, ($stage + '/'))) $dlg $lblInfo "正在上传 ($i/$($list.Count))：$name" $progState
+                # Windows 版 adb 向目录推送时可能截短中文文件名，显式指定暂存项的完整路径。
+                $stagedItem = Fm-ChildPath $stage $name
+                $r = Fm-Transfer (@('-s', $batchSerial, 'push', $plan.Local, $stagedItem)) $dlg $lblInfo "正在上传 ($i/$($list.Count))：$name" $progState
                 if ($r.Aborted -or $dlg.IsDisposed -or -not $dlg.Visible) { $aborted = $true; break }
                 if (-not $r.Ok) { $fail += "$name → $($r.Detail)"; continue }
                 $itemOk = $true
@@ -6804,24 +6838,24 @@ function Invoke-FmDownloadRequest {
     param($request, $dlg, $lblInfo, $progState, $cmbDev)
     $batchSerial = $request.Serial
     $dest = $request.Destination
-    $fail = @()
+    $fail = [Collections.Generic.List[string]]::new()
     try {
         $dest = Get-FmSaveRoot $dest
         $entries = @(foreach ($item in $request.Entries) {
             if (Fm-ValidName $item.Name -ForWindows) { $item }
-            else { $fail += "$($item.Name) → Windows 无法保存这个名称，请在手机上改名后再下载" }
+            else { $fail.Add("$($item.Name) → Windows 无法保存这个名称，请在手机上改名后再下载") }
         })
         Assert-FmNames @($entries | ForEach-Object { $_.Name })
         $targets = [ordered]@{}
         $entries = @(foreach ($item in $entries) {
-            if ($item.IsLink) { $fail += "$($item.Name) → 下载暂不支持链接，请选择原文件。"; continue }
+            if ($item.IsLink) { $fail.Add("$($item.Name) → 下载暂不支持链接，请选择原文件。"); continue }
             $target = Join-Path $dest $item.Name
             if ($item.IsDir) {
                 # adb 按整个目录下载，必须先检查完所有子项，再把这个目录纳入本批。
                 try { $children = @(Assert-FmRemoteTree $dlg $batchSerial $item.Path) }
                 catch {
                     if ($dlg.IsDisposed -or -not $dlg.Visible) { return }
-                    $fail += "$($item.Name) → $($_.Exception.Message)"
+                    $fail.Add("$($item.Name) → $($_.Exception.Message)")
                     continue
                 }
                 foreach ($child in $children) { $targets[(Join-Path $target $child.Relative)] = $child.IsDir }
@@ -6836,7 +6870,6 @@ function Invoke-FmDownloadRequest {
     }
     $approvedTargets = @{}
     $skippedTargets = @{}
-    $conflicts = @()
     if ($targets.Count) {
         # 所有选中项共用一次后台检查，保留传输后逐项复查新冲突的机会。
         $check = Get-FmTargetPaths $dlg -Paths $targets
@@ -6845,17 +6878,10 @@ function Invoke-FmDownloadRequest {
             [void](Show-ResultDialog $dlg '下载' '无法安全保存这批文件' $check.Error '' @('ok'))
             return
         }
-        $conflicts = @($check.Paths)
-    }
-    if ($conflicts.Count -gt 0) {
-        $choice = Fm-ConfirmOverwrite $dlg '下载' $conflicts "电脑上的 $dest"
-        if ($choice -eq 'cancel') { return }
-        if ($choice -eq 'skip') {
-            foreach ($path in $conflicts) { $skippedTargets[$path] = $true }
+        if (-not (Fm-ConfirmDownloadTargets $dlg $check $dest $approvedTargets $skippedTargets $fail)) { return }
+        if ($skippedTargets.Count) {
             $entries = @($entries | Where-Object { -not $skippedTargets.ContainsKey([IO.Path]::GetFullPath((Join-Path $dest $_.Name))) })
             if ($entries.Count -eq 0 -and $fail.Count -eq 0) { $lblInfo.ForeColor = $cMuted; $lblInfo.Text = '同名项都跳过了，没有下载任何文件'; return }
-        } else {
-            foreach ($path in $conflicts) { $approvedTargets[$path] = $true }
         }
     }
     if ($entries.Count) { Start-FmProgress $progState $entries.Count }
@@ -6886,28 +6912,21 @@ function Invoke-FmDownloadRequest {
                     if ($r.Ok) {
                         $check = Get-FmTargetPaths $dlg $local $stage $approvedTargets -Skipped $skippedTargets
                         if ($dlg.IsDisposed -or -not $dlg.Visible -or $check.Cancelled) { $aborted=$true; break }
-                        if (-not $check.Ok) { $fail += "$($e.Name) → $($check.Error)"; continue }
-                        $conflicts = @($check.Paths)
-                        if ($conflicts.Count -gt 0) {
-                            $answer = Fm-ConfirmOverwrite $dlg '下载' $conflicts "电脑上的 $dest"
-                            if ($dlg.IsDisposed -or -not $dlg.Visible -or $answer -eq 'cancel') { $aborted = $true; break }
-                            if ($answer -eq 'skip') {
-                                foreach ($path in $conflicts) { $skippedTargets[$path] = $true }
-                                if ($skippedTargets.ContainsKey([IO.Path]::GetFullPath($local))) { continue }
-                            } else {
-                                foreach ($path in $conflicts) { $approvedTargets[$path] = $true }
-                            }
-                        }
+                        if (-not $check.Ok) { $fail.Add("$($e.Name) → $($check.Error)"); continue }
+                        if (-not (Fm-ConfirmDownloadTargets $dlg $check $dest $approvedTargets $skippedTargets $fail)) { $aborted = $true; break }
+                        if ($skippedTargets.ContainsKey([IO.Path]::GetFullPath($local))) { continue }
                         $commit = Invoke-FmTask $dlg -Functions @('Fm-ValidName','Assert-FmNames','Assert-FmLocalPath','Assert-FmTree','Test-FmOverwrite','Move-FmStagedFile','Copy-FmFile','Merge-FmDirectory','Move-FmPulledItem') -Inputs @{ From=$stage; To=$local; Overwrite=$approvedTargets; Skipped=$skippedTargets } -Work {
-                            $ok=Move-FmPulledItem $Inputs.From $Inputs.To $Inputs.Overwrite $Control $Inputs.Skipped
-                            [pscustomobject]@{ Info=@{}; Connected=@(); Ok=$ok; Cancelled=[bool]$Control.Cancelled }
+                            $reason=''
+                            $ok=Move-FmPulledItem $Inputs.From $Inputs.To $Inputs.Overwrite $Control $Inputs.Skipped -FailureReason ([ref]$reason)
+                            [pscustomobject]@{ Info=@{}; Connected=@(); Ok=$ok; Cancelled=[bool]$Control.Cancelled; Error=$reason }
                         }
                     }
                     if ($dlg.IsDisposed -or -not $dlg.Visible -or ($commit -and $commit.Cancelled)) { $aborted=$true; break }
                     if ($commit -and $commit.Ok) { $okN++ }
                     else {
-                        $detail = if ($r.Detail) { ([string]$r.Detail).Replace($stage, $local) } else { '手机上的文件没保存到指定位置' }
-                        $fail += "$($e.Name) → $detail"
+                        $detail = if ($r.Ok) { $commit.Error } else { $r.Detail }
+                        if (-not $detail) { $detail = "未能保存到「$local」" }
+                        $fail.Add("$($e.Name) → " + ([string]$detail).Replace($stage, $local))
                     }
                 }
             } finally {
@@ -6932,7 +6951,7 @@ function Invoke-FmDownloadRequest {
             [void](Show-ResultDialog $dlg '下载' "有 $($fail.Count) 项没下载成功" '点「查看原因」核对失败的文件或文件夹。处理后可以只选这些项目重试。' ($fail -join "`r`n") @('ok'))
         }
         $lblInfo.ForeColor = $(if ($fail.Count -gt 0) { $cRed } else { $cGreen })
-        $lblInfo.Text = "已下载 $okN 项到 $dest"
+        $lblInfo.Text = if ($fail.Count) { "有 $($fail.Count) 项未能保存，下载位置：$dest" } else { "已下载 $okN 项到 $dest" }
     } finally {
         Complete-FmProgress $progState (-not $aborted -and $fail.Count -eq 0)
         Set-FmDeviceLock $dlg $cmbDev $false

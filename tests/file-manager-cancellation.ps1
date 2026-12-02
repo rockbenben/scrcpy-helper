@@ -150,8 +150,10 @@ try {
     $targets = [ordered]@{}
     $targets[$to]=$false
     $targets[(Join-Path $root 'new.bin')]=$false
+    $targets[$root]=$false
     $snapshot = Get-FmTargetPaths $owner -Paths $targets
     Check ($snapshot.Ok -and $snapshot.Paths.Count -eq 1 -and $snapshot.Paths[0] -eq $to) 'Background batch snapshot did not return the existing target'
+    Check ($snapshot.TypeConflicts.Count -eq 1 -and $snapshot.TypeConflicts[0] -eq $root) 'Background batch snapshot offered a directory for file overwrite'
     $grants = @{}; foreach ($path in $snapshot.Paths) { $grants[$path]=$true }
     $result = Invoke-FmTask $owner -Functions @('Fm-ValidName', 'Assert-FmNames', 'Assert-FmLocalPath', 'Assert-FmTree',
         'Test-FmOverwrite', 'Move-FmStagedFile', 'Copy-FmFile', 'Merge-FmDirectory', 'Move-FmPulledItem') -Inputs @{ From=$from; To=$to; Approved=$grants } -Work {

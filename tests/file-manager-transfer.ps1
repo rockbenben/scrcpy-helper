@@ -1,4 +1,4 @@
-. (Join-Path $PSScriptRoot 'file-manager-test-support.ps1')
+﻿. (Join-Path $PSScriptRoot 'file-manager-test-support.ps1')
 . (Get-TestFolderPicker)
 $download = [scriptblock]::Create((Get-FileManagerAction 'doDownload'))
 $upload = [scriptblock]::Create((Get-FileManagerAction 'doUpload'))
@@ -73,7 +73,8 @@ function Fm-Transfer {
     Check ($Argv[0] -ceq '-s' -and $Argv[1] -ceq 'fixture') 'Transfer reread the active device after the request started'
     Check (-not $cmbDev.Enabled -and $prog.Bar.Visible) 'Transfer did not lock the device or show progress'
     if ($Argv[2] -eq 'push') {
-        Check ($Argv[-1] -ceq ($fixture.Stage + '/')) 'ADB push must only write to this transfer staging directory'
+        $expectedTarget = $fixture.Stage + '/' + [IO.Path]::GetFileName($Argv[3])
+        Check ($Argv[4] -ceq $expectedTarget) 'ADB push must explicitly name the staged file or folder'
         if ($fixture.UploadLate) { $fixture.Remote[$fixture.UploadLate]='FM_FILE' }
         if ($fixture.CloseDuringPush) {
             $fixture.Closed=$true; $dlg.IsDisposed=$true; $dlg.Visible=$false
@@ -84,12 +85,13 @@ function Fm-Transfer {
     if ($fixture.InjectLate -and $fixture.Transfers -eq 1) {
         [IO.File]::WriteAllText((Join-Path $physical 'b.txt'), 'late-original')
     }
+    if ($fixture.PullError) { return @{ Ok=$false; Aborted=$false; Detail=$fixture.PullError } }
     [IO.File]::WriteAllText((Join-Path $WorkingDirectory $Argv[-1]), 'new-' + [IO.Path]::GetFileName($Argv[-2]))
     if ($fixture.ClosePhase -eq 'transfer') {
         $fixture.Closed=$true; $dlg.IsDisposed=$true; $dlg.Visible=$false
         return @{ Ok=$false; Aborted=$true; Detail='' }
     }
-    return @{ Ok=$true; Aborted=$false; Detail='' }
+    return @{ Ok=$true; Aborted=$false; Detail='1 file pulled' }
 }
 $files = @(
     [pscustomobject]@{ Tag=@{ Name='a.txt'; Path='/sdcard/a.txt'; IsDir=$false; IsLink=$false; Size='8' } },
@@ -137,6 +139,34 @@ foreach ($case in @('new', 'overwrite', 'skip', 'cancel', 'late-yes', 'late-skip
     }
     Check (@(Get-ChildItem -LiteralPath $physical -Filter '__scrcpy_pull_*' -Force).Count -eq 0) 'Download left staging files'
     "PASS download $case"
+}
+foreach ($case in @('locked-target', 'directory-at-file', 'pull-error')) {
+    $selected = Reset-Fixture $case
+    $lv = @{ SelectedItems=$files }
+    $target = Join-Path $selected 'a.txt'
+    $lock = $null
+    try {
+        if ($case -eq 'locked-target') {
+            [IO.File]::WriteAllText($target, 'original')
+            $lock = [IO.File]::Open($target, 'Open', 'Read', 'None')
+        } elseif ($case -eq 'directory-at-file') {
+            [void][IO.Directory]::CreateDirectory($target)
+            [IO.File]::WriteAllText((Join-Path $target 'keep.txt'), 'original')
+        } else { $fixture.PullError = 'adb: device offline' }
+        & $download
+    } finally { if ($lock) { $lock.Dispose() } }
+    Check ($fixture.Errors -eq 1 -and @(Get-ChildItem -LiteralPath $selected -Filter '__scrcpy_pull_*').Count -eq 0) "Missing failure report or staging file leaked: $case"
+    if ($case -eq 'pull-error') {
+        Check ($fixture.LastDetail.Contains($fixture.PullError)) 'ADB transfer error was lost'
+        continue
+    }
+    Check ($fixture.LastDetail.Contains($target) -and -not $fixture.LastDetail.Contains('1 file pulled')) "Local failure showed ADB success or omitted the destination: $case"
+    Check ([IO.File]::ReadAllText((Join-Path $selected 'b.txt')) -ceq 'new-b.txt') "Local failure blocked a sibling: $case"
+    if ($case -eq 'locked-target') {
+        Check ($fixture.LastDetail.Contains('占用') -and [IO.File]::ReadAllText($target) -ceq 'original') 'File sharing violation was hidden or damaged the original'
+    } else {
+        Check ($fixture.Prompts -eq 0 -and $fixture.Transfers -eq 1 -and [IO.File]::ReadAllText((Join-Path $target 'keep.txt')) -ceq 'original') 'Directory at a file destination prompted for overwrite or was transferred'
+    }
 }
 $invalid = [pscustomobject]@{ Tag=@{ Name='bad?.txt'; Path='/sdcard/bad?.txt'; IsDir=$false } }
 function Fm-ListDir {
@@ -219,7 +249,7 @@ function Invoke-FmShell {
     $fixture.Stage=$null
     return @{ Ok=$true }
 }
-$local = Join-Path $root 'upload.txt'; [IO.File]::WriteAllText($local, 'fixture')
+$local = Join-Path $root '照片 01.txt'; [IO.File]::WriteAllText($local, 'fixture')
 $folder = Join-Path $root 'upload-folder'; [void][IO.Directory]::CreateDirectory($folder)
 [void][IO.Directory]::CreateDirectory((Join-Path $folder 'nested'))
 foreach ($name in @('nested/child.txt', 'new.txt', 'late.txt')) {
@@ -253,6 +283,9 @@ foreach ($case in @('new-file', 'overwrite-file', 'skip-file', 'cancel-file', 'n
     $expected = if ($case -match '^merge-|^new-|overwrite-file|close-during-push') { 1 } else { 0 }
     Check ($fixture.Transfers -eq $expected) "Unexpected upload transfer: $case"
     Check (-not $fixture.Stage) 'Upload leaked its staging directory'
+    if ($case -eq 'new-file') {
+        Check ($fixture.Errors -eq 0 -and $fixture.Writes -ccontains '/sdcard/照片 01.txt') 'Upload lost the original Unicode filename'
+    }
     if ($case.StartsWith('close-')) {
         Check ($fixture.Errors -eq 0 -and $fixture.Closed -and $fixture.Writes.Count -eq 0) 'Upload continued or showed a result popup after close'
     }

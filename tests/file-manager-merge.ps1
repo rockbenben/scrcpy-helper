@@ -26,7 +26,11 @@ function Fm-ConfirmOverwrite {
     Check ($Names.Count -eq 1 -and [IO.Path]::GetFileName($Names[0]) -eq 'late.txt') 'Confirmation must name the conflicting child only'
     return 'skip'
 }
-function Show-ResultDialog { $fixture.Errors++; return 'ok' }
+function Show-ResultDialog {
+    param($Owner, $Title, $Heading, $Body, $Detail)
+    $fixture.Errors++; $fixture.Detail=$Detail
+    return 'ok'
+}
 function Invoke-FmTask {
     param($Owner, $Work, $Inputs, $Functions)
     $Control = @{ Cancelled=$false }
@@ -36,6 +40,7 @@ function Fm-Transfer {
     param($Argv, $dlg, $status, $tip, $prog, $WorkingDirectory)
     $fixture.Transfers++
     if ($fixture.Late) { [IO.File]::WriteAllText((Join-Path $selected 'album/late.txt'), 'local') }
+    if ($fixture.LateDirectory) { [void][IO.Directory]::CreateDirectory((Join-Path $selected 'album/late.txt')) }
     $stage = Join-Path $WorkingDirectory $Argv[-1]
     [void][IO.Directory]::CreateDirectory($stage)
     [IO.File]::WriteAllText((Join-Path $stage 'late.txt'), 'remote-late')
@@ -54,6 +59,30 @@ foreach ($case in @('initial-child-conflict', 'late-child-conflict')) {
     Check ([IO.File]::ReadAllText((Join-Path $selected 'album/extra.txt')) -eq 'remote-extra') 'Nonconflicting sibling not saved'
     Check (@(Get-ChildItem -LiteralPath $selected -Filter '__scrcpy_pull_*' -Force).Count -eq 0) 'Stage leaked'
 }
+$fixture.Late=$false
+foreach ($case in @('file-at-folder', 'incompatible-child', 'late-incompatible-child')) {
+    $selected=Join-Path $root $case
+    [void][IO.Directory]::CreateDirectory($selected)
+    $album=Join-Path $selected 'album'
+    $fixture.Prompts=0; $fixture.Errors=0; $fixture.Transfers=0
+    $fixture.LateDirectory = $case -eq 'late-incompatible-child'
+    if ($case -eq 'file-at-folder') {
+        $conflict=$album
+        [IO.File]::WriteAllText($album, 'original')
+    } else {
+        $conflict=Join-Path $album 'late.txt'
+        [void][IO.Directory]::CreateDirectory($album)
+        if (-not $fixture.LateDirectory) { [void][IO.Directory]::CreateDirectory($conflict) }
+    }
+    & $download
+    Check ($fixture.Errors -eq 1 -and $fixture.Prompts -eq 0 -and $fixture.Detail.Contains($conflict)) "Incompatible item was not reported separately from overwritable files: $case"
+    if ($case -eq 'file-at-folder') {
+        Check ($fixture.Transfers -eq 0 -and [IO.File]::ReadAllText($album) -ceq 'original') 'A file at a folder destination was transferred or changed'
+    } else {
+        Check ([IO.Directory]::Exists($conflict) -and [IO.File]::ReadAllText((Join-Path $album 'extra.txt')) -ceq 'remote-extra') "Merge did not preserve the incompatible child and save its sibling: $case"
+    }
+}
+$fixture.LateDirectory=$false
 $outside = Join-Path $root 'outside'
 [void][IO.Directory]::CreateDirectory($outside)
 [IO.File]::WriteAllText((Join-Path $outside 'sentinel.txt'), 'original')
