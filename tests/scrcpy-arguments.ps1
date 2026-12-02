@@ -130,6 +130,31 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
         Check (-not $fixture.FrameEntry) 'Custom arguments alone opted the session into helper resizing'
     }
 
+    $watchTick = $ast.Find({ param($node)
+        $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+        $node.Member.Value -ceq 'Add_Tick' -and $node.Expression.Extent.Text -ceq '$script:camWatch'
+    }, $true).Arguments[0].ScriptBlock.GetScriptBlock()
+    $script:camWatch = [pscustomobject]@{ Enabled=$false }
+    $script:camWatch | Add-Member ScriptMethod Start { $this.Enabled=$true }
+    $script:camWatch | Add-Member ScriptMethod Stop { $this.Enabled=$false }
+    $syncLiveSession = { $fixture.Refreshes++ }
+    $scrcpyProcs.Clear()
+    try {
+        Start-Scrcpy @('--no-window')
+        Check $script:camWatch.Enabled 'Background session did not start the lifecycle timer'
+        & $watchTick
+        Check ($script:camWatch.Enabled -and $fixture.Refreshes -eq 1) 'Active session was not refreshed exactly once'
+        $scrcpyProcs.Clear()
+        $script:camSessions = @(@{ Reconnecting=$true })
+        & $watchTick
+        Check $script:camWatch.Enabled 'The timer stopped during camera reconnect'
+        $script:camSessions = @()
+        & $watchTick
+        Check (-not $script:camWatch.Enabled -and $fixture.Refreshes -eq 3) 'The last session did not refresh the UI and stop the timer'
+        Start-Scrcpy @('--no-window')
+        Check $script:camWatch.Enabled 'A new session did not restart the idle timer'
+    } finally { $script:camWatch = $null }
+
     $settings = @{
         maxSize=0; maxFps=0; bitRate=0; videoCodec=''; crop=''; hwDec=''; ignoreEncoderConstraints=$false
         audioOn=$true; audioSource=''; audioCodec=''
@@ -347,6 +372,9 @@ $nativeMembers = $winBlock.Find({ param($node)
     $node.StringConstantType -eq 'SingleQuotedHereString'
 }, $true).Value
 $dragStubs = @{
+    EnumWindows = 'public static bool EnumWindows(EnumWinProc callback, System.IntPtr data) { return callback(TestWindow, data); }'
+    IsWindowVisible = 'public static bool IsWindowVisible(System.IntPtr h) { return TestVisible; }'
+    GetWindowTextW = 'public static int GetWindowTextW(System.IntPtr h, System.Text.StringBuilder text, int max) { text.Append("Test phone"); return text.Length; }'
     GetWindowThreadProcessId = 'public static uint GetWindowThreadProcessId(System.IntPtr h, out uint pid) { pid = TestProcess; return pid == 0 ? 0u : 1u; }'
     GetAsyncKeyState = 'private static short GetAsyncKeyState(int key) {
         if (key == VK_LMENU && TestLeftAlt) return short.MinValue;
@@ -384,6 +412,7 @@ $nativeMembers += @'
 
 private static readonly System.IntPtr TestWindow = new System.IntPtr(456);
 public static uint TestProcess = 123;
+public static bool TestVisible = true;
 public static bool TestLeftAlt = true, TestCtrl = false, TestShift = false;
 public static int TestMoveCount, TestX, TestY;
 public static string TestClass = "SDL_app";
@@ -413,6 +442,13 @@ public static bool SendMouseEvent(int message, int x, int y) {
 }
 '@
 Add-Type -Namespace NativeTest -Name BorderlessDrag -MemberDefinition $nativeMembers
+Check ([NativeTest.BorderlessDrag]::FindScrcpyWindow(123, 'TEST PHONE', $false) -eq [IntPtr]456) 'Title lookup missed a visible window of the requested process'
+Check ([NativeTest.BorderlessDrag]::FindScrcpyWindow(789, 'Test phone', $false) -eq [IntPtr]::Zero) 'Title lookup accepted a window from another process'
+Check ([NativeTest.BorderlessDrag]::FindScrcpyWindow(123, 'Test', $false) -eq [IntPtr]::Zero) 'Title lookup accepted a prefix'
+Check ([NativeTest.BorderlessDrag]::FindScrcpyWindow(123, '', $true) -eq [IntPtr]456) 'SDL lookup used the title instead of the class'
+[NativeTest.BorderlessDrag]::TestVisible = $false
+Check ([NativeTest.BorderlessDrag]::FindScrcpyWindow(123, 'Test phone', $false) -eq [IntPtr]::Zero) 'Title lookup accepted a hidden window'
+[NativeTest.BorderlessDrag]::TestVisible = $true
 $mouseMove = 0x0200; $leftDown = 0x0201; $leftUp = 0x0202
 [NativeTest.BorderlessDrag]::RegisterTestWindow()
 Check ([NativeTest.BorderlessDrag]::SendMouseEvent($leftDown, 110, 120)) 'Left Alt + left button did not start a drag'

@@ -123,6 +123,23 @@ public delegate bool EnumWinProc(System.IntPtr h, System.IntPtr l);
 [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true)] public static extern int GetWindowTextW(System.IntPtr h, System.Text.StringBuilder s, int n);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint pid);
 [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true)] public static extern int GetClassNameW(System.IntPtr h, System.Text.StringBuilder s, int n);
+// 等窗口出现时会多次遍历桌面；让枚举留在同一次托管调用内，避免为每个 HWND 进入 PowerShell。
+public static System.IntPtr FindScrcpyWindow(uint process, string title, bool matchSdlClass) {
+    var found = System.IntPtr.Zero;
+    var expected = matchSdlClass ? "SDL_app" : title ?? "";
+    var comparison = matchSdlClass ? System.StringComparison.Ordinal : System.StringComparison.InvariantCultureIgnoreCase;
+    var text = new System.Text.StringBuilder(expected.Length + 2);
+    EnumWindows(delegate(System.IntPtr window, System.IntPtr unused) {
+        uint owner;
+        if (!IsWindowVisible(window) || GetWindowThreadProcessId(window, out owner) == 0 || owner != process) return true;
+        if (matchSdlClass) GetClassNameW(window, text, text.Capacity);
+        else GetWindowTextW(window, text, text.Capacity);
+        if (!string.Equals(text.ToString(), expected, comparison)) return true;
+        found = window;
+        return false;
+    }, System.IntPtr.Zero);
+    return found;
+}
 [System.Runtime.InteropServices.DllImport("user32.dll", ExactSpelling = true)] private static extern int SetWindowLongW(System.IntPtr h, int index, int value);
 [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool SetWindowPos(System.IntPtr h, System.IntPtr after, int x, int y, int w, int height, uint flags);
 [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool GetWindowInfo(System.IntPtr h, ref WindowInfo info);
@@ -610,8 +627,12 @@ function Invoke-ShortCommand {
         $outTask = $proc.StandardOutput.ReadToEndAsync(); $errTask = $proc.StandardError.ReadToEndAsync()
         while (-not $proc.HasExited -or -not $outTask.IsCompleted -or -not $errTask.IsCompleted) {
             if ($Control -and $Control.Cancelled) { $result.Cancelled = $true; break }
-            if ($watch.ElapsedMilliseconds -ge $TimeoutMs) { $result.TimedOut = $true; break }
-            Start-Sleep -Milliseconds 25
+            $remaining = $TimeoutMs - $watch.ElapsedMilliseconds
+            if ($remaining -le 0) { $result.TimedOut = $true; break }
+            $waitMs = [int][Math]::Min(25, $remaining)
+            # 短命令一退出就继续；若子进程仍持有输出管道，仍须按时检查取消与超时。
+            if (-not $proc.HasExited) { [void]$proc.WaitForExit($waitMs) }
+            else { Start-Sleep -Milliseconds $waitMs }
         }
         if ($proc.HasExited) { $result.ExitCode = $proc.ExitCode }
         if ($outTask.IsCompleted -and -not $outTask.IsFaulted) { $result.Stdout = $outTask.Result }
@@ -2448,6 +2469,7 @@ function Start-Scrcpy {
         $entry | Add-Member ResizableFrame @{ Handle=[IntPtr]::Zero }
     }
     [void]$scrcpyProcs.Add($entry)
+    if ($script:camWatch -and -not $script:camWatch.Enabled) { $script:camWatch.Start() }
     if ($script:textInputWatch -and $canPaste -and -not $isCamera -and -not $keyboardDisabled) {
         try {
             [Native.Win]::TrackTextInput($p.Id)
@@ -2483,28 +2505,7 @@ function Start-Scrcpy {
 # 同一台手机已经开着同名窗口时不等——那一屏本来就看得见，硬等还会把旧窗口误判成本次的成功。
 function Find-ScrcpyWindow {
     param([string]$Title, [int]$ProcId, [switch]$MatchSdlClass)
-    # 回调里只能读 \$script: 变量：EnumWindows 是从原生代码反过来调这个 scriptblock，
-    # 它看不到本函数的局部 \$Title/\$ProcId/\$hit（实测恒不匹配、还静默抛异常）。
-    $script:twTitle = $Title; $script:twPid = $ProcId; $script:twMatchSdlClass = $MatchSdlClass
-    $script:twHit = [IntPtr]::Zero
-    $cb = [Native.Win+EnumWinProc]{ param($h, $l)
-        if (-not [Native.Win]::IsWindowVisible($h)) { return $true }
-        [uint32]$p = 0
-        [void][Native.Win]::GetWindowThreadProcessId($h, [ref]$p)
-        if ($p -ne $script:twPid) { return $true }
-        $sb = New-Object System.Text.StringBuilder 512
-        if ($script:twMatchSdlClass) {
-            [void][Native.Win]::GetClassNameW($h, $sb, 512)
-            if ($sb.ToString() -cne 'SDL_app') { return $true }
-        } else {
-            [void][Native.Win]::GetWindowTextW($h, $sb, 512)
-            if ($sb.ToString() -ne $script:twTitle) { return $true }
-        }
-        $script:twHit = $h
-        return $false
-    }
-    [void][Native.Win]::EnumWindows($cb, [IntPtr]::Zero)
-    return $script:twHit
+    return [Native.Win]::FindScrcpyWindow($ProcId, $Title, $MatchSdlClass.IsPresent)
 }
 function Test-WindowShown {
     param([string]$Title, [int]$ProcId)
@@ -8871,7 +8872,6 @@ try {
                     Proc = $p; StartedAt = (Get-Date); ErrFile = $errFile; OutFile = $outFile; LastZoom = $null
                     Fails = 0; Proven = $false; Stopped = $false; Reconnecting=$false; SkipZoom = $false; NextTryAt = [datetime]::MinValue
                 })
-                $script:camWatch.Start()
                 & $syncLiveSession
             }
         }
@@ -8982,14 +8982,11 @@ try {
         Sync-ResizableFrameWatch
     })
 
-    # 摄像头看门狗与运行态条刷新
+    # Start-Scrcpy 登记会话后启用。摄像头重连、日志清理和最终的运行态刷新都结束后再停。
     $script:camWatch = New-Object System.Windows.Forms.Timer
     $script:camWatch.Interval = 1500
     $script:camWatch.Add_Tick({
         if ($script:closeState.InProgress) { return }
-        Update-ProcessLifecycle
-        if ($syncLiveSession) { & $syncLiveSession }
-        if ($script:camSessions.Count -eq 0) { return }
         $now = Get-Date
         foreach ($cs in @($script:camSessions)) {
           try {
@@ -9039,8 +9036,8 @@ try {
             }
           } catch { try { Remove-CamSession $cs } catch {} }   # 看门狗内部任何意外都只放弃这个会话，绝不让异常冒成弹窗
         }
-        Update-ProcessLifecycle
-        if ($syncLiveSession) { & $syncLiveSession }
+        & $syncLiveSession
+        if ($scrcpyProcs.Count -eq 0 -and $script:camSessions.Count -eq 0) { $script:camWatch.Stop() }
     })
     $form.Add_Shown({
         & $syncLiveSession
@@ -9048,7 +9045,6 @@ try {
         & $updateStatus
         if ($settings.liveStatus -or $settings.autoConnect) { $timer.Start() }
         Connect-RememberedAsync $renderConnectedStatus
-        $script:camWatch.Start()
         Start-ActivationWaiter $form.Handle $script:actEvent   # 开始监听"再次启动时激活本窗口"的信号
         # 首次显示主动抢一次前台：conhost --headless 启动的进程窗口有时不会自动到前台/不聚焦，用户以为"没反应"。
         # 本进程激活自己的窗口是可靠的：Activate + TopMost 翻转 + SetForegroundWindow(自身句柄)。
