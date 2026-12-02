@@ -1,11 +1,11 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path $PSScriptRoot) 'scrcpy-helper.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors.Message -join [Environment]::NewLine) }
 foreach ($name in @('Resume-CameraSession','Read-CamZoom','Start-CamProc','Start-Scrcpy',
-        'Test-SettingsZoom','Split-WindowsArguments','Fm-WinArg','Remove-CamSession','Format-Zoom',
+        'Test-SettingsZoom','Split-WindowsArguments','Fm-WinArg','Remove-CamSession','Format-Zoom','Get-CameraSizes','Test-CommandSuccess',
         'New-SegSwitch','Enable-DoubleBuffer','New-Lbl','New-Caption','New-Combo','New-Chk','Get-CamRemembered','Get-CamZoom')) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
@@ -123,12 +123,8 @@ function Invoke-MainFlow {
     & $Body @('test-camera')
 }
 function Resolve-TargetForFeature { return 'test-camera' }
-function Get-CameraSizes {
-    return @{
-        back=@('1920x1080', '1600x900'); front=@('1280x720', '960x540')
-        zoom=@{ back=@(1, 8); front=@(1.5, 3) }
-    }
-}
+function Invoke-UiCommand { return $cameraList }
+function Show-ResultDialog { param($Owner, $Title, $Heading) $cameraDialog.Tag = $Heading }
 function Set-CardStyle {}
 function New-PrimaryBtn { return [Windows.Forms.Button]::new() }
 function New-Dialog {
@@ -138,6 +134,12 @@ function New-Dialog {
 }
 function New-EscCancel {
     # Exercise the real WinForms handler without showing a modal window or opening scrcpy.
+    if ($singleFront) {
+        Check (($segFacing.SegState.Values -join '|') -ceq 'front' -and $camState.Facing -ceq 'front') 'An unavailable rear lens remained selectable'
+        Assert-CameraControls @('1280x720', '960x540') '960x540' 1.5 3 2
+        $cameraDialog.Tag = $true
+        return
+    }
     Assert-CameraControls @('1920x1080', '1600x900') '1600x900' 1 8 4
     $onMouseClick = [Windows.Forms.Control].GetMethod('OnMouseClick', [Reflection.BindingFlags]'Instance,NonPublic')
     $frontClick = [Windows.Forms.MouseEventArgs]::new('Left', 1, $segFacing.Width - 1, 1, 0)
@@ -173,9 +175,29 @@ $cText2 = $cMuted = [Drawing.Color]::Gray
 $form = [Windows.Forms.Form]::new()
 $cameraDialog = [Windows.Forms.Form]::new()
 $tt = [Windows.Forms.ToolTip]::new()
+$script:camSizesCache = @{}
+$frontLens = "--camera-id=1 (front, 1280x720, zoom-range=[1.5, 3])`n    - 1280x720`n    - 960x540"
+$backLens = "--camera-id=0 (back, 1920x1080, zoom-range=[1, 8])`n    - 1920x1080`n    - 1600x900"
+$listHeader = '[server] INFO: List of cameras:'
+$cameraList = @{ Started=$true; ExitCode=0; Stdout="$listHeader`n$frontLens`n$backLens"; Stderr='' }
 try {
     & $cameraClick
     Check ($cameraDialog.Tag -eq $true) 'Camera dialog did not exercise lens switching'
+
+    $script:camSizesCache.Clear()
+    $cameraDialog.Tag = $null
+    $cameraList.Stdout = "$listHeader`n$frontLens"
+    $singleFront = $true
+    & $cameraClick
+    Check ($cameraDialog.Tag -eq $true) 'A front-only phone did not open its available lens'
+
+    $script:camSizesCache.Clear()
+    $cameraDialog.Tag = $null
+    $cameraList.Stdout = $listHeader
+    & $cameraClick
+    Check ($cameraDialog.Tag -ceq '没有可用的前置或后置镜头') 'An empty inventory did not explain why preview was unavailable'
+    $cameraList.ExitCode = 1
+    Check (-not (Get-CameraSizes 'test-camera').Listed) 'A failed probe was treated as an empty inventory'
 } finally {
     $tt.Dispose()
     $cameraDialog.Dispose()

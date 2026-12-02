@@ -23,7 +23,8 @@ foreach ($varName in @(
 foreach ($name in @(
     'Enable-DoubleBuffer','New-RoundedPath','Draw-Glyph','Set-CardStyle','New-Lbl','New-ErrCaption','New-Caption',
     'New-Combo','New-Nud','New-Txt','New-Chk','Add-RoundedButtonPaint','New-PrimaryBtn','New-SecondaryBtn','New-LinkBtn',
-    'New-SegSwitch','New-EscCancel','Get-AppFavorites','Show-Shortcuts','Show-Settings','Show-NewDisplay','Show-ScrcpyTextInput','Get-BorderlessWindowHelp'
+    'New-SegSwitch','New-EscCancel','Get-AppFavorites','Show-Shortcuts','Show-Settings','Show-NewDisplay','Show-ScrcpyTextInput','Get-BorderlessWindowHelp',
+    'Show-CustomDisplaySize','Convert-SettingsValue','Start-Scrcpy','Split-WindowsArguments','Fm-WinArg'
 )) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
@@ -64,6 +65,8 @@ public static bool TestTopmost = false;
 public static System.IntPtr TestForeground = System.IntPtr.Zero;
 public static int[] TestBounds = new int[] { 100, 120, 500, 720 };
 public static int ActivateCount = 0;
+public static uint TrackedInputProcess = 0;
+public static void TrackTextInput(uint process) { TrackedInputProcess = process; }
 public static System.IntPtr LastActivateTarget = System.IntPtr.Zero;
 public static System.IntPtr LastActivatePrevious = System.IntPtr.Zero;
 public static bool IsTopmost(System.IntPtr window) { return TestTopmost; }
@@ -82,7 +85,7 @@ function New-Dialog($Title, $W, $H, $Owner) {
     $dialog = [pscustomobject]@{
         Title=$Title; ClientSize=[Drawing.Size]::new($W, $H); Width=$W; Height=$H
         Location=[Drawing.Point]::new(0, 0); TopMost=$false; StartPosition='CenterParent'
-        Handle=[IntPtr]900; Font=$Owner.Font; BackColor=$cPaper
+        Handle=[IntPtr]900; Font=$Owner.Font; BackColor=$cPaper; Tag=$null
         AcceptButton=$null; CancelButton=$null; DialogResult=[Windows.Forms.DialogResult]::Cancel
         Controls=[Collections.ArrayList]::new()
         _LoadHandlers=[Collections.ArrayList]::new()
@@ -288,6 +291,43 @@ try {
         }
     }
 
+    $fixture.OnShowDialog = {
+        param($dlg)
+        # Invalid fields keep the dialog open and preserve the values for correction.
+        $t1.Text = '000x1280'; $t2.Text = '240'
+        $dlg.AcceptButton.PerformClick()
+        Check ($e1.Text -and -not $dlg.Tag) 'A zero width was accepted'
+        $t1.Text = '720X1280'
+        foreach ($invalidDpi in @('0', '999999999999')) {
+            $t2.Text = $invalidDpi
+            $dlg.AcceptButton.PerformClick()
+            Check ($e2.Text -and -not $dlg.Tag -and $t1.Text -ceq '720X1280') 'Invalid DPI closed the dialog or changed the size'
+        }
+        $t2.Text = '0240'
+        $dlg.AcceptButton.PerformClick()
+    }
+    try {
+        $custom = Show-CustomDisplaySize $owner '' ''
+        Check ($custom.Size -ceq '720x1280' -and $custom.Dpi -ceq '240') 'Valid custom display values did not reach the caller'
+    } finally { Dispose-ControlTree $fixture.Dialog }
+
+    # Quick input follows parsed options, including when a window title looks like a switch.
+    & {
+        function Start-Process { return [pscustomobject]@{ Id=123; HasExited=$false } }
+        $settings = @{ showConsole=$true; extraArgs='' }
+        $script:textInputWatch = [Windows.Forms.Timer]::new()
+        try {
+            foreach ($options in @('--window-title --no-control','--window-title --no-control -n','--no-control','--keyboard disabled','--video-source=camera')) {
+                $settings.extraArgs = $options
+                $scrcpyProcs = [Collections.ArrayList]::new()
+                [Native.Win]::TrackedInputProcess = 0
+                Start-Scrcpy @()
+                $expected = $options -ceq '--window-title --no-control'
+                Check ($scrcpyProcs.Count -eq 1 -and ([Native.Win]::TrackedInputProcess -eq 123) -eq $expected) "Wrong quick input registration for $options"
+            }
+        } finally { $script:textInputWatch.Dispose(); $script:textInputWatch = $null }
+    }
+
     # 4. Show-ScrcpyTextInput: positioning, layout margins, error recovery, and focus restoration
     $textSendStub = @{ Result = @{ Ok=$false; Reason='modifier' }; Calls = 0 }
     function Send-ScrcpyText {
@@ -330,6 +370,7 @@ try {
         Check ($caption.Text -like '*组合键*' -and $caption.ForeColor -eq $cRed -and $send.Enabled) 'Quick input did not show red modifier error and re-enable send'
 
         foreach ($failure in @(
+            @{ Reason = 'window_gone'; Caption = '投屏窗口已关闭，无法发送。' },
             @{ Reason = 'activate'; Caption = '无法切回投屏窗口，请确认窗口仍在后再试。' },
             @{ Reason = 'send'; Caption = '无法发送粘贴快捷键，请重试。' }
         )) {

@@ -1773,10 +1773,20 @@ function Convert-SettingsValue {
     switch ($Name) {
         'camResMax' { if ($Value -notmatch '^(?:[0-9]+|[0-9]+x[0-9]+)$') { return $Default } }
         'camZoom' { if (-not (Test-SettingsZoom $Value)) { return $Default } }
-        'ndSize' { if ($Value -and $Value -notmatch '^[0-9]+x[0-9]+$') { return $Default } }
+        'ndSize' {
+            if (-not $Value) { return '' }
+            $width = 0; $height = 0
+            if ($Value -notmatch '^([0-9]+)x([0-9]+)$' -or
+                -not [int]::TryParse($Matches[1], [ref]$width) -or -not [int]::TryParse($Matches[2], [ref]$height) -or
+                $width -le 0 -or $height -le 0) { return $Default }
+            # scrcpy 的服务端只接受小写 x，旧设置和手动输入都可能含大写 X。
+            return $Value.ToLowerInvariant()
+        }
         'ndDpi' {
+            if (-not $Value) { return '' }
             $dpi = 0
-            if ($Value -and (-not [int]::TryParse($Value, [ref]$dpi) -or $dpi -le 0)) { return $Default }
+            if (-not [int]::TryParse($Value, [ref]$dpi) -or $dpi -le 0) { return $Default }
+            return [string]$dpi
         }
         'crop' { if ($Value -and $Value -notmatch '^[0-9]+:[0-9]+:[0-9]+:[0-9]+$') { return $Default } }
         'recFormat' { if ($Value -cnotin @('mp4','mkv')) { return $Default } }
@@ -2120,7 +2130,7 @@ function Set-CamZoom {
 function Get-CameraSizes {
     param([string]$serial, $Owner=$form)
     if ($serial -and $script:camSizesCache.ContainsKey($serial)) { return $script:camSizesCache[$serial] }   # 同一台设备本会话缓存
-    $result = @{ back = @(); front = @(); zoom = @{ back = $null; front = $null }; ids = @{ back=$null; front=$null } }
+    $result = @{ Listed=$false; back = @(); front = @(); zoom = @{ back = $null; front = $null }; ids = @{ back=$null; front=$null } }
     try {
         $argv = @(); if ($serial) { $argv += @('-s', $serial) }; $argv += '--list-camera-sizes'
         $command=Invoke-UiCommand $Owner $exe $argv -StatusText '正在读取手机摄像头信息…'
@@ -2128,6 +2138,7 @@ function Get-CameraSizes {
         $out=if (Test-CommandSuccess $command) { $command.Stdout + "`n" + $command.Stderr } else { '' }
     } catch { return $result }
     if (-not $out) { return $result }
+    $result.Listed = $out -match '(?m)^\s*(?:\[server\] INFO: )?List of cameras:[ \t]*\r?$'
     $facing=$null
     $seen=@{ back=$false; front=$false }
     foreach ($line in ($out -split "`r?`n")) {
@@ -2314,12 +2325,17 @@ function Start-Scrcpy {
     $playsAudio = $true
     $isCamera = $false
     $keyboardDisabled = $false
+    $canPaste = $true
     # 解析目标设备序列号（来自 -s），用于「投屏中」标记 / 「停止这台」，并据此给窗口起友好标题
     $serial = ''
     $winTitle = $null
     $turnsScreenOff = $false
     for ($i = 0; $i -lt $clean.Count; $i++) {
         $arg = $clean[$i]
+        # 标题、录制路径等参数值由下面的分支跳过，即使它们恰好与开关同名。
+        if ($arg -cin @('-n','-N','--no-control','--no-window','--no-playback','--no-video-playback','--no-video','--no-clipboard-autosync','--legacy-paste','--otg')) {
+            $canPaste = $false
+        }
         if ($arg -ceq '-s' -and $i + 1 -lt $clean.Count) {
             if (-not $serial) { $serial = $clean[$i + 1] }
             $i++
@@ -2432,8 +2448,7 @@ function Start-Scrcpy {
         $entry | Add-Member ResizableFrame @{ Handle=[IntPtr]::Zero }
     }
     [void]$scrcpyProcs.Add($entry)
-    if ($script:textInputWatch -and -not $isCamera -and -not $keyboardDisabled -and
-        -not @($clean | Where-Object { $_ -cin @('-n','-N','--no-control','--no-window','--no-playback','--no-video-playback','--no-video','--no-clipboard-autosync','--legacy-paste','--otg') }).Count) {
+    if ($script:textInputWatch -and $canPaste -and -not $isCamera -and -not $keyboardDisabled) {
         try {
             [Native.Win]::TrackTextInput($p.Id)
             $entry | Add-Member TextInputProcessId $p.Id
@@ -4035,8 +4050,10 @@ function Show-Settings {
     $btnCancel.Add_Click({ $dlg.Close() })
     $btnSave.Add_Click({
         $ndText = $cbNdSize.Text.Trim()
-        if ($ndText -and $ndText -ne '自动' -and $ndText -notmatch '^\d{3,4}x\d{3,4}$') {
-            [System.Windows.Forms.MessageBox]::Show('独立窗口分辨率格式应为 宽x高，例如 1920x1080。', '设置') | Out-Null
+        if ($ndText -eq '自动') { $ndText = '' }
+        $ndSize = Convert-SettingsValue 'ndSize' $ndText $null
+        if ($null -eq $ndSize -or ($ndText -and $ndText -notmatch '^[0-9]{3,4}x[0-9]{3,4}$')) {
+            [System.Windows.Forms.MessageBox]::Show('宽和高都应为 3 至 4 位正整数，例如 1920x1080。', '设置') | Out-Null
             return
         }
         $cropText = $txtCrop.Text.Trim()
@@ -4066,7 +4083,7 @@ function Show-Settings {
         $settings.onTop      = $chkTop.Checked
         $settings.borderless = $chkBorderless.Checked
         $settings.minToTray  = $chkMinTray.Checked
-        $settings.ndSize     = if ($ndText -eq '自动') { '' } else { $ndText }
+        $settings.ndSize     = $ndSize
         $settings.ndDpi      = $cbNdDpi.Vals[$cbNdDpi.SelectedIndex]
         $settings.ndNoDecor  = $chkNoDecor.Checked
         $settings.ndBorderless = $chkNdBorderlessSet.Checked
@@ -4525,17 +4542,19 @@ function Show-CustomDisplaySize {
     $ok.Add_Click({
         $s = $t1.Text.Trim(); $p = $t2.Text.Trim()
         $e1.Text = ''; $e2.Text = ''
-        if ($s -and $s -notmatch '^\d{3,4}x\d{3,4}$') {
-            $e1.Text = '格式应为 宽x高（用小写 x），例如 1080x2340'
+        $sizeValue = Convert-SettingsValue 'ndSize' $s $null
+        if ($null -eq $sizeValue -or ($s -and $s -notmatch '^[0-9]{3,4}x[0-9]{3,4}$')) {
+            $e1.Text = '宽和高都应为 3 至 4 位正整数，例如 1080x2340'
             [void]$t1.Focus(); $t1.SelectAll()
             return
         }
-        if ($p -and $p -notmatch '^\d+$') {
-            $e2.Text = 'DPI 要填数字，例如 420'
+        $dpiValue = Convert-SettingsValue 'ndDpi' $p $null
+        if ($null -eq $dpiValue -or ($p -and $p -notmatch '^[0-9]+$')) {
+            $e2.Text = 'DPI 应为有效的正整数，例如 420；留空使用默认值'
             [void]$t2.Focus(); $t2.SelectAll()
             return
         }
-        $d.Tag = @{ Size = $s; Dpi = $p }
+        $d.Tag = @{ Size = $sizeValue; Dpi = $dpiValue }
         $d.DialogResult = [System.Windows.Forms.DialogResult]::OK
     })
     $cancel.Add_Click({ $d.DialogResult = [System.Windows.Forms.DialogResult]::Cancel })
@@ -8685,11 +8704,19 @@ try {
         $camSizes = Get-CameraSizes $serial $form
         if ($null -eq $camSizes) { return }
         $form.Cursor = [System.Windows.Forms.Cursors]::Default
+        $facings = @('back', 'front')
+        if ($camSizes.Listed) {
+            $facings = @($facings | Where-Object { $null -ne $camSizes.ids[$_] })
+            if (-not $facings.Count) {
+                [void](Show-ResultDialog $form '手机当摄像头' '没有可用的前置或后置镜头' '手机返回的摄像头列表中没有前置或后置镜头。' '' @('ok'))
+                return
+            }
+        }
         $dlg = New-Dialog '手机当摄像头' 316 454 $form
         $dlgTip = New-Object System.Windows.Forms.ToolTip
         $dlgTip.AutoPopDelay = 12000
         $camState = @{
-            Facing = $(if ($settings.camFacing -eq 'front') { 'front' } else { 'back' })
+            Facing = $(if ($facings -contains $settings.camFacing) { $settings.camFacing } else { $facings[0] })
             Orient = $(if ($settings.camOrientation -eq 'port') { 'port' } else { 'land' })
         }
 
@@ -8764,7 +8791,8 @@ try {
         $lCam = New-Lbl '摄像头' 12 10; $lCam.ForeColor = $cText2; $lCam.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
         $lVer = New-Caption 'Android 12+' 206 11
         # GetNewClosure 会捕获当时的变量值，先定义刷新函数才能让切换镜头时调用它们。
-        $segFacing = New-SegSwitch @('后置镜头', '前置镜头') @('back', 'front') $camState.Facing 12 33 260 30 ({
+        $facingLabels = @(foreach ($f in $facings) { if ($f -eq 'back') { '后置镜头' } else { '前置镜头' } })
+        $segFacing = New-SegSwitch $facingLabels $facings $camState.Facing 12 33 260 30 ({
             param($val)
             $camState.Facing = [string]$val
             & $fillRes $camState.Facing

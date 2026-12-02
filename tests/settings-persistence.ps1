@@ -64,6 +64,12 @@ try {
     Reset-SettingsState
     Load-Settings
     Check ($settings.ndMode -ceq 'portrait' -and $settings.ndFixed -eq $true) 'First launch did not default to a fixed portrait display'
+    [IO.File]::WriteAllText($cfgPath, '{"ndSize":"720X1280","ndDpi":"0240"}')
+    Load-Settings
+    Check ($settings.ndSize -ceq '720x1280' -and $settings.ndDpi -ceq '240') 'Legacy display settings did not load as valid scrcpy arguments'
+    [IO.File]::WriteAllText($cfgPath, '{"ndSize":"1080x000","ndDpi":"0"}')
+    Load-Settings
+    Check ($settings.ndSize -ceq $defaults.ndSize -and $settings.ndDpi -ceq $defaults.ndDpi) 'Invalid saved display values did not fall back to automatic'
     $dateAlias = '2026-01-01T00:00:00Z'
     if (-not (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {
         $dateAlias = [string](ConvertFrom-Json '{"label":"2026-01-01T00:00:00Z"}').label
