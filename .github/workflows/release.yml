@@ -70,7 +70,8 @@ jobs:
       id-token: write            # attest 那步要 OIDC 令牌
       attestations: write        # 同上：把构建来源证明写回 GitHub 侧
     env:
-      # 打包基线（见 CONTRIBUTING「打包发行版」）。scrcpy 出新版本时，连同文档一起改这里。
+      # 唯一版本源（见 CONTRIBUTING「打包发行版」）。常规升级 scrcpy 时只需改这里；
+      # 仅当最低能力要求或上游组件变化时，再同步更新 CONTRIBUTING.md / THIRD-PARTY-NOTICES.md。
       SCRCPY_VERSION: '5.1'
       RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
       RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
@@ -126,9 +127,13 @@ jobs:
             if ($before.ContainsKey($f.Name) -and (Get-FileHash $f.FullName -Algorithm SHA256).Hash -ne $before[$f.Name]) { $changed += $f.Name }
           }
           if ($changed.Count) { throw "scrcpy 文件被改动：$($changed -join ', ')" }
-          if (-not (Test-Path (Join-Path $root 'LICENSE.txt'))) { throw 'LICENSE.txt 缺失（Apache-2.0 要求随包转发）' }
+          if ($before.Count -eq 0) { throw '官方包内未找到任何文件' }
+          foreach ($req in @('scrcpy.exe', 'adb.exe', 'LICENSE.txt')) {
+            if (-not (Test-Path (Join-Path $root $req))) { throw "官方包缺少关键文件 $req" }
+          }
           $count = (Get-ChildItem $root -File).Count
-          if ($count -ne 19) { throw "包内文件数应为 19（16 个 scrcpy + 3 个自己的），实为 $count" }
+          $expected = $before.Count + 3
+          if ($count -ne $expected) { throw "包内文件数应为 $expected（$($before.Count) 个 scrcpy + 3 个自己的），实为 $count" }
           "✓ $count 个条目，scrcpy 的 $($before.Count) 个文件逐字节未改动，LICENSE.txt 在"
           # 打包：用 .NET 的 API 不用 Compress-Archive——后者在 Windows PowerShell 5.1 上
           # 对非 ASCII 文件名（使用说明.txt / 投屏助手-双击运行.bat）有编码坑。

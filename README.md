@@ -48,7 +48,7 @@
 
 ## 许可证
 
-助手随包发布的三个文件采用 [MIT](LICENSE) 许可。官方 scrcpy win64 文件原样随包分发，附上游 Apache-2.0 许可。打包及发版步骤见 [贡献指南](CONTRIBUTING.md)，上游文件清单见 [第三方组件声明](THIRD-PARTY-NOTICES.md)。
+助手随包发布的三个文件采用 [MIT](LICENSE) 许可。官方 scrcpy win64 文件原样随包分发，附上游 Apache-2.0 许可。打包及发版步骤见 [贡献指南](CONTRIBUTING.md)，第三方组件与许可说明见 [第三方组件声明](THIRD-PARTY-NOTICES.md)。
 
 ## 关于 365 开源计划
 
