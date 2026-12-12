@@ -70,6 +70,13 @@ try {
     [IO.File]::WriteAllText($cfgPath, '{"ndSize":"1080x000","ndDpi":"0"}')
     Load-Settings
     Check ($settings.ndSize -ceq $defaults.ndSize -and $settings.ndDpi -ceq $defaults.ndDpi) 'Invalid saved display values did not fall back to automatic'
+    [IO.File]::WriteAllText($cfgPath, '{"displayId":"02","vdName":"  My VD\n  "}')
+    Load-Settings
+    Check ($settings.displayId -ceq '2' -and $settings.vdName -ceq 'My VD') 'displayId or vdName did not normalize on load'
+    [IO.File]::WriteAllText($cfgPath, '{"displayId":"-1","vdName":123}')
+    Load-Settings
+    Check ($settings.displayId -ceq '' -and $settings.vdName -ceq '') 'Invalid displayId or vdName did not fall back to default'
+    Reset-SettingsState
     $dateAlias = '2026-01-01T00:00:00Z'
     if (-not (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {
         $dateAlias = [string](ConvertFrom-Json '{"label":"2026-01-01T00:00:00Z"}').label

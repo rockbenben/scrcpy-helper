@@ -71,7 +71,7 @@ jobs:
       attestations: write        # 同上：把构建来源证明写回 GitHub 侧
     env:
       # 打包基线（见 CONTRIBUTING「打包发行版」）。scrcpy 出新版本时，连同文档一起改这里。
-      SCRCPY_VERSION: '5.0.1'
+      SCRCPY_VERSION: '5.1'
       RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
       RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
       PROMOTE_LATEST: ${{ needs.resolve.outputs.latest }}

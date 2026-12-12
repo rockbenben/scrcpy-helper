@@ -104,6 +104,7 @@ foreach ($ignoreLimits in @($false,$true)) {
     foreach ($noControl in @($false,$true)) {
         $settings = @{
             ignoreEncoderConstraints=$ignoreLimits; noControl=$noControl; hwDec='disabled'
+            displayId='2'; vdName='WeChatScreen'
             ndSize='1280x720'; ndDpi='240'; ndMode='settings'; ndFixed=$false; ndNoDecor=$true
             ndAudio='on'; audioOn=$false; screenOff=$true; stayAwake=$true
         }
@@ -113,6 +114,7 @@ foreach ($ignoreLimits in @($false,$true)) {
             $normalVideo = @(Get-VideoArgs)
             Check (($normalVideo -contains '--ignore-video-encoder-constraints') -eq $ignoreLimits) 'Normal mirroring lost its encoder setting'
             Check ($normalVideo -contains '--hwdec=disabled') 'Normal mirroring lost its decoder setting'
+            Check ($normalVideo -contains '--display-id=2' -and $normalVideo -contains '--vd-name=WeChatScreen') 'Normal mirroring lost displayId or vdName'
             if ($noControl) {
                 Check ($fixture.Scans -eq 0 -and $fixture.Pickers -eq 0 -and $fixture.Starts -eq 0 -and $fixture.Saves -eq 0) 'Read-only mode allowed independent-window work'
                 Check ($fixture.Message -like '*开启「只投屏，不允许控制手机」时，独立窗口不可用。*') 'Read-only mode did not explain why independent windows are unavailable'
@@ -121,9 +123,11 @@ foreach ($ignoreLimits in @($false,$true)) {
                 Check ($fixture.Scans -eq 1 -and $fixture.Pickers -eq 1 -and $fixture.Starts -eq 1) 'Independent window did not launch'
                 $expected = @('-s','test-device','--hwdec=disabled')
                 if ($ignoreLimits) { $expected += '--ignore-video-encoder-constraints' }
+                $expected += '--vd-name=WeChatScreen'
                 $expected += @('--new-display=1280x720/240','--display-ime-policy=local','--flex-display','--no-vd-system-decorations',
                     '--window-title=Test phone · Test app','--start-app=+com.example.app')
                 Check (($fixture.Options -join '|') -ceq ($expected -join '|')) 'Independent window launched with incorrect arguments'
+                Check ($fixture.Options -cnotcontains '--display-id=2') 'Independent window unexpectedly included --display-id'
                 Check ($fixture.Options -cnotcontains '--window-borderless') 'Existing settings unexpectedly opened a borderless independent window'
                 Check ($fixture.AudioMode -eq 'on') 'Independent window lost the selected audio mode'
                 $lblMode = $fixture.Picker.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Text -ceq '窗口与显示' } | Select-Object -First 1

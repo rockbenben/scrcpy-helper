@@ -4,7 +4,7 @@
 
 ## 本地运行
 
-1. 获取仓库，在 Windows 上准备 [打包基线对应的官方 win64 ZIP](https://github.com/Genymobile/scrcpy/releases/tag/v5.0.1)，解压到独立目录。
+1. 获取仓库，在 Windows 上准备 [打包基线对应的官方 win64 ZIP](https://github.com/Genymobile/scrcpy/releases/tag/v5.1)，解压到独立目录。
 2. 将仓库里的 `scrcpy-helper.ps1`、`投屏助手-双击运行.bat` 和 `使用说明.txt` 复制到该目录，与 `scrcpy.exe` 和 `adb.exe` 放在一起。
 3. 普通双击 `投屏助手-双击运行.bat`。按 [使用说明第一节](使用说明.txt) 连接手机。修改脚本后，关闭测试实例并重新复制脚本再启动。
 
@@ -44,7 +44,7 @@ pwsh -NoProfile -File tests/run-file-manager-regression.ps1
 
 ### 上游版本与包内容
 
-打包下限和当前基线均为 scrcpy **5.0.1**。助手使用 `--flex-display`、`--keep-active`、VP8 / VP9、`--ignore-video-encoder-constraints` 和 `--hwdec`。5.0.1 修复了 5.0 在 Windows 上使用部分驱动硬件解码 H.265 时的花屏问题。更新基线时，同步修改本节和 [release.yml](.github/workflows/release.yml) 的 `SCRCPY_VERSION`，并核对上游文件清单及打包检查。 [上游 5.0.1 发布说明](https://github.com/Genymobile/scrcpy/releases/tag/v5.0.1)
+打包下限和当前基线均为 scrcpy **5.1**。助手使用 `--flex-display`、`--keep-active`、VP8 / VP9、`--ignore-video-encoder-constraints`、`--hwdec`、`--vd-name`（5.1 起）和 `--list-displays` 详情输出（5.1 起，与日志级别无关且附带 DPI、类型和名称）。5.1 还改进了高 DPI 下的物理像素窗口尺寸、按会话独立回退软解、Android 17+ 独立窗口启动应用、旋转后录制快进定位，并升级依赖到 adb 37.0.4 / FFmpeg 9.1 / SDL 3.4.22 / dav1d 1.5.5。更新基线时，同步修改本节和 [release.yml](.github/workflows/release.yml) 的 `SCRCPY_VERSION`，并核对上游文件清单及打包检查。 [上游 5.1 发布说明](https://github.com/Genymobile/scrcpy/releases/tag/v5.1)
 
 项目发布一个 Windows x64 ZIP。上游也提供 Windows ARM64 ZIP，项目当前的发版流程使用 win64 包。包根目录放助手的三个文件和官方 win64 包的全部文件。上游文件逐字节原样保留，包括 Apache-2.0 的 `LICENSE.txt`。助手文件适用仓库根目录的 MIT 许可证，发行 ZIP 中的助手文件以这三个为限。 [第三方组件与许可证](THIRD-PARTY-NOTICES.md)
 

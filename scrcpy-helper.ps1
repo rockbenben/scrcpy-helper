@@ -687,8 +687,11 @@ function Invoke-DeviceScan {
         $scan.Error = ''
         $lines = @($r.Stdout -split "`r?`n")
         $scan.Devices = @($lines | Where-Object { $_ -match "`tdevice`r?$" } | ForEach-Object { ($_ -split "`t")[0] })
-        # 保留 ADB 的待授权和离线状态供主界面提示，功能入口仍只接收在线设备。
-        $scan.UnavailableStates = @($lines | Where-Object { $_ -match "`t(?:unauthorized|offline)$" } | ForEach-Object { ($_ -split "`t")[1] })
+        # 保留 ADB 的待授权、无权限和离线状态供主界面提示，功能入口仍只接收在线设备。
+        $scan.UnavailableStates = @(foreach ($line in $lines) {
+            if ($line -match "`t(unauthorized|offline)\s*$") { $Matches[1] }
+            elseif ($line -match "`tno permissions(?:$|[;\s(])") { 'no permissions' }
+        })
         return $true
     }
     if (-not (Read-Devices)) {
@@ -1731,7 +1734,7 @@ $apps = [ordered]@{
 # 用 [ordered] 有序表：保存出来的 JSON 键顺序就按下面的分组排（画面/声音/控制/…），不再是哈希随机序、看着乱。
 $defaults = [ordered]@{
     # 画面
-    maxSize = 1496; maxFps = 0; bitRate = 0; videoCodec = ''; crop = ''; hwDec = ''; ignoreEncoderConstraints = $false
+    maxSize = 1496; maxFps = 0; bitRate = 0; videoCodec = ''; crop = ''; hwDec = ''; ignoreEncoderConstraints = $false; displayId = ''
     # 声音
     audioOn = $true; audioSource = ''; audioCodec = ''
     # 控制
@@ -1747,7 +1750,7 @@ $defaults = [ordered]@{
     # 窗口
     fullscreen = $false; onTop = $false; borderless = $false; minToTray = $false
     # 独立窗口
-    ndSize = ''; ndDpi = ''; ndNoDecor = $false; ndMode = 'portrait'; ndFixed = $true; ndBorderless = $false; ndAudio = 'auto'
+    ndSize = ''; ndDpi = ''; ndNoDecor = $false; ndMode = 'portrait'; ndFixed = $true; ndBorderless = $false; ndAudio = 'auto'; vdName = ''
     # 录制
     recFormat = 'mp4'; recTimeLimit = 0; recBackground = $false; recDir = ''; lastRecDir = ''
     # 通用
@@ -1810,6 +1813,14 @@ function Convert-SettingsValue {
             return [string]$dpi
         }
         'crop' { if ($Value -and $Value -notmatch '^[0-9]+:[0-9]+:[0-9]+:[0-9]+$') { return $Default } }
+        'displayId' {
+            $Value = $Value.Trim()
+            if (-not $Value) { return '' }
+            $id = 0
+            if ($Value -notmatch '^[0-9]+$' -or -not [int]::TryParse($Value, [ref]$id) -or $id -lt 0) { return $Default }
+            return [string]$id
+        }
+        'vdName' { return ($Value -replace '[\r\n\x00-\x1F]', '').Trim() }
         'recFormat' { if ($Value -cnotin @('mp4','mkv')) { return $Default } }
         'ndAudio' { if ($Value -cnotin @('auto','on','off')) { return $Default } }
     }
@@ -1982,6 +1993,8 @@ function Get-DisplayCompatibilityArgs {
     $a = @(Get-HwDecArgs)
     # 普通投屏与独立窗口都可能遇到机型上报的编码器分辨率限制不准。
     if ($settings.ignoreEncoderConstraints) { $a += '--ignore-video-encoder-constraints' }
+    # scrcpy 5.1 起支持自定义虚拟屏名称；普通投屏、录屏和独立窗口均走显示采集，摄像头不经此函数。
+    if ($settings.vdName) { $a += "--vd-name=$($settings.vdName)" }
     return @($a)
 }
 function Get-VideoArgs {
@@ -1991,6 +2004,7 @@ function Get-VideoArgs {
     if ([int]$settings.bitRate -gt 0) { $a += "--video-bit-rate=$($settings.bitRate)M" }
     if ($settings.videoCodec)         { $a += "--video-codec=$($settings.videoCodec)" }
     if ($settings.crop)               { $a += "--crop=$($settings.crop)" }
+    if ($null -ne $settings.displayId -and "$($settings.displayId)" -ne '') { $a += "--display-id=$($settings.displayId)" }
     $a += @(Get-DisplayCompatibilityArgs)
     return $a
 }
@@ -2085,6 +2099,7 @@ function Get-NewDisplayArgs {
     return @($a)
 }
 # 按摄像头画面比例限制初始窗口大小（--window-width/height），避免竖屏预览超出工作区。
+# scrcpy 5.1 起窗口宽高按物理像素解释，与本进程 System-Aware DPI 下的 WorkingArea 口径一致。
 # 尺寸未知（非 WxH）或放得下时返回 @() —— 交给 scrcpy 默认，不强行定窗口。
 function Get-FitWindowArgs {
     param([string]$sizeWxH)
@@ -2159,7 +2174,7 @@ function Get-CameraSizes {
         $out=if (Test-CommandSuccess $command) { $command.Stdout + "`n" + $command.Stderr } else { '' }
     } catch { return $result }
     if (-not $out) { return $result }
-    $result.Listed = $out -match '(?m)^\s*(?:\[server\] INFO: )?List of cameras:[ \t]*\r?$'
+    $result.Listed = $out -match '(?m)^\s*(?:\[server\] (?:INFO: )?)?List of cameras:[ \t]*\r?$'
     $facing=$null
     $seen=@{ back=$false; front=$false }
     foreach ($line in ($out -split "`r?`n")) {
@@ -2228,6 +2243,70 @@ function Get-DeviceDisplay {
     } catch {}
     if ($res) { $script:devDisplayCache[$serial] = $res }   # 只缓存成功结果，失败下次可重试
     return $res
+}
+
+function Resolve-DisplayIdInput {
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    $trimmed = $Text.Trim()
+    if (-not $trimmed -or $trimmed -ceq '默认（主屏幕）') { return '' }
+    if ($trimmed -match '^(\d+)(?:\s*·.*)?$') {
+        return (Convert-SettingsValue 'displayId' $Matches[1] $null)
+    }
+    return $null
+}
+
+function Parse-DisplayList {
+    param([string]$Output)
+    $listed = [bool]($Output -match '(?m)^\s*(?:\[server\] (?:INFO: )?)?List of displays:[ \t]*\r?$')
+    $typeMap = @{ internal='内置'; external='外接'; wifi='无线'; overlay='叠加'; virtual='虚拟' }
+    $displays = @()
+    foreach ($line in ($Output -split "`r?`n")) {
+        if ($line -notmatch '^\s*--display-id=(\d+)\s*\((.+)\)\s*$') { continue }
+        $id = $Matches[1]
+        $raw = $Matches[2].Trim()
+        $size = ''; $dpi = ''; $type = ''; $typeZh = ''; $name = ''; $unavailable = $false
+        if ($raw -match '^(?:display info unavailable|size unknown)$') {
+            $unavailable = $true
+            $label = "$id · 信息不可用"
+        } elseif ($raw -match '^(\d+x\d+)(?:\s+(\d+)dpi)?(?:\s*,\s*(.*))?$') {
+            $size = $Matches[1]
+            $dpi = if ($Matches[2]) { $Matches[2] } else { '' }
+            $rest = if ($Matches[3]) { $Matches[3].Trim() } else { '' }
+            if ($rest -match '^(internal|external|wifi|overlay|virtual)(?:\s*,\s*(.*))?$') {
+                $type = $Matches[1]
+                $typeZh = $typeMap[$type]
+                $rest = if ($Matches[2]) { $Matches[2].Trim() } else { '' }
+            }
+            if ($rest -match '^"(.*)"$') {
+                $name = $Matches[1]
+            }
+            $parts = @($id)
+            $parts += if ($dpi) { "$size ${dpi}dpi" } else { $size }
+            if ($typeZh) { $parts += $typeZh }
+            if ($name) { $parts += $name }
+            $label = $parts -join ' · '
+        } else {
+            $label = "$id · $raw"
+        }
+        $displays += [pscustomobject]@{
+            Id = $id; Size = $size; Dpi = $dpi; Type = $type; TypeLabel = $typeZh
+            Name = $name; Unavailable = $unavailable; Label = $label
+        }
+    }
+    return [pscustomobject]@{ Listed = $listed; Displays = @($displays) }
+}
+
+function Get-DeviceDisplays {
+    param([string]$Serial, $Owner = $form)
+    $argv = @(); if ($Serial) { $argv += @('-s', $Serial) }; $argv += '--list-displays'
+    $command = Invoke-UiCommand $Owner $exe $argv -StatusText '正在读取手机屏幕列表…'
+    if ($command.Cancelled) { return @{ Ok=$false; Cancelled=$true; Listed=$false; Displays=@(); Detail='' } }
+    if (-not (Test-CommandSuccess $command)) {
+        return @{ Ok=$false; Cancelled=$false; Listed=$false; Displays=@(); Detail=(Get-CommandDetail $command) }
+    }
+    $parsed = Parse-DisplayList ($command.Stdout + "`n" + $command.Stderr)
+    return @{ Ok=$true; Cancelled=$false; Listed=$parsed.Listed; Displays=$parsed.Displays; Detail='' }
 }
 
 # 一个常驻的空文件，专给摄像头 scrcpy 当 stdin（-RedirectStandardInput 需要真实存在的文件路径；空文件=立刻 EOF，
@@ -2759,7 +2838,7 @@ function Get-ActiveSerials {
     }
     return $res
 }
-# 读取单个地址的 adb 状态：device / offline / unauthorized。查询本身失败返回 $null，地址不在列表返回空串。
+# 读取单个地址的 adb 状态：device / offline / unauthorized / no permissions。查询本身失败返回 $null，地址不在列表返回空串。
 function Get-AdbDeviceState {
     param($addr, [string]$DeviceText, [switch]$FromText)
     if (-not $addr) { return $null }
@@ -2769,8 +2848,10 @@ function Get-AdbDeviceState {
         $DeviceText=$command.Stdout
     }
     if ($DeviceText -notmatch 'List of devices attached') { return $null }
-    $match=[regex]::Match($DeviceText,'(?m)^'+[regex]::Escape([string]$addr)+'\s+(\S+)')
-    if ($match.Success) { return [string]$match.Groups[1].Value }
+    $match=[regex]::Match($DeviceText,'(?m)^'+[regex]::Escape([string]$addr)+'[ \t]+(?:(no permissions)(?=$|[;\s(])|(\S+))')
+    if ($match.Success) {
+        return $(if ($match.Groups[1].Success) { 'no permissions' } else { [string]$match.Groups[2].Value })
+    }
     return ''
 }
 # 传输类型与可直接 TCP 探测的地址不同，mDNS 服务名由 adb 自己解析。
@@ -3741,7 +3822,7 @@ function Receive-ScrcpyTextInput {
 
 function Show-Settings {
     param($owner)
-    $dlg = New-Dialog '设置' 570 372 $owner
+    $dlg = New-Dialog '设置' 570 428 $owner
     $tt = New-Object System.Windows.Forms.ToolTip
     $tt.AutoPopDelay = 12000
 
@@ -3749,7 +3830,7 @@ function Show-Settings {
     # 右侧是对应的设置面板，按选中项切换显示。
     $nav = New-Object System.Windows.Forms.ListBox
     $nav.Location = New-Object System.Drawing.Point(16, 14)
-    $nav.Size = New-Object System.Drawing.Size(110, 296)
+    $nav.Size = New-Object System.Drawing.Size(110, 352)
     $nav.BorderStyle = 'None'; $nav.BackColor = $cPaper
     $nav.DrawMode = 'OwnerDrawFixed'; $nav.ItemHeight = 33; $nav.IntegralHeight = $false
     $nav.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10.5)
@@ -3778,7 +3859,7 @@ function Show-Settings {
         $fg.Dispose(); $f.Dispose()
     })
     $navDivider = New-Object System.Windows.Forms.Panel
-    $navDivider.Size = New-Object System.Drawing.Size(1, 296); $navDivider.Location = New-Object System.Drawing.Point(133, 14); $navDivider.BackColor = $cLine
+    $navDivider.Size = New-Object System.Drawing.Size(1, 352); $navDivider.Location = New-Object System.Drawing.Point(133, 14); $navDivider.BackColor = $cLine
 
     # ===== 常用（把最常用 / 最重要的几项聚合在第一类） =====
     $tabCommon = New-Object System.Windows.Forms.Panel
@@ -3812,6 +3893,75 @@ function Show-Settings {
     $tt.SetToolTip($chkIgnoreEnc, '画面比设定的尺寸小很多时可以试试。若开启后投屏打不开，关掉再试。')
     $cbHwDec = New-Combo @('自动（推荐）', '软件解码') @('', 'disabled') $settings.hwDec 110 217 230
     $tt.SetToolTip($cbHwDec, '平时选「自动」即可。遇到花屏、偏色或黑屏时，可换「软件解码」再试。')
+    $cbDisplayId = New-Object System.Windows.Forms.ComboBox
+    $cbDisplayId.DropDownStyle = 'DropDown'
+    $cbDisplayId.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
+    $cbDisplayId.Location = New-Object System.Drawing.Point(110, 276)
+    $cbDisplayId.Size = New-Object System.Drawing.Size(214, 26)
+    [void]$cbDisplayId.Items.Add('默认（主屏幕）')
+    $cbDisplayId.Text = if ($null -ne $settings.displayId -and "$($settings.displayId)" -ne '') { [string]$settings.displayId } else { '默认（主屏幕）' }
+    $cbDisplayId.Add_DropDown({
+        $maxW = $cbDisplayId.Width
+        foreach ($item in $cbDisplayId.Items) {
+            $w = [System.Windows.Forms.TextRenderer]::MeasureText([string]$item, $cbDisplayId.Font).Width + 24
+            if ($w -gt $maxW) { $maxW = $w }
+        }
+        $cbDisplayId.DropDownWidth = $maxW
+    }.GetNewClosure())
+    $btnQueryDisplays = New-SecondaryBtn '查询' 330 275 68 26
+    $capDisplayId = New-Caption '不选=主屏幕；点「查询」可查看外接屏或虚拟屏' 110 307
+    $capDisplayId.MaximumSize = New-Object System.Drawing.Size(294, 0)
+    $tt.SetToolTip($cbDisplayId, '指定普通投屏和录屏使用的设备屏幕编号（--display-id）。选「默认（主屏幕）」或留空时投主屏幕；也可直接填编号如 2。')
+    $tt.SetToolTip($btnQueryDisplays, '向已连接的手机查询当前所有屏幕（含分辨率、DPI、类型与名称）。需要已连接手机。')
+    $displayQueryState = @{ Busy = $false }
+    $btnQueryDisplays.Add_Click({
+        if ($displayQueryState.Busy) { return }
+        $displayQueryState.Busy = $true
+        try {
+            $scan = Wait-DeviceScan $dlg
+            if ($scan.Cancelled) { return }
+            if (-not $scan.Success) {
+                [void](Show-ResultDialog $dlg '查询屏幕' '暂时无法读取设备列表' '请确认手机已连接后重试。' $scan.Error @('ok'))
+                return
+            }
+            $tgt = Resolve-Target $dlg -Devices $scan.Devices
+            if (-not $tgt.Ok) {
+                if ($tgt.Reason -eq 'none') {
+                    [System.Windows.Forms.MessageBox]::Show($dlg, '没检测到在线手机，请先连接手机再查询屏幕列表。', '查询屏幕') | Out-Null
+                }
+                return
+            }
+            $res = Get-DeviceDisplays $tgt.Serial $dlg
+            if ($res.Cancelled) { return }
+            if (-not $res.Ok) {
+                [void](Show-ResultDialog $dlg '查询屏幕' '无法读取手机屏幕列表' '请确认设备处于正常连接状态，并解锁手机后再试。' $res.Detail @('ok'))
+                return
+            }
+            if (@($res.Displays).Count -eq 0) {
+                [void](Show-ResultDialog $dlg '查询屏幕' '没有读取到可用屏幕' '手机返回的屏幕列表为空，请稍后重试或直接在输入框填写屏幕编号。' '' @('ok'))
+                return
+            }
+            $curId = Resolve-DisplayIdInput $cbDisplayId.Text
+            $rawText = $cbDisplayId.Text
+            $cbDisplayId.BeginUpdate()
+            try {
+                $cbDisplayId.Items.Clear()
+                [void]$cbDisplayId.Items.Add('默认（主屏幕）')
+                $matchedIdx = -1
+                $i = 1
+                foreach ($d in $res.Displays) {
+                    [void]$cbDisplayId.Items.Add($d.Label)
+                    if ($null -ne $curId -and $curId -ne '' -and $d.Id -ceq $curId -and $matchedIdx -lt 0) { $matchedIdx = $i }
+                    $i++
+                }
+                if ($matchedIdx -ge 0) { $cbDisplayId.SelectedIndex = $matchedIdx }
+                elseif ($curId -eq '') { $cbDisplayId.SelectedIndex = 0 }
+                else { $cbDisplayId.Text = $rawText }
+            } finally { $cbDisplayId.EndUpdate() }
+            $capDisplayId.Text = "已读到 $($res.Displays.Count) 个屏幕，可在下拉框中选择"
+            if ($cbDisplayId.IsHandleCreated) { $cbDisplayId.DroppedDown = $true }
+        } finally { $displayQueryState.Busy = $false }
+    }.GetNewClosure())
     $tt.SetToolTip($nudFps, '每秒最多更新多少次画面。0=不限制。正看静止画面时，实际更新次数会更少。')
     $tt.SetToolTip($nudBit, '数字越高，画面通常越清楚，也更占网速。0=用默认（8 Mbps）。无线投屏卡顿时可试 4 Mbps。')
     $tt.SetToolTip($cbVCodec, '平时用默认的 H.264。改过后如果投屏打不开或变卡，可以先换回默认。')
@@ -3824,7 +3974,8 @@ function Show-Settings {
         (New-Caption '宽:高:左:上，不填=投整屏。例 1080:1080:0:300' 110 156),
         $chkIgnoreEnc,
         (New-Lbl '解码方式：' 14 220), $cbHwDec,
-        (New-Caption '花屏或偏色时，可换软件解码再试' 110 249)))
+        (New-Caption '花屏或偏色时，可换软件解码再试' 110 249),
+        (New-Lbl '投屏屏幕：' 14 279), $cbDisplayId, $btnQueryDisplays, $capDisplayId))
 
     # ===== 声音 =====
     $tabAudio = New-Object System.Windows.Forms.Panel
@@ -3950,15 +4101,21 @@ function Show-Settings {
     $chkNdBorderlessSet = New-Chk '无边框窗口' $settings.ndBorderless 14 140
     $ndBorderlessHelp = Get-BorderlessWindowHelp -Independent
     $capNdBorderlessSet = New-Caption $ndBorderlessHelp.Caption 32 165
+    $txtVdName = New-Txt 110 218 230
+    $txtVdName.Text = [string]$settings.vdName
+    $capVdName = New-Caption '不填=默认（scrcpy）；同时用于普通投屏与独立窗口' 110 249
+    $capVdName.MaximumSize = New-Object System.Drawing.Size(294, 0)
     $tt.SetToolTip($cbNdSize, '一般选「自动」即可。需要指定尺寸时，可输入宽和高，例如 2560x1440。')
     $tt.SetToolTip($cbNdDpi, '调节独立窗口里的字和按钮大小。显示太大时选「小」。')
     $tt.SetToolTip($chkNoDecor, '隐藏独立窗口里的时间、电量和底部导航栏。想恢复时，取消勾选并重开窗口。')
     $tt.SetToolTip($chkNdBorderlessSet, $ndBorderlessHelp.Tip)
+    $tt.SetToolTip($txtVdName, '自定义 scrcpy 创建的虚拟屏名称（--vd-name），不填时默认叫 scrcpy。普通投屏、录屏和独立窗口均生效（需 scrcpy 5.1+）。')
     $tabNd.Controls.AddRange(@(
         (New-Lbl '分辨率：' 14 18), $cbNdSize,
         (New-Caption '可直接输入，如 2560x1440。不填=自动。' 110 46),
         (New-Lbl '界面缩放：' 14 76), $cbNdDpi,
-        $chkNoDecor, $chkNdBorderlessSet, $capNdBorderlessSet))
+        $chkNoDecor, $chkNdBorderlessSet, $capNdBorderlessSet,
+        (New-Lbl '虚拟屏名称：' 14 221), $txtVdName, $capVdName))
 
     # ===== 录制 =====
     $tabRec = New-Object System.Windows.Forms.Panel
@@ -4035,7 +4192,7 @@ function Show-Settings {
     # 把 8 个面板叠放到右侧内容区，只显示选中的那个；导轨切换驱动显示
     $panels = @($tabCommon, $tabVideo, $tabAudio, $tabCtrl, $tabWin, $tabNd, $tabRec, $tabGen)
     foreach ($p in $panels) {
-        $p.Location = New-Object System.Drawing.Point(142, 14); $p.Size = New-Object System.Drawing.Size(412, 296)
+        $p.Location = New-Object System.Drawing.Point(142, 14); $p.Size = New-Object System.Drawing.Size(412, 352)
         $p.BackColor = $cPaper; $p.Visible = $false; $dlg.Controls.Add($p)
     }
     @('常用', '画面', '声音', '控制', '窗口', '独立窗口', '录制', '通用') | ForEach-Object { [void]$nav.Items.Add($_) }
@@ -4046,8 +4203,8 @@ function Show-Settings {
     $dlg.Controls.Add($nav); $dlg.Controls.Add($navDivider)
     $nav.SelectedIndex = 0
 
-    $btnSave = New-PrimaryBtn '保存' 354 324 96 34 10
-    $btnCancel = New-SecondaryBtn '取消' 458 324 96 34
+    $btnSave = New-PrimaryBtn '保存' 354 380 96 34 10
+    $btnCancel = New-SecondaryBtn '取消' 458 380 96 34
     $btnCancel.Add_Click({ $dlg.Close() })
     $btnSave.Add_Click({
         $ndText = $cbNdSize.Text.Trim()
@@ -4062,6 +4219,11 @@ function Show-Settings {
             [System.Windows.Forms.MessageBox]::Show('裁剪格式应为 宽:高:左:上（纯数字），例如 1080:1080:0:300。留空表示不裁剪。', '设置') | Out-Null
             return
         }
+        $displayId = Resolve-DisplayIdInput $cbDisplayId.Text
+        if ($null -eq $displayId) {
+            [System.Windows.Forms.MessageBox]::Show('屏幕编号应为非负整数（如 0、2），留空或选「默认（主屏幕）」使用主屏幕。', '设置') | Out-Null
+            return
+        }
         $settings.maxSize    = [int]$nudSize.Value
         $settings.maxFps     = [int]$nudFps.Value
         $settings.bitRate    = [int]$nudBit.Value
@@ -4069,6 +4231,7 @@ function Show-Settings {
         $settings.crop       = $cropText
         $settings.hwDec      = $cbHwDec.Vals[$cbHwDec.SelectedIndex]
         $settings.ignoreEncoderConstraints = $chkIgnoreEnc.Checked
+        $settings.displayId  = $displayId
         $settings.audioOn    = $chkAudio.Checked
         $settings.audioSource = $cbASrc.Vals[$cbASrc.SelectedIndex]
         $settings.audioCodec = $cbACodec.Vals[$cbACodec.SelectedIndex]
@@ -4088,6 +4251,7 @@ function Show-Settings {
         $settings.ndDpi      = $cbNdDpi.Vals[$cbNdDpi.SelectedIndex]
         $settings.ndNoDecor  = $chkNoDecor.Checked
         $settings.ndBorderless = $chkNdBorderlessSet.Checked
+        $settings.vdName     = Convert-SettingsValue 'vdName' $txtVdName.Text ''
         $settings.recFormat  = $cbRecFmt.Vals[$cbRecFmt.SelectedIndex]
         $settings.recTimeLimit = [int]$nudTime.Value
         $settings.recBackground = $chkRecBg.Checked
@@ -4114,7 +4278,7 @@ function Show-Settings {
         $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
         $dlg.Close()
     })
-    $btnReset = New-SecondaryBtn '恢复默认' 16 324 110 34
+    $btnReset = New-SecondaryBtn '恢复默认' 16 380 110 34
     $btnReset.Add_Click({
         if ([System.Windows.Forms.MessageBox]::Show('确定把所有设置恢复为默认值吗？', '恢复默认', 'YesNo', 'Warning') -eq 'Yes') {
             foreach ($k in @($defaults.Keys)) { $settings[$k] = $defaults[$k] }
@@ -8190,6 +8354,17 @@ try {
                 $lblFooterMeta.Text = '等待授权'
                 $pnlGuide.Visible = $false
                 $btnCastHero.CardData.Sub = '请在手机点允许后再试'
+            } elseif ($result.UnavailableStates -contains 'no permissions') {
+                $script:uiState.DotColor = $cAmber
+                $script:uiState.DevTitle = '无设备访问权限'
+                $script:uiState.DevMeta  = '请检查 USB 驱动、数据线连接或当前账户的设备访问权限'
+                $script:uiState.PillText = '无权限'
+                $script:uiState.PillBg   = $cAmberBg; $script:uiState.PillFg = $cAmber; $script:uiState.PillBd = $cAmberBorder
+                $script:uiState.RightMode = 'refresh'
+                $btnDevices.Text = '重试'
+                $lblFooterMeta.Text = '无访问权限'
+                $pnlGuide.Visible = $true
+                $btnCastHero.CardData.Sub = '请检查 USB 权限后再试'
             } elseif ($result.UnavailableStates -contains 'offline') {
                 $script:uiState.DotColor = $cAmber
                 $script:uiState.DevTitle = '手机离线'
@@ -8265,6 +8440,9 @@ try {
             if ($result.UnavailableStates -contains 'unauthorized') {
                 $lblStatus.Text = '○ 等待手机授权'
                 $tt.SetToolTip($lblStatus, "USB 连接：解锁手机并点「允许 USB 调试」。无线连接：确认手机仍记着这台电脑的配对记录。$statusTip")
+            } elseif ($result.UnavailableStates -contains 'no permissions') {
+                $lblStatus.Text = '○ 无设备权限'
+                $tt.SetToolTip($lblStatus, "系统拒绝访问这台 USB 设备，请检查 USB 驱动、数据线或当前账户权限。$statusTip")
             } elseif ($result.UnavailableStates -contains 'offline') {
                 $lblStatus.Text = '○ 手机离线'
                 $tt.SetToolTip($lblStatus, "手机暂未响应。请重新插拔数据线，或检查 Wi-Fi 后重新连接。$statusTip")

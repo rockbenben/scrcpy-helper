@@ -5,7 +5,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path $PSScriptRoot) 'scrcpy-helper.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors.Message -join "`n") }
 foreach ($name in @('Start-DeviceScan','Start-UiTask','Complete-MainFlow','Reconnect-LastAsync','Wait-DeviceScan','Invoke-DeviceScan',
-        'Test-Wireless','Test-TcpAddress','Test-MdnsSerial','Get-DeviceConnectionGroups','Get-DeviceMirrorTargets',
+        'Get-AdbDeviceState','Test-Wireless','Test-TcpAddress','Test-MdnsSerial','Get-DeviceConnectionGroups','Get-DeviceMirrorTargets',
         'Select-CurrentDeviceConnection','Remove-PreferredDeviceConnection','Update-FmDeviceList','Update-FmButtons',
         'Start-WirelessMirror','Resolve-Target','Get-RecordingExtension','Get-RecordingArgs','Get-MirrorArgs',
         'Get-VideoArgs','Get-DisplayCompatibilityArgs','Get-HwDecArgs','Get-AudioArgs','Get-ControlArgs','Get-WindowArgs')) {
@@ -76,7 +76,9 @@ $results = @(
     @{ Name='invalid response'; Command=@{ Stdout="unrelated output`r`nold-usb`tdevice`r`n" }; Outcome='failed'; Detail='ADB 返回的设备列表格式异常。' }
     @{ Name='no attached devices'; Command=@{ Stdout=$header }; Outcome='empty'; Status='○ 未连接'; Tip=$statusTip }
     @{ Name='only offline'; Command=@{ Stdout="${header}old-usb`toffline`r`n" }; Outcome='empty'; Status='○ 手机离线'; Tip='检查 Wi-Fi' }
-    @{ Name='authorization takes precedence over offline'; Command=@{ Stdout="${header}old-usb`toffline`r`nunauth`tunauthorized`r`n" }; Outcome='empty'; Status='○ 等待手机授权'; Tip='允许 USB 调试' }
+    @{ Name='only no permissions'; Command=@{ Stdout="${header}perm-usb`tno permissions (missing udev rules)`r`n" }; Outcome='empty'; Status='○ 无设备权限'; Tip='系统拒绝访问这台 USB 设备' }
+    @{ Name='no permissions semicolon takes precedence over offline'; Command=@{ Stdout="${header}old-usb`toffline`r`nperm-usb`tno permissions;`r`n" }; Outcome='empty'; Status='○ 无设备权限'; Tip='系统拒绝访问这台 USB 设备' }
+    @{ Name='authorization takes precedence over no permissions and offline'; Command=@{ Stdout="${header}old-usb`toffline`r`nperm-usb`tno permissions`r`nunauth`tunauthorized`r`n" }; Outcome='empty'; Status='○ 等待手机授权'; Tip='允许 USB 调试' }
     @{ Name='selected device still online'; Command=@{ Stdout="${header}new-usb`tdevice`r`nold-usb`tdevice`r`nunauth`tunauthorized`r`n" }; Outcome='online'; Serial='old-usb'; Status='● 已连接 USB'; Tip=$statusTip }
     @{ Name='only a new device remains'; Command=@{ Stdout="${header}old-usb`toffline`r`nnew-usb`tdevice`r`n" }; Outcome='online'; Serial='new-usb'; Status='● 已连接 USB'; Tip=$statusTip }
 )
@@ -635,6 +637,24 @@ foreach ($case in $results) {
     }
     $scan = Invoke-DeviceScan -AdbPath $adb -Candidates @() -ConnectAlways $false -InfoCache $script:devInfo -Control @{ Cancelled=$false } -IncludeIdentity $true
     Check ($scan.Cancelled -and -not $scan.Success) 'Cancelled identity probe did not mark scan as cancelled'
+
+    $permText = "${header}usb-a`tno permissions`r`nusb-b`tno permissions (missing udev rules)`r`nusb-c`tno permissions;`r`n"
+    Check ((Get-AdbDeviceState 'usb-a' -DeviceText $permText -FromText) -ceq 'no permissions') 'Get-AdbDeviceState failed on bare no permissions'
+    Check ((Get-AdbDeviceState 'usb-b' -DeviceText $permText -FromText) -ceq 'no permissions') 'Get-AdbDeviceState failed on no permissions with reason'
+    Check ((Get-AdbDeviceState 'usb-c' -DeviceText $permText -FromText) -ceq 'no permissions') 'Get-AdbDeviceState failed on no permissions with trailing semicolon'
+
+    $syncDeviceCard = Get-Action $ast 'syncDeviceCard'
+    $syncLiveSession = {}; $syncFindPhoneButton = {}; $layoutMainBody = {}
+    $script:uiState = @{ SelectedSerial=''; PreferredSerials=@(); OnlineDevices=@() }
+    $btnDevices = @{}; $lblFooterMeta = @{}; $lblCardMeta = @{}; $pnlGuide = @{}
+    $cAmber = [Drawing.Color]::Amber; $cAmberBg = [Drawing.Color]::LightYellow; $cAmberBorder = [Drawing.Color]::Gold
+    foreach ($name in 'pnlDevTop','btnDevName','btnCastHero','btnWirelessHero') {
+        $control = [pscustomobject]@{ Cursor=$null; CardData=@{}; Height=20 }
+        $control | Add-Member ScriptMethod Invalidate {}
+        Set-Variable -Name $name -Value $control
+    }
+    & $syncDeviceCard @{ Success=$true; Devices=@(); UnavailableStates=@('no permissions') }
+    Check ($script:uiState.DevTitle -ceq '无设备访问权限' -and $script:uiState.PillText -ceq '无权限' -and $pnlGuide.Visible) 'Main card did not show no permissions guidance'
 }
 
 'PASS device query status regression on PowerShell ' + $PSVersionTable.PSVersion

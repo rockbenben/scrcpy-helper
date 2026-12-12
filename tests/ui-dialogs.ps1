@@ -24,7 +24,7 @@ foreach ($name in @(
     'Enable-DoubleBuffer','New-RoundedPath','Draw-Glyph','Set-CardStyle','New-Lbl','New-ErrCaption','New-Caption',
     'New-Combo','New-Nud','New-Txt','New-Chk','Add-RoundedButtonPaint','New-PrimaryBtn','New-SecondaryBtn','New-LinkBtn',
     'New-SegSwitch','New-EscCancel','Get-AppFavorites','Show-Shortcuts','Show-Settings','Show-NewDisplay','Show-ScrcpyTextInput','Get-BorderlessWindowHelp',
-    'Show-CustomDisplaySize','Convert-SettingsValue','Start-Scrcpy','Split-WindowsArguments','Fm-WinArg'
+    'Show-CustomDisplaySize','Convert-SettingsValue','Resolve-DisplayIdInput','Parse-DisplayList','Start-Scrcpy','Split-WindowsArguments','Fm-WinArg'
 )) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
@@ -168,7 +168,7 @@ try {
     # 2. Show-Settings: control tab clearance + symmetric preset & noControl linkage
     $fixture.OnShowDialog = {
         param($dlg)
-        Check ($dlg.ClientSize.Height -ge 372) 'Settings dialog height was not expanded for control tab spacing'
+        Check ($dlg.ClientSize.Height -ge 428) 'Settings dialog height was not expanded for control tab spacing'
         $bottomButtons = @($dlg.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -cin @('保存','取消','恢复默认') })
         Check ($bottomButtons.Count -eq 3) 'Settings bottom buttons missing'
         foreach ($btn in $bottomButtons) {
@@ -202,6 +202,13 @@ try {
         foreach ($ctrl in $tabCtrl.Controls) {
             Check ($ctrl.Right -le $tabCtrl.Width) "Control tab item '$($ctrl.Text)' exceeded panel width"
             Check ($ctrl.Bottom -le ($tabCtrl.Height - 6)) "Control tab item '$($ctrl.Text)' clipped near panel bottom ($($ctrl.Bottom)/$($tabCtrl.Height))"
+        }
+        foreach ($panelIndex in @(1, 5)) {
+            $panel = $panels[$panelIndex]
+            foreach ($ctrl in $panel.Controls) {
+                Check ($ctrl.Right -le $panel.Width) "Settings panel $panelIndex item '$($ctrl.Text)' exceeded panel width"
+                Check ($ctrl.Bottom -le ($panel.Height - 6)) "Settings panel $panelIndex item '$($ctrl.Text)' clipped near panel bottom ($($ctrl.Bottom)/$($panel.Height))"
+            }
         }
 
         $combos = @($tabCtrl.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] } | Sort-Object Top)
@@ -254,6 +261,49 @@ try {
             Dispose-ControlTree $fixture.Dialog
         }
     }
+
+    # 2b. Show-Settings 5.1 display query and vdName save roundtrip
+    function script:Save-Settings { $fixture.SettingsSaved++ }
+    function script:Resolve-Tools {}
+    function script:Show-ResultDialog { param($Owner, $Title, $Heading, $Body, $Detail) throw "Unexpected result dialog: $Heading ($Detail)" }
+    function script:Wait-DeviceScan { param($Owner) return @{ Success=$true; Cancelled=$false; Devices=@('usb-1'); Error='' } }
+    function script:Resolve-Target { param($Owner, [string[]]$Devices) return @{ Ok=$true; Serial=$Devices[0]; Reason='' } }
+    function script:Get-DeviceDisplays {
+        param([string]$Serial, $Owner)
+        return @{
+            Ok=$true; Cancelled=$false; Listed=$true; Detail=''
+            Displays=@(
+                [pscustomobject]@{ Id='0'; Label='0 · 1080x2340 420dpi · 内置 · Built-in Screen' }
+                [pscustomobject]@{ Id='2'; Label='2 · 1920x1080 160dpi · 虚拟 · Desktop' }
+            )
+        }
+    }
+    $fixture.SettingsSaved = 0
+    $fixture.OnShowDialog = {
+        param($dlg)
+        $nav = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.ListBox] } | Select-Object -First 1
+        $nav.SelectedIndex = 1
+        $panels = @($dlg.Controls | Where-Object { $_ -is [Windows.Forms.Panel] -and $_.Width -gt 400 })
+        $btnQuery = $panels[1].Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -ceq '查询' } | Select-Object -First 1
+        $cbDisp = $panels[1].Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.DropDownStyle -eq 'DropDown' } | Select-Object -First 1
+        $txtVd = $panels[5].Controls | Where-Object { $_ -is [Windows.Forms.TextBox] } | Select-Object -First 1
+        $btnSave = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -ceq '保存' } | Select-Object -First 1
+        Check ($null -ne $btnQuery -and $null -ne $cbDisp -and $null -ne $txtVd -and $null -ne $btnSave) '5.1 settings controls missing'
+        $btnQuery.PerformClick()
+        Check ($cbDisp.Items.Count -eq 3 -and $cbDisp.Items[2] -ceq '2 · 1920x1080 160dpi · 虚拟 · Desktop') 'Display query did not populate combo items'
+        $cbDisp.SelectedIndex = 2
+        $txtVd.Text = '  WorkDisplay  '
+        $btnSave.PerformClick()
+    }
+    try {
+        [void](Show-Settings $owner)
+    } finally {
+        Dispose-ControlTree $fixture.Dialog
+        $fixture.OnShowDialog = $null
+    }
+    Check ($fixture.SettingsSaved -eq 1 -and $settings.displayId -ceq '2' -and $settings.vdName -ceq 'WorkDisplay') '5.1 settings did not save displayId or vdName'
+    $settings.displayId = $defaults.displayId
+    $settings.vdName = $defaults.vdName
 
     # 3. Show-NewDisplay card mode: borderless hint wraps inside card bounds
     $fixture.OnShowDialog = {

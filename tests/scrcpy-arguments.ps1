@@ -6,7 +6,7 @@ if ($errors.Count) { throw ($errors.Message -join [Environment]::NewLine) }
 foreach ($name in @('Start-Scrcpy','Split-WindowsArguments','Fm-WinArg','Test-ProcessExited',
     'Test-ResizableBorderlessSupported','Sync-ResizableFrameWatch',
     'Get-HwDecArgs','Get-DisplayCompatibilityArgs','Get-VideoArgs','Get-AudioArgs','Get-ControlArgs','Get-WindowArgs',
-    'Get-MirrorArgs','Get-RecordingArgs','Resolve-RecordingPath')) {
+    'Get-MirrorArgs','Get-RecordingArgs','Resolve-RecordingPath','Convert-SettingsValue','Resolve-DisplayIdInput','Parse-DisplayList')) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
     }, $true)
@@ -157,6 +157,7 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
 
     $settings = @{
         maxSize=0; maxFps=0; bitRate=0; videoCodec=''; crop=''; hwDec=''; ignoreEncoderConstraints=$false
+        displayId=''; vdName=''
         audioOn=$true; audioSource=''; audioCodec=''
         noControl=$false; stayAwake=$true; screenOff=$true
         fullscreen=$false; onTop=$true; borderless=$true
@@ -263,6 +264,44 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
     $settings.borderless = $false
     Start-Scrcpy (@('-s','usb-1') + @(Get-MirrorArgs -Wireless $false))
     Check (-not $fixture.LaunchError -and -not $fixture.FrameEntry -and -not $script:frameWatch.Enabled) 'The mirror did not honor the unchecked borderless setting'
+
+    $settings.displayId = '0'
+    $settings.vdName = 'My Display'
+    $mirrorWith51 = @(Get-MirrorArgs -Wireless $false)
+    Check ($mirrorWith51 -ccontains '--display-id=0' -and $mirrorWith51 -ccontains '--vd-name=My Display') 'Get-MirrorArgs did not include displayId=0 or vdName'
+    $recWith51 = @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\e.mp4' -Wireless $false)
+    Check ($recWith51 -ccontains '--display-id=0' -and $recWith51 -ccontains '--vd-name=My Display') 'Get-RecordingArgs did not include displayId=0 or vdName'
+    $fixture.Clear()
+    $settings.displayId = '2'
+    $scrcpyProcs = [Collections.ArrayList]::new()
+    Start-Scrcpy (@('-s','usb-1') + @(Get-MirrorArgs -Wireless $false))
+    Check (-not $fixture.LaunchError -and $fixture.Actual -ccontains '--display-id=2' -and $fixture.Actual -ccontains '--vd-name=My Display') 'Start-Scrcpy did not pass display-id and quoted vd-name cleanly'
+    $settings.displayId = ''
+    $settings.vdName = ''
+
+    $parsed51 = Parse-DisplayList @"
+[server] List of displays:
+    --display-id=0    (1080x2340 420dpi, internal, "Built-in Screen")
+    --display-id=2    (1920x1080 160dpi, virtual, "Desktop")
+    --display-id=3    (1920x1080, virtual, "scrcpy")
+    --display-id=4    (1080x2340)
+    --display-id=5    (display info unavailable)
+"@
+    Check ($parsed51.Listed -and $parsed51.Displays.Count -eq 5) 'Parse-DisplayList missed displays in scrcpy 5.1 output'
+    Check ($parsed51.Displays[0].Id -ceq '0' -and $parsed51.Displays[0].Label -ceq '0 · 1080x2340 420dpi · 内置 · Built-in Screen') 'Built-in display label mismatch'
+    Check ($parsed51.Displays[1].Id -ceq '2' -and $parsed51.Displays[1].Label -ceq '2 · 1920x1080 160dpi · 虚拟 · Desktop') 'Virtual display label mismatch'
+    Check ($parsed51.Displays[2].Id -ceq '3' -and $parsed51.Displays[2].Dpi -ceq '' -and $parsed51.Displays[2].Label -ceq '3 · 1920x1080 · 虚拟 · scrcpy') 'Mirroring-only display without DPI misparsed'
+    Check ($parsed51.Displays[3].Id -ceq '4' -and $parsed51.Displays[3].Label -ceq '4 · 1080x2340') 'Fallback dumpsys display format misparsed'
+    Check ($parsed51.Displays[4].Unavailable -and $parsed51.Displays[4].Label -ceq '5 · 信息不可用') 'Unavailable display info misparsed'
+    $parsedEmpty = Parse-DisplayList "[server] List of displays:`n    (none)"
+    Check ($parsedEmpty.Listed -and $parsedEmpty.Displays.Count -eq 0) 'Empty display list misparsed'
+
+    Check ((Resolve-DisplayIdInput '') -ceq '') 'Empty displayId did not resolve to default'
+    Check ((Resolve-DisplayIdInput '默认（主屏幕）') -ceq '') 'Default displayId label did not resolve to empty'
+    Check ((Resolve-DisplayIdInput '0') -ceq '0') 'DisplayId 0 did not preserve zero'
+    Check ((Resolve-DisplayIdInput '02') -ceq '2') 'Leading zero displayId was not normalized'
+    Check ((Resolve-DisplayIdInput '2 · 1920x1080 160dpi · 虚拟 · Desktop') -ceq '2') 'Dropdown display label did not extract id'
+    Check ($null -eq (Resolve-DisplayIdInput 'abc') -and $null -eq (Resolve-DisplayIdInput '-1') -and $null -eq (Resolve-DisplayIdInput '999999999999')) 'Invalid displayId was accepted'
 
     $scrcpyProcs = [Collections.ArrayList]::new()
     Start-Scrcpy @('-s','usb-1','--no-audio-playback')

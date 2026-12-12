@@ -196,6 +196,15 @@ try {
     $cameraList.Stdout = $listHeader
     & $cameraClick
     Check ($cameraDialog.Tag -ceq '没有可用的前置或后置镜头') 'An empty inventory did not explain why preview was unavailable'
+    $script:camSizesCache.Clear()
+    $cameraList.Stdout = "[server] List of cameras:`n$frontLens`n$backLens"
+    $sizes51 = Get-CameraSizes 'test-camera'
+    Check ($sizes51.Listed -and $sizes51.ids['front'] -ceq '1' -and $sizes51.ids['back'] -ceq '0') 'scrcpy 5.1 camera list format without INFO prefix was not parsed'
+    $script:camSizesCache.Clear()
+    $cameraDialog.Tag = $null
+    $cameraList.Stdout = '[server] List of cameras:'
+    & $cameraClick
+    Check ($cameraDialog.Tag -ceq '没有可用的前置或后置镜头') 'scrcpy 5.1 empty camera inventory did not explain why preview was unavailable'
     $cameraList.ExitCode = 1
     Check (-not (Get-CameraSizes 'test-camera').Listed) 'A failed probe was treated as an empty inventory'
 } finally {
