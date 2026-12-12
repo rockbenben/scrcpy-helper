@@ -114,6 +114,10 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
         @{
             Extra='--window-title --no-audio-playback -n'; Title='--no-audio-playback'; Rec=$false; RecBg=$false; Audio=$true
             Values=@('-s','test-device','--window-title','--no-audio-playback','-n')
+        },
+        @{
+            Extra='--vd-name --no-window'; Title='Test-phone'; Rec=$false; RecBg=$false; Audio=$true
+            Values=@('-s','test-device','--vd-name','--no-window','--window-title=Test-phone')
         }
     )
     foreach ($case in $launchCases) {
@@ -286,13 +290,19 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
     --display-id=3    (1920x1080, virtual, "scrcpy")
     --display-id=4    (1080x2340)
     --display-id=5    (display info unavailable)
+    --display-id=6    (2560x1440 160dpi, external, "Dell Monitor (HDMI), Left")
+    --display-id=7    (1920x1080 160dpi, "Custom")
 "@
-    Check ($parsed51.Listed -and $parsed51.Displays.Count -eq 5) 'Parse-DisplayList missed displays in scrcpy 5.1 output'
+    Check ($parsed51.Listed -and $parsed51.Displays.Count -eq 7) 'Parse-DisplayList missed displays in scrcpy 5.1 output'
     Check ($parsed51.Displays[0].Id -ceq '0' -and $parsed51.Displays[0].Label -ceq '0 · 1080x2340 420dpi · 内置 · Built-in Screen') 'Built-in display label mismatch'
     Check ($parsed51.Displays[1].Id -ceq '2' -and $parsed51.Displays[1].Label -ceq '2 · 1920x1080 160dpi · 虚拟 · Desktop') 'Virtual display label mismatch'
     Check ($parsed51.Displays[2].Id -ceq '3' -and $parsed51.Displays[2].Dpi -ceq '' -and $parsed51.Displays[2].Label -ceq '3 · 1920x1080 · 虚拟 · scrcpy') 'Mirroring-only display without DPI misparsed'
     Check ($parsed51.Displays[3].Id -ceq '4' -and $parsed51.Displays[3].Label -ceq '4 · 1080x2340') 'Fallback dumpsys display format misparsed'
     Check ($parsed51.Displays[4].Unavailable -and $parsed51.Displays[4].Label -ceq '5 · 信息不可用') 'Unavailable display info misparsed'
+    Check ($parsed51.Displays[5].Name -ceq 'Dell Monitor (HDMI), Left' -and $parsed51.Displays[5].Label -ceq '6 · 2560x1440 160dpi · 外接 · Dell Monitor (HDMI), Left') 'Display name with parentheses and comma misparsed'
+    Check ($parsed51.Displays[6].Type -ceq '' -and $parsed51.Displays[6].Name -ceq 'Custom' -and $parsed51.Displays[6].Label -ceq '7 · 1920x1080 160dpi · Custom') 'Unknown display type with name misparsed'
+    $parsed50 = Parse-DisplayList "[server] INFO: List of displays:`n    --display-id=0    (1080x2340)"
+    Check ($parsed50.Listed -and $parsed50.Displays.Count -eq 1 -and $parsed50.Displays[0].Id -ceq '0') 'Legacy scrcpy 5.0 display list header misparsed'
     $parsedEmpty = Parse-DisplayList "[server] List of displays:`n    (none)"
     Check ($parsedEmpty.Listed -and $parsedEmpty.Displays.Count -eq 0) 'Empty display list misparsed'
 

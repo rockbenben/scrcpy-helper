@@ -262,19 +262,31 @@ try {
         }
     }
 
-    # 2b. Show-Settings 5.1 display query and vdName save roundtrip
+    # 2b. Show-Settings 5.1 display query (success, failure, empty, dropdown clamping) and vdName save roundtrip
+    $fixture.QueryMode = 'ok'
+    $fixture.LastResultHeading = $null
     function script:Save-Settings { $fixture.SettingsSaved++ }
     function script:Resolve-Tools {}
-    function script:Show-ResultDialog { param($Owner, $Title, $Heading, $Body, $Detail) throw "Unexpected result dialog: $Heading ($Detail)" }
+    function script:Show-ResultDialog {
+        param($Owner, $Title, $Heading, $Body, $Detail)
+        $fixture.LastResultHeading = $Heading
+        return 'ok'
+    }
     function script:Wait-DeviceScan { param($Owner) return @{ Success=$true; Cancelled=$false; Devices=@('usb-1'); Error='' } }
     function script:Resolve-Target { param($Owner, [string[]]$Devices) return @{ Ok=$true; Serial=$Devices[0]; Reason='' } }
     function script:Get-DeviceDisplays {
         param([string]$Serial, $Owner)
+        if ($fixture.QueryMode -eq 'error') {
+            return @{ Ok=$false; Cancelled=$false; Listed=$false; Displays=@(); Detail='adb failed' }
+        }
+        if ($fixture.QueryMode -eq 'empty') {
+            return @{ Ok=$true; Cancelled=$false; Listed=$true; Displays=@(); Detail='' }
+        }
         return @{
             Ok=$true; Cancelled=$false; Listed=$true; Detail=''
             Displays=@(
                 [pscustomobject]@{ Id='0'; Label='0 · 1080x2340 420dpi · 内置 · Built-in Screen' }
-                [pscustomobject]@{ Id='2'; Label='2 · 1920x1080 160dpi · 虚拟 · Desktop' }
+                [pscustomobject]@{ Id='2'; Label=('2 · 1920x1080 160dpi · 虚拟 · ' + ('VeryLongDisplayName-' * 12)) }
             )
         }
     }
@@ -289,8 +301,18 @@ try {
         $txtVd = $panels[5].Controls | Where-Object { $_ -is [Windows.Forms.TextBox] } | Select-Object -First 1
         $btnSave = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -ceq '保存' } | Select-Object -First 1
         Check ($null -ne $btnQuery -and $null -ne $cbDisp -and $null -ne $txtVd -and $null -ne $btnSave) '5.1 settings controls missing'
+        $fixture.QueryMode = 'error'
         $btnQuery.PerformClick()
-        Check ($cbDisp.Items.Count -eq 3 -and $cbDisp.Items[2] -ceq '2 · 1920x1080 160dpi · 虚拟 · Desktop') 'Display query did not populate combo items'
+        Check ($fixture.LastResultHeading -ceq '无法读取手机屏幕列表') 'Display query error did not show result dialog'
+        $fixture.QueryMode = 'empty'
+        $btnQuery.PerformClick()
+        Check ($fixture.LastResultHeading -ceq '没有读取到可用屏幕') 'Empty display list did not show result dialog'
+        $fixture.QueryMode = 'ok'
+        $btnQuery.PerformClick()
+        Check ($cbDisp.Items.Count -eq 3 -and $cbDisp.Items[2] -like '2 · 1920x1080 160dpi · 虚拟 · VeryLongDisplayName-*') 'Display query did not populate combo items'
+        $onDropDown = $cbDisp.GetType().GetMethod('OnDropDown', [Reflection.BindingFlags]'Instance,NonPublic')
+        [void]$onDropDown.Invoke($cbDisp, @([EventArgs]::Empty))
+        Check ($cbDisp.DropDownWidth -gt $cbDisp.Width -and $cbDisp.DropDownWidth -le 520) "Display DropDownWidth ($($cbDisp.DropDownWidth)) was not clamped cleanly"
         $cbDisp.SelectedIndex = 2
         $txtVd.Text = '  WorkDisplay  '
         $btnSave.PerformClick()
@@ -367,12 +389,12 @@ try {
         $settings = @{ showConsole=$true; extraArgs='' }
         $script:textInputWatch = [Windows.Forms.Timer]::new()
         try {
-            foreach ($options in @('--window-title --no-control','--window-title --no-control -n','--no-control','--keyboard disabled','--video-source=camera')) {
+            foreach ($options in @('--window-title --no-control','--vd-name --no-control','--window-title --no-control -n','--no-control','--keyboard disabled','--video-source=camera')) {
                 $settings.extraArgs = $options
                 $scrcpyProcs = [Collections.ArrayList]::new()
                 [Native.Win]::TrackedInputProcess = 0
                 Start-Scrcpy @()
-                $expected = $options -ceq '--window-title --no-control'
+                $expected = $options -cin @('--window-title --no-control', '--vd-name --no-control')
                 Check ($scrcpyProcs.Count -eq 1 -and ([Native.Win]::TrackedInputProcess -eq 123) -eq $expected) "Wrong quick input registration for $options"
             }
         } finally { $script:textInputWatch.Dispose(); $script:textInputWatch = $null }

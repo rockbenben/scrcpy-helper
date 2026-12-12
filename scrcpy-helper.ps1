@@ -2449,6 +2449,8 @@ function Start-Scrcpy {
         } elseif ($arg -ceq '--window-title' -and $i + 1 -lt $clean.Count) {
             $i++
             $winTitle = $clean[$i]
+        } elseif ($arg -ceq '--vd-name' -and $i + 1 -lt $clean.Count) {
+            $i++
         } elseif ($arg.StartsWith('--video-source=', [StringComparison]::Ordinal)) {
             $isCamera = $arg -ceq '--video-source=camera'
         } elseif ($arg -ceq '--video-source' -and $i + 1 -lt $clean.Count) {
@@ -3895,18 +3897,20 @@ function Show-Settings {
     $tt.SetToolTip($cbHwDec, '平时选「自动」即可。遇到花屏、偏色或黑屏时，可换「软件解码」再试。')
     $cbDisplayId = New-Object System.Windows.Forms.ComboBox
     $cbDisplayId.DropDownStyle = 'DropDown'
-    $cbDisplayId.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
     $cbDisplayId.Location = New-Object System.Drawing.Point(110, 276)
     $cbDisplayId.Size = New-Object System.Drawing.Size(214, 26)
     [void]$cbDisplayId.Items.Add('默认（主屏幕）')
     $cbDisplayId.Text = if ($null -ne $settings.displayId -and "$($settings.displayId)" -ne '') { [string]$settings.displayId } else { '默认（主屏幕）' }
     $cbDisplayId.Add_DropDown({
+        $scale = if ($script:dpiScale) { $script:dpiScale } else { 1.0 }
         $maxW = $cbDisplayId.Width
+        $pad = [int](24 * $scale)
+        $limit = [Math]::Max($cbDisplayId.Width, [int](520 * $scale))
         foreach ($item in $cbDisplayId.Items) {
-            $w = [System.Windows.Forms.TextRenderer]::MeasureText([string]$item, $cbDisplayId.Font).Width + 24
+            $w = [System.Windows.Forms.TextRenderer]::MeasureText([string]$item, $cbDisplayId.Font).Width + $pad
             if ($w -gt $maxW) { $maxW = $w }
         }
-        $cbDisplayId.DropDownWidth = $maxW
+        $cbDisplayId.DropDownWidth = [Math]::Min($maxW, $limit)
     }.GetNewClosure())
     $btnQueryDisplays = New-SecondaryBtn '查询' 330 275 68 26
     $capDisplayId = New-Caption '不选=主屏幕；点「查询」可查看外接屏或虚拟屏' 110 307
@@ -3958,7 +3962,7 @@ function Show-Settings {
                 elseif ($curId -eq '') { $cbDisplayId.SelectedIndex = 0 }
                 else { $cbDisplayId.Text = $rawText }
             } finally { $cbDisplayId.EndUpdate() }
-            $capDisplayId.Text = "已读到 $($res.Displays.Count) 个屏幕，可在下拉框中选择"
+            $capDisplayId.Text = "已读到 $(@($res.Displays).Count) 个屏幕，可在下拉框中选择"
             if ($cbDisplayId.IsHandleCreated) { $cbDisplayId.DroppedDown = $true }
         } finally { $displayQueryState.Busy = $false }
     }.GetNewClosure())

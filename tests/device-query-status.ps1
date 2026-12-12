@@ -647,14 +647,14 @@ foreach ($case in $results) {
     $syncLiveSession = {}; $syncFindPhoneButton = {}; $layoutMainBody = {}
     $script:uiState = @{ SelectedSerial=''; PreferredSerials=@(); OnlineDevices=@() }
     $btnDevices = @{}; $lblFooterMeta = @{}; $lblCardMeta = @{}; $pnlGuide = @{}
-    $cAmber = [Drawing.Color]::Amber; $cAmberBg = [Drawing.Color]::LightYellow; $cAmberBorder = [Drawing.Color]::Gold
+    $cAmber = [Drawing.Color]::DarkOrange; $cAmberBg = [Drawing.Color]::LightYellow; $cAmberBorder = [Drawing.Color]::Gold
     foreach ($name in 'pnlDevTop','btnDevName','btnCastHero','btnWirelessHero') {
         $control = [pscustomobject]@{ Cursor=$null; CardData=@{}; Height=20 }
         $control | Add-Member ScriptMethod Invalidate {}
         Set-Variable -Name $name -Value $control
     }
     & $syncDeviceCard @{ Success=$true; Devices=@(); UnavailableStates=@('no permissions') }
-    Check ($script:uiState.DevTitle -ceq '无设备访问权限' -and $script:uiState.PillText -ceq '无权限' -and $pnlGuide.Visible) 'Main card did not show no permissions guidance'
+    Check ($script:uiState.DotColor -eq $cAmber -and $script:uiState.DevTitle -ceq '无设备访问权限' -and $script:uiState.PillText -ceq '无权限' -and $pnlGuide.Visible) 'Main card did not show no permissions guidance'
 }
 
 'PASS device query status regression on PowerShell ' + $PSVersionTable.PSVersion
