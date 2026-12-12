@@ -118,7 +118,7 @@ function New-Dialog($Title, $W, $H, $Owner) {
 
 try {
     # 0. Version constants, release link target, scrcpy version parsing and caching
-    Check ($appVersion -match '^[0-9]+\.[0-9]+\.[0-9]+$') "Unexpected appVersion format: '$appVersion'"
+    Check ($appVersion -ceq 'dev') "Unexpected source appVersion: '$appVersion' (expected 'dev')"
     Check ($releaseUrl -ceq 'https://github.com/rockbenben/scrcpy-helper/releases/latest') "Unexpected releaseUrl: '$releaseUrl'"
     $ghClick = $ast.Find({
         param($node)
@@ -130,8 +130,34 @@ try {
     Check ((Parse-ScrcpyVersion "scrcpy 5.1 <https://github.com/Genymobile/scrcpy>`r`nDependencies:") -ceq '5.1') 'Failed to parse standard scrcpy 5.1 version'
     Check ((Parse-ScrcpyVersion "WARN: something`n  scrcpy v3.3.1  `n") -ceq '3.3.1') 'Failed to parse 3-part scrcpy version after warning line'
     Check ((Parse-ScrcpyVersion '') -ceq '' -and (Parse-ScrcpyVersion 'adb 1.0.41') -ceq '') 'Unexpected version parsed from invalid output'
-    Check ((Format-VersionSummary '1.7.6' '5.1') -ceq '助手 v1.7.6 · scrcpy 5.1') 'Version summary with scrcpy was wrong'
-    Check ((Format-VersionSummary '1.7.6' '') -ceq '助手 v1.7.6') 'Version summary without scrcpy was wrong'
+    Check ((Format-VersionSummary 'dev' '5.1') -ceq '助手 开发版 · scrcpy 5.1') 'Dev version summary with scrcpy was wrong'
+    Check ((Format-VersionSummary 'dev' '') -ceq '助手 开发版') 'Dev version summary without scrcpy was wrong'
+    Check ((Format-VersionSummary '1.7.7' '5.1') -ceq '助手 v1.7.7 · scrcpy 5.1') 'Release version summary with scrcpy was wrong'
+    Check ((Format-VersionSummary '1.7.7' '') -ceq '助手 v1.7.7') 'Release version summary without scrcpy was wrong'
+
+    # Release workflow injection smoke test: regex matches source and keeps UTF-8 BOM + valid syntax
+    $stagedSmoke = Join-Path ([IO.Path]::GetTempPath()) ('scrcpy-inject-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    try {
+        Copy-Item -LiteralPath (Join-Path (Split-Path $PSScriptRoot) 'scrcpy-helper.ps1') -Destination $stagedSmoke -Force
+        $utf8Bom = [Text.UTF8Encoding]::new($true)
+        $srcText = [IO.File]::ReadAllText($stagedSmoke, $utf8Bom)
+        $verRx = [regex]'(?m)^\$appVersion\s*=\s*''dev''\r?$'
+        Check ($verRx.IsMatch($srcText)) 'Release injection regex did not match source scrcpy-helper.ps1'
+        $injectedText = $verRx.Replace($srcText, { param($m) $m.Value.Replace("'dev'", "'1.7.7'") }, 1)
+        [IO.File]::WriteAllText($stagedSmoke, $injectedText, $utf8Bom)
+        $smokeBytes = [IO.File]::ReadAllBytes($stagedSmoke)
+        Check ($smokeBytes.Length -ge 3 -and $smokeBytes[0] -eq 0xEF -and $smokeBytes[1] -eq 0xBB -and $smokeBytes[2] -eq 0xBF) 'Injected script lost UTF-8 BOM'
+        $smokeTok = $null; $smokeErr = $null
+        $smokeAst = [Management.Automation.Language.Parser]::ParseFile($stagedSmoke, [ref]$smokeTok, [ref]$smokeErr)
+        Check ($smokeErr.Count -eq 0) "Injected script failed parse: $($smokeErr[0].Message)"
+        $injectedVerAssign = $smokeAst.Find({ param($node)
+            $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+            $node.Left.VariablePath.UserPath -ceq 'appVersion'
+        }, $true)
+        Check ($null -ne $injectedVerAssign -and $injectedVerAssign.Right.Extent.Text -ceq "'1.7.7'") 'Injected script did not set $appVersion to 1.7.7'
+    } finally {
+        if (Test-Path -LiteralPath $stagedSmoke) { Remove-Item -LiteralPath $stagedSmoke -Force -ErrorAction SilentlyContinue }
+    }
 
     & {
         $probeState = @{ Calls = 0; Result = [pscustomobject]@{ Started=$true; TimedOut=$false; ExitCode=0; Stdout='scrcpy 5.1'; Stderr='' } }
@@ -216,10 +242,9 @@ try {
         }
         $btnReset = $bottomButtons | Where-Object { $_.Text -ceq '恢复默认' } | Select-Object -First 1
         $btnSave = $bottomButtons | Where-Object { $_.Text -ceq '保存' } | Select-Object -First 1
-        $lblVer = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Text -like "助手 v$appVersion*" } | Select-Object -First 1
-        Check ($null -ne $lblVer) 'Settings bottom version label missing'
-        $expectedVerText = if ($fixture.ScrcpyVersion) { "助手 v$appVersion · scrcpy $($fixture.ScrcpyVersion)" } else { "助手 v$appVersion" }
-        Check ($lblVer.Text -ceq $expectedVerText) "Unexpected settings version text: '$($lblVer.Text)' (expected '$expectedVerText')"
+        $expectedVerText = Format-VersionSummary $fixture.AppVersion $fixture.ScrcpyVersion
+        $lblVer = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Text -ceq $expectedVerText } | Select-Object -First 1
+        Check ($null -ne $lblVer) "Settings bottom version label missing or mismatched (expected '$expectedVerText')"
         Check ($lblVer.Left -gt $btnReset.Right -and $lblVer.Right -lt $btnSave.Left) 'Settings version label overlapped bottom buttons'
         Check ($lblVer.Bottom -le ($dlg.ClientSize.Height - 10)) 'Settings version label bottom margin too small'
 
@@ -302,12 +327,15 @@ try {
         }
     }
     foreach ($case in @(
-        @{ Supported = $true;  ScrcpyVer = '5.1' },
-        @{ Supported = $false; ScrcpyVer = '' }
+        @{ Supported = $true;  AppVer = 'dev';   ScrcpyVer = '5.1' },
+        @{ Supported = $false; AppVer = 'dev';   ScrcpyVer = '' },
+        @{ Supported = $true;  AppVer = '1.7.7'; ScrcpyVer = '5.1' }
     )) {
         $fixture.ResizableSupported = $case.Supported
+        $fixture.AppVersion = $case.AppVer
         $fixture.ScrcpyVersion = $case.ScrcpyVer
         & {
+            $appVersion = $case.AppVer
             function Get-ScrcpyVersion { return $fixture.ScrcpyVersion }
             try {
                 [void](Show-Settings $owner)

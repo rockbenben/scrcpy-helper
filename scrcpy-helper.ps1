@@ -6,7 +6,7 @@
 # 注意：.bat 里不要写 rem 注释——cmd 对 rem 行的解析很脆弱，多条 rem 会导致整个 .bat 不执行；说明放这里。
 
 Set-Location -LiteralPath $PSScriptRoot
-$appVersion = '1.7.6'
+$appVersion = 'dev'
 $releaseUrl = 'https://github.com/rockbenben/scrcpy-helper/releases/latest'
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -54,7 +54,7 @@ try {
         if ($e.Exception -is [System.Management.Automation.PipelineStoppedException]) { return }
         $logPath = Join-Path $PSScriptRoot '投屏助手-错误日志.txt'
         if ((Test-Path -LiteralPath $logPath) -and ((Get-Item -LiteralPath $logPath).Length -gt 262144)) { Remove-Item -LiteralPath $logPath -Force }   # 日志封顶 256KB，超了重头记
-        $verTag = if ($appVersion) { " [v$appVersion]" } else { '' }
+        $verTag = if (-not $appVersion) { '' } elseif ($appVersion -ceq 'dev') { ' [dev]' } else { " [v$appVersion]" }
         Add-Content -LiteralPath $logPath -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')]$verTag $($e.Exception)`r`n" -Encoding UTF8
     } catch {}
 })
@@ -1931,7 +1931,7 @@ function Save-Settings {
     } catch {
         $detail = $_.Exception.Message
         try {
-            $verTag = if ($appVersion) { " [v$appVersion]" } else { '' }
+            $verTag = if (-not $appVersion) { '' } elseif ($appVersion -ceq 'dev') { ' [dev]' } else { " [v$appVersion]" }
             Add-Content -LiteralPath (Join-Path $PSScriptRoot '投屏助手-错误日志.txt') -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')]$verTag 保存设置失败：$detail" -Encoding UTF8
         } catch {}
         [System.Windows.Forms.MessageBox]::Show("保存设置失败，本次修改仅在当前运行中生效。请确认软件目录可写。`n`n$detail", '保存设置失败') | Out-Null
@@ -2001,8 +2001,9 @@ function Get-ScrcpyVersion {
 }
 function Format-VersionSummary {
     param([string]$AppVer = $appVersion, [string]$ScrcpyVer = '')
-    if ($AppVer -and $ScrcpyVer) { return "助手 v$AppVer · scrcpy $ScrcpyVer" }
-    if ($AppVer) { return "助手 v$AppVer" }
+    $appLabel = if (-not $AppVer) { '' } elseif ($AppVer -ceq 'dev') { '开发版' } else { "v$AppVer" }
+    if ($appLabel -and $ScrcpyVer) { return "助手 $appLabel · scrcpy $ScrcpyVer" }
+    if ($appLabel) { return "助手 $appLabel" }
     return ''
 }
 
@@ -4797,7 +4798,7 @@ function Add-ErrorLog {
     try {
         $logPath = Join-Path $PSScriptRoot '投屏助手-错误日志.txt'
         if ((Test-Path -LiteralPath $logPath) -and ((Get-Item -LiteralPath $logPath).Length -gt 262144)) { Remove-Item -LiteralPath $logPath -Force }   # 与未处理异常共用一份，封顶 256KB
-        $verTag = if ($appVersion) { " [v$appVersion]" } else { '' }
+        $verTag = if (-not $appVersion) { '' } elseif ($appVersion -ceq 'dev') { ' [dev]' } else { " [v$appVersion]" }
         Add-Content -LiteralPath $logPath -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')]$verTag $Tag`r`n$Text`r`n" -Encoding UTF8 -ErrorAction Stop
         return $logPath
     } catch { return '' }
@@ -8161,7 +8162,8 @@ try {
     }
     $script:hintKeepAfterFlow = $false
 
-    $tt.SetToolTip($btnGh, "助手 v$appVersion · 打开 GitHub 发布页查看最新版本")
+    $ghVer = Format-VersionSummary $appVersion
+    $tt.SetToolTip($btnGh, $(if ($ghVer) { "$ghVer · 打开 GitHub 发布页查看最新版本" } else { '打开 GitHub 发布页查看最新版本' }))
     $tt.SetToolTip($btnCastHero, '直接投屏当前选中的手机。')
     $tt.SetToolTip($btnWirelessHero, '有线设备可一键切到无线；未连接时支持配对码或输入 IP 连接。')
     $tt.SetToolTip($btnCamera, '在电脑窗口显示手机摄像头画面（Android 12+）。用于视频会议时，在 OBS 添加「窗口捕获」，选中预览窗口，启动虚拟摄像头，再到会议软件选择 OBS Virtual Camera。')

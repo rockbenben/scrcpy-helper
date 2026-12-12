@@ -52,8 +52,8 @@ pwsh -NoProfile -File tests/run-file-manager-regression.ps1
 
 ### 发布与补发
 
-1. 在目标提交准备发版说明 `.github/release-notes/<标签>.md`，并将 `scrcpy-helper.ps1` 顶部的 `$appVersion` 更新为不带 `v` 的版本号。没有手写说明时，工作流会根据提交记录生成正文。
-2. 发版标签必须使用 `v主版本.次版本.修订号` 格式，例如 `v1.6.3`。推送标签会触发 [Release 工作流](.github/workflows/release.yml)。工作流解析标签提交，校验 `$appVersion` 与标签一致，在同一提交上预检和打包，按上游 SHA-256 校验官方包，再核对转发文件与条目数量。
+1. 在目标提交准备发版说明 `.github/release-notes/<标签>.md`。没有手写说明时，工作流会根据提交记录生成正文。
+2. 发版标签必须使用 `v主版本.次版本.修订号` 格式，例如 `v1.6.3`。推送标签会触发 [Release 工作流](.github/workflows/release.yml)。工作流解析标签提交，在同一提交上预检，打包时将标签版本号注入 `scrcpy-helper.ps1` 副本（源码保持 `'dev'`，发版无需改脚本），按上游 SHA-256 校验官方包，再核对转发文件与条目数量。
 3. 确认 Release 包含 `scrcpy-helper-<版本>-windows.zip` 和 `SHA256SUMS.txt`，ZIP 有 GitHub 构建来源证明。推送版本标签会将该版本设为最新版，工作流会校验 `releases/latest` 的指向。
 4. 补发已有标签时，在 Actions 手动运行 `Release` 并填写符合上述格式的标签。只有需要将它设为最新版时才勾选 `promote_latest`。
 

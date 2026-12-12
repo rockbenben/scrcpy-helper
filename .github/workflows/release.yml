@@ -44,26 +44,14 @@ jobs:
         env:
           TARGET_TAG: ${{ inputs.tag || github.ref_name }}
           PROMOTE_LATEST: ${{ github.event_name == 'push' || inputs.promote_latest }}
-          EVENT_NAME: ${{ github.event_name }}
         shell: pwsh
         run: |
           $tag = $env:TARGET_TAG
           if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw '标签必须为 v主版本.次版本.修订号，例如 v1.6.2' }
           $sha = git rev-parse --verify "refs/tags/${tag}^{commit}"
           if ($LASTEXITCODE -ne 0) { throw "找不到标签 $tag 对应的提交" }
-          $version = $tag.Substring(1)
-          $scriptSrc = (git show "${sha}:scrcpy-helper.ps1") -join "`n"
-          if ($LASTEXITCODE -ne 0) { throw "无法读取 $tag 提交里的 scrcpy-helper.ps1" }
-          $verMatch = [regex]::Match($scriptSrc, '(?m)^\$appVersion\s*=\s*''([^'']+)''')
-          if ($verMatch.Success) {
-            if ($verMatch.Groups[1].Value -cne $version) {
-              throw "scrcpy-helper.ps1 中的 `$appVersion ($($verMatch.Groups[1].Value)) 与发布标签 $tag 不一致"
-            }
-          } elseif ($env:EVENT_NAME -eq 'push') {
-            throw "scrcpy-helper.ps1 缺少 `$appVersion 定义，无法核对发布标签 $tag"
-          }
           "tag=$tag" >> $env:GITHUB_OUTPUT
-          "version=$version" >> $env:GITHUB_OUTPUT
+          "version=$($tag.Substring(1))" >> $env:GITHUB_OUTPUT
           "sha=$sha" >> $env:GITHUB_OUTPUT
           "latest=$($env:PROMOTE_LATEST.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
 
@@ -88,6 +76,7 @@ jobs:
       RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
       RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
       PROMOTE_LATEST: ${{ needs.resolve.outputs.latest }}
+      EVENT_NAME: ${{ github.event_name }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -131,6 +120,25 @@ jobs:
           foreach ($n in @('scrcpy-helper.ps1','投屏助手-双击运行.bat','使用说明.txt')) {
             if (Test-Path (Join-Path $root $n)) { throw "官方包里已有同名文件 $n" }
             Copy-Item $n (Join-Path $root $n)
+          }
+          # 将发布标签版本号注入打包副本（源码保持 dev，发版无需改脚本）。
+          $stagedPs1 = Join-Path $root 'scrcpy-helper.ps1'
+          $utf8Bom = [System.Text.UTF8Encoding]::new($true)
+          $ps1Text = [System.IO.File]::ReadAllText($stagedPs1, $utf8Bom)
+          $verRx = [regex]'(?m)^\$appVersion\s*=\s*''dev''\r?$'
+          if ($verRx.IsMatch($ps1Text)) {
+            $ps1Text = $verRx.Replace($ps1Text, { param($m) $m.Value.Replace("'dev'", "'$($env:RELEASE_VERSION)'") }, 1)
+            [System.IO.File]::WriteAllText($stagedPs1, $ps1Text, $utf8Bom)
+            $checkBytes = [System.IO.File]::ReadAllBytes($stagedPs1)
+            if (-not ($checkBytes.Length -ge 3 -and $checkBytes[0] -eq 0xEF -and $checkBytes[1] -eq 0xBB -and $checkBytes[2] -eq 0xBF)) {
+              throw '注入版本号后 scrcpy-helper.ps1 丢失 UTF-8 BOM'
+            }
+            $tok = $null; $parseErr = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($stagedPs1, [ref]$tok, [ref]$parseErr) | Out-Null
+            if ($parseErr -and $parseErr.Count) { throw "注入版本号后解析失败：$($parseErr[0].Message)" }
+            "✓ 已向打包副本注入版本号 $($env:RELEASE_VERSION)"
+          } elseif ($env:EVENT_NAME -eq 'push') {
+            throw "scrcpy-helper.ps1 缺少 `$appVersion = 'dev' 占位定义，无法注入版本号 $($env:RELEASE_VERSION)"
           }
           # 转发文件必须逐字节没动：THIRD-PARTY-NOTICES 承诺「逐字节原样转发」，
           # Apache-2.0 第 4(b) 条也要求改动必须显著标注——这里干脆一个字节都不改。
