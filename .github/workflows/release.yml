@@ -44,14 +44,26 @@ jobs:
         env:
           TARGET_TAG: ${{ inputs.tag || github.ref_name }}
           PROMOTE_LATEST: ${{ github.event_name == 'push' || inputs.promote_latest }}
+          EVENT_NAME: ${{ github.event_name }}
         shell: pwsh
         run: |
           $tag = $env:TARGET_TAG
           if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw '标签必须为 v主版本.次版本.修订号，例如 v1.6.2' }
           $sha = git rev-parse --verify "refs/tags/${tag}^{commit}"
           if ($LASTEXITCODE -ne 0) { throw "找不到标签 $tag 对应的提交" }
+          $version = $tag.Substring(1)
+          $scriptSrc = (git show "${sha}:scrcpy-helper.ps1") -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "无法读取 $tag 提交里的 scrcpy-helper.ps1" }
+          $verMatch = [regex]::Match($scriptSrc, '(?m)^\$appVersion\s*=\s*''([^'']+)''')
+          if ($verMatch.Success) {
+            if ($verMatch.Groups[1].Value -cne $version) {
+              throw "scrcpy-helper.ps1 中的 `$appVersion ($($verMatch.Groups[1].Value)) 与发布标签 $tag 不一致"
+            }
+          } elseif ($env:EVENT_NAME -eq 'push') {
+            throw "scrcpy-helper.ps1 缺少 `$appVersion 定义，无法核对发布标签 $tag"
+          }
           "tag=$tag" >> $env:GITHUB_OUTPUT
-          "version=$($tag.Substring(1))" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
           "sha=$sha" >> $env:GITHUB_OUTPUT
           "latest=$($env:PROMOTE_LATEST.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
 

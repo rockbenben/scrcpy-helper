@@ -6,6 +6,8 @@
 # 注意：.bat 里不要写 rem 注释——cmd 对 rem 行的解析很脆弱，多条 rem 会导致整个 .bat 不执行；说明放这里。
 
 Set-Location -LiteralPath $PSScriptRoot
+$appVersion = '1.7.6'
+$releaseUrl = 'https://github.com/rockbenben/scrcpy-helper/releases/latest'
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -52,7 +54,8 @@ try {
         if ($e.Exception -is [System.Management.Automation.PipelineStoppedException]) { return }
         $logPath = Join-Path $PSScriptRoot '投屏助手-错误日志.txt'
         if ((Test-Path -LiteralPath $logPath) -and ((Get-Item -LiteralPath $logPath).Length -gt 262144)) { Remove-Item -LiteralPath $logPath -Force }   # 日志封顶 256KB，超了重头记
-        Add-Content -LiteralPath $logPath -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $($e.Exception)`r`n" -Encoding UTF8
+        $verTag = if ($appVersion) { " [v$appVersion]" } else { '' }
+        Add-Content -LiteralPath $logPath -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')]$verTag $($e.Exception)`r`n" -Encoding UTF8
     } catch {}
 })
 
@@ -1928,7 +1931,8 @@ function Save-Settings {
     } catch {
         $detail = $_.Exception.Message
         try {
-            Add-Content -LiteralPath (Join-Path $PSScriptRoot '投屏助手-错误日志.txt') -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] 保存设置失败：$detail" -Encoding UTF8
+            $verTag = if ($appVersion) { " [v$appVersion]" } else { '' }
+            Add-Content -LiteralPath (Join-Path $PSScriptRoot '投屏助手-错误日志.txt') -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')]$verTag 保存设置失败：$detail" -Encoding UTF8
         } catch {}
         [System.Windows.Forms.MessageBox]::Show("保存设置失败，本次修改仅在当前运行中生效。请确认软件目录可写。`n`n$detail", '保存设置失败') | Out-Null
     }
@@ -1959,6 +1963,47 @@ function Resolve-Tools {
         $script:adb = if (Test-Path -LiteralPath $sibling) { $sibling } else { Join-Path $PSScriptRoot 'adb.exe' }
     }
     if (Test-Path -LiteralPath $script:adb) { $env:ADB = $script:adb }
+}
+
+$script:scrcpyVersionCache = @{ Path = ''; Stamp = ''; Version = '' }
+function Parse-ScrcpyVersion {
+    param([string]$Output)
+    if (-not $Output) { return '' }
+    foreach ($line in @($Output -split "`r?`n")) {
+        if ($line.Trim() -match '^scrcpy\s+v?([0-9][0-9A-Za-z._-]*)') {
+            return $Matches[1]
+        }
+    }
+    return ''
+}
+function Get-ScrcpyVersion {
+    param([string]$Path = $script:exe)
+    if (-not ($script:scrcpyVersionCache -is [hashtable])) {
+        $script:scrcpyVersionCache = @{ Path = ''; Stamp = ''; Version = '' }
+    }
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    $item = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    if (-not $item) { return '' }
+    $stamp = "$($item.LastWriteTimeUtc.Ticks):$($item.Length)"
+    if ($script:scrcpyVersionCache.Path -ceq $Path -and $script:scrcpyVersionCache.Stamp -ceq $stamp -and $script:scrcpyVersionCache.Version) {
+        return $script:scrcpyVersionCache.Version
+    }
+    $r = Invoke-ShortCommand -FilePath $Path -ArgumentList @('--version') -TimeoutMs 2500
+    if (-not $r -or -not $r.Started -or $r.TimedOut -or $r.ExitCode -ne 0) { return '' }
+    $text = if ($r.Stdout) { $r.Stdout } else { $r.Stderr }
+    $ver = Parse-ScrcpyVersion $text
+    if ($ver) {
+        $script:scrcpyVersionCache.Path = $Path
+        $script:scrcpyVersionCache.Stamp = $stamp
+        $script:scrcpyVersionCache.Version = $ver
+    }
+    return $ver
+}
+function Format-VersionSummary {
+    param([string]$AppVer = $appVersion, [string]$ScrcpyVer = '')
+    if ($AppVer -and $ScrcpyVer) { return "助手 v$AppVer · scrcpy $ScrcpyVer" }
+    if ($AppVer) { return "助手 v$AppVer" }
+    return ''
 }
 
 Load-Settings
@@ -4292,7 +4337,19 @@ function Show-Settings {
             [System.Windows.Forms.MessageBox]::Show('已恢复默认设置。', '设置') | Out-Null
         }
     })
-    $dlg.Controls.AddRange(@($btnReset, $btnSave, $btnCancel))
+    $scrcpyVer = Get-ScrcpyVersion
+    $verSummary = Format-VersionSummary $appVersion $scrcpyVer
+    $lblVer = New-Caption $verSummary 142 387
+    $lblVer.AutoSize = $false
+    $lblVer.Size = New-Object System.Drawing.Size(200, 20)
+    $lblVer.TextAlign = 'MiddleLeft'
+    $lblVer.AutoEllipsis = $true
+    $lblVer.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $lblVer.Add_MouseEnter({ $args[0].ForeColor = $cText2 })
+    $lblVer.Add_MouseLeave({ $args[0].ForeColor = $cMuted })
+    $lblVer.Add_Click({ try { Start-Process $releaseUrl } catch {} })
+    $tt.SetToolTip($lblVer, "$verSummary`n点击打开 GitHub 发布页查看最新版本")
+    $dlg.Controls.AddRange(@($btnReset, $lblVer, $btnSave, $btnCancel))
     $dlg.AcceptButton = $btnSave
     $dlg.CancelButton = $btnCancel   # Esc=取消（不保存）
     try { [void]$dlg.ShowDialog($owner) } finally { $tt.Dispose() }
@@ -4740,7 +4797,8 @@ function Add-ErrorLog {
     try {
         $logPath = Join-Path $PSScriptRoot '投屏助手-错误日志.txt'
         if ((Test-Path -LiteralPath $logPath) -and ((Get-Item -LiteralPath $logPath).Length -gt 262144)) { Remove-Item -LiteralPath $logPath -Force }   # 与未处理异常共用一份，封顶 256KB
-        Add-Content -LiteralPath $logPath -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Tag`r`n$Text`r`n" -Encoding UTF8 -ErrorAction Stop
+        $verTag = if ($appVersion) { " [v$appVersion]" } else { '' }
+        Add-Content -LiteralPath $logPath -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')]$verTag $Tag`r`n$Text`r`n" -Encoding UTF8 -ErrorAction Stop
         return $logPath
     } catch { return '' }
 }
@@ -8043,7 +8101,7 @@ try {
     $btnGh.SizeMode = 'Zoom'; $btnGh.BackColor = $cFooterBg
     $btnGh.Cursor = [System.Windows.Forms.Cursors]::Hand
     try { $btnGh.Image = [System.Drawing.Image]::FromStream((New-Object System.IO.MemoryStream(,[Convert]::FromBase64String($ghB64)))) } catch {}
-    $btnGh.Add_Click({ try { Start-Process 'https://github.com/rockbenben/scrcpy-helper' } catch {} })
+    $btnGh.Add_Click({ try { Start-Process $releaseUrl } catch {} })
     $pnlFooter.Controls.AddRange(@($footerLine, $lblHint, $lblFooterMeta, $footerSep, $btnGh))
     $form.Controls.Add($pnlFooter)
 
@@ -8103,7 +8161,7 @@ try {
     }
     $script:hintKeepAfterFlow = $false
 
-    $tt.SetToolTip($btnGh, '在 GitHub 查看源码 / 反馈问题')
+    $tt.SetToolTip($btnGh, "助手 v$appVersion · 打开 GitHub 发布页查看最新版本")
     $tt.SetToolTip($btnCastHero, '直接投屏当前选中的手机。')
     $tt.SetToolTip($btnWirelessHero, '有线设备可一键切到无线；未连接时支持配对码或输入 IP 连接。')
     $tt.SetToolTip($btnCamera, '在电脑窗口显示手机摄像头画面（Android 12+）。用于视频会议时，在 OBS 添加「窗口捕获」，选中预览窗口，启动虚拟摄像头，再到会议软件选择 OBS Virtual Camera。')

@@ -10,7 +10,7 @@ foreach ($varName in @(
     'cPaper','cFooterBg','cInk','cInkDark','cText2','cMuted','cRed','cRedDark','cRedBg','cRedStripBg','cRedBorder',
     'cLine','cLineStrong','cLineHover','cGreen','cGreenBg','cGreenBorder','cAmber','cAmberBg','cAmberBorder',
     'cSoft','cSoftHover','cTagBg','cWhite','cHover','cBusyInk','cBusyInkText','cBusySecBg','cBusySecText','cBusySecLine','cBusyLink',
-    'defaults'
+    'defaults','appVersion','releaseUrl'
 )) {
     $assign = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.AssignmentStatementAst] -and
@@ -24,7 +24,8 @@ foreach ($name in @(
     'Enable-DoubleBuffer','New-RoundedPath','Draw-Glyph','Set-CardStyle','New-Lbl','New-ErrCaption','New-Caption',
     'New-Combo','New-Nud','New-Txt','New-Chk','Add-RoundedButtonPaint','New-PrimaryBtn','New-SecondaryBtn','New-LinkBtn',
     'New-SegSwitch','New-EscCancel','Get-AppFavorites','Show-Shortcuts','Show-Settings','Show-NewDisplay','Show-ScrcpyTextInput','Get-BorderlessWindowHelp',
-    'Show-CustomDisplaySize','Convert-SettingsValue','Resolve-DisplayIdInput','Parse-DisplayList','Start-Scrcpy','Split-WindowsArguments','Fm-WinArg'
+    'Show-CustomDisplaySize','Convert-SettingsValue','Resolve-DisplayIdInput','Parse-DisplayList','Start-Scrcpy','Split-WindowsArguments','Fm-WinArg',
+    'Parse-ScrcpyVersion','Get-ScrcpyVersion','Format-VersionSummary'
 )) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
@@ -116,6 +117,45 @@ function New-Dialog($Title, $W, $H, $Owner) {
 }
 
 try {
+    # 0. Version constants, release link target, scrcpy version parsing and caching
+    Check ($appVersion -match '^[0-9]+\.[0-9]+\.[0-9]+$') "Unexpected appVersion format: '$appVersion'"
+    Check ($releaseUrl -ceq 'https://github.com/rockbenben/scrcpy-helper/releases/latest') "Unexpected releaseUrl: '$releaseUrl'"
+    $ghClick = $ast.Find({
+        param($node)
+        $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+        $node.Expression.Extent.Text -eq '$btnGh' -and $node.Member.Value -eq 'Add_Click'
+    }, $true)
+    Check ($null -ne $ghClick -and $ghClick.Arguments[0].Extent.Text -like '*Start-Process $releaseUrl*') 'Main window GitHub icon did not target $releaseUrl'
+
+    Check ((Parse-ScrcpyVersion "scrcpy 5.1 <https://github.com/Genymobile/scrcpy>`r`nDependencies:") -ceq '5.1') 'Failed to parse standard scrcpy 5.1 version'
+    Check ((Parse-ScrcpyVersion "WARN: something`n  scrcpy v3.3.1  `n") -ceq '3.3.1') 'Failed to parse 3-part scrcpy version after warning line'
+    Check ((Parse-ScrcpyVersion '') -ceq '' -and (Parse-ScrcpyVersion 'adb 1.0.41') -ceq '') 'Unexpected version parsed from invalid output'
+    Check ((Format-VersionSummary '1.7.6' '5.1') -ceq '助手 v1.7.6 · scrcpy 5.1') 'Version summary with scrcpy was wrong'
+    Check ((Format-VersionSummary '1.7.6' '') -ceq '助手 v1.7.6') 'Version summary without scrcpy was wrong'
+
+    & {
+        $probeState = @{ Calls = 0; Result = [pscustomobject]@{ Started=$true; TimedOut=$false; ExitCode=0; Stdout='scrcpy 5.1'; Stderr='' } }
+        function Invoke-ShortCommand { param($FilePath, $ArgumentList, $TimeoutMs) $probeState.Calls++; return $probeState.Result }
+        $tmpExe = Join-Path ([IO.Path]::GetTempPath()) ('scrcpy-ver-' + [guid]::NewGuid().ToString('N') + '.exe')
+        $script:scrcpyVersionCache = @{ Path = ''; Stamp = ''; Version = '' }
+        try {
+            [IO.File]::WriteAllText($tmpExe, 'stub-1')
+            Check ((Get-ScrcpyVersion $tmpExe) -ceq '5.1' -and $probeState.Calls -eq 1) 'Get-ScrcpyVersion did not parse initial version'
+            Check ((Get-ScrcpyVersion $tmpExe) -ceq '5.1' -and $probeState.Calls -eq 1) 'Get-ScrcpyVersion did not reuse cached version'
+            [IO.File]::WriteAllText($tmpExe, 'stub-2-modified')
+            $probeState.Result = [pscustomobject]@{ Started=$true; TimedOut=$false; ExitCode=0; Stdout='scrcpy 5.2'; Stderr='' }
+            Check ((Get-ScrcpyVersion $tmpExe) -ceq '5.2' -and $probeState.Calls -eq 2) 'Get-ScrcpyVersion did not invalidate cache when file changed'
+            [IO.File]::WriteAllText($tmpExe, 'stub-3-fail')
+            $probeState.Result = [pscustomobject]@{ Started=$true; TimedOut=$false; ExitCode=1; Stdout=''; Stderr='boom' }
+            Check ((Get-ScrcpyVersion $tmpExe) -ceq '' -and $probeState.Calls -eq 3) 'Failed Get-ScrcpyVersion did not return empty string'
+            $probeState.Result = [pscustomobject]@{ Started=$true; TimedOut=$false; ExitCode=0; Stdout='scrcpy 5.3'; Stderr='' }
+            Check ((Get-ScrcpyVersion $tmpExe) -ceq '5.3' -and $probeState.Calls -eq 4) 'Failed Get-ScrcpyVersion poisoned cache'
+        } finally {
+            $script:scrcpyVersionCache = @{ Path = ''; Stamp = ''; Version = '' }
+            if (Test-Path -LiteralPath $tmpExe) { Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
     # 1. Show-Shortcuts: left Alt+Q consistency and row label/keycap clearance
     $fixture.OnShowDialog = {
         param($dlg)
@@ -174,6 +214,14 @@ try {
         foreach ($btn in $bottomButtons) {
             Check ($btn.Bottom -le ($dlg.ClientSize.Height - 10)) "Settings button '$($btn.Text)' bottom margin too small"
         }
+        $btnReset = $bottomButtons | Where-Object { $_.Text -ceq '恢复默认' } | Select-Object -First 1
+        $btnSave = $bottomButtons | Where-Object { $_.Text -ceq '保存' } | Select-Object -First 1
+        $lblVer = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Text -like "助手 v$appVersion*" } | Select-Object -First 1
+        Check ($null -ne $lblVer) 'Settings bottom version label missing'
+        $expectedVerText = if ($fixture.ScrcpyVersion) { "助手 v$appVersion · scrcpy $($fixture.ScrcpyVersion)" } else { "助手 v$appVersion" }
+        Check ($lblVer.Text -ceq $expectedVerText) "Unexpected settings version text: '$($lblVer.Text)' (expected '$expectedVerText')"
+        Check ($lblVer.Left -gt $btnReset.Right -and $lblVer.Right -lt $btnSave.Left) 'Settings version label overlapped bottom buttons'
+        Check ($lblVer.Bottom -le ($dlg.ClientSize.Height - 10)) 'Settings version label bottom margin too small'
 
         $nav = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.ListBox] } | Select-Object -First 1
         $panels = @($dlg.Controls | Where-Object { $_ -is [Windows.Forms.Panel] -and $_.Width -gt 400 })
@@ -253,12 +301,19 @@ try {
             Check $c.Enabled "Control '$($c.Text)' did not re-enable after applying default preset"
         }
     }
-    foreach ($supported in @($true, $false)) {
-        $fixture.ResizableSupported = $supported
-        try {
-            [void](Show-Settings $owner)
-        } finally {
-            Dispose-ControlTree $fixture.Dialog
+    foreach ($case in @(
+        @{ Supported = $true;  ScrcpyVer = '5.1' },
+        @{ Supported = $false; ScrcpyVer = '' }
+    )) {
+        $fixture.ResizableSupported = $case.Supported
+        $fixture.ScrcpyVersion = $case.ScrcpyVer
+        & {
+            function Get-ScrcpyVersion { return $fixture.ScrcpyVersion }
+            try {
+                [void](Show-Settings $owner)
+            } finally {
+                Dispose-ControlTree $fixture.Dialog
+            }
         }
     }
 
