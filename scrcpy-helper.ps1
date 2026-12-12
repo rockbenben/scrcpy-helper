@@ -3957,7 +3957,7 @@ function Show-Settings {
             if ($w -gt $maxW) { $maxW = $w }
         }
         $cbDisplayId.DropDownWidth = [Math]::Min($maxW, $limit)
-    }.GetNewClosure())
+    })
     $btnQueryDisplays = New-SecondaryBtn '查询' 330 275 68 26
     $capDisplayId = New-Caption '不选=主屏幕；点「查询」可查看外接屏或虚拟屏' 110 307
     $capDisplayId.MaximumSize = New-Object System.Drawing.Size(294, 0)
@@ -4011,7 +4011,7 @@ function Show-Settings {
             $capDisplayId.Text = "已读到 $(@($res.Displays).Count) 个屏幕，可在下拉框中选择"
             if ($cbDisplayId.IsHandleCreated) { $cbDisplayId.DroppedDown = $true }
         } finally { $displayQueryState.Busy = $false }
-    }.GetNewClosure())
+    })
     $tt.SetToolTip($nudFps, '每秒最多更新多少次画面。0=不限制。正看静止画面时，实际更新次数会更少。')
     $tt.SetToolTip($nudBit, '数字越高，画面通常越清楚，也更占网速。0=用默认（8 Mbps）。无线投屏卡顿时可试 4 Mbps。')
     $tt.SetToolTip($cbVCodec, '平时用默认的 H.264。改过后如果投屏打不开或变卡，可以先换回默认。')

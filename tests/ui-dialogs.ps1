@@ -396,6 +396,14 @@ try {
         $onDropDown = $cbDisp.GetType().GetMethod('OnDropDown', [Reflection.BindingFlags]'Instance,NonPublic')
         [void]$onDropDown.Invoke($cbDisp, @([EventArgs]::Empty))
         Check ($cbDisp.DropDownWidth -gt $cbDisp.Width -and $cbDisp.DropDownWidth -le 520) "Display DropDownWidth ($($cbDisp.DropDownWidth)) was not clamped cleanly"
+        $prevDpiScale = $script:dpiScale
+        $script:dpiScale = 1.5
+        try {
+            [void]$onDropDown.Invoke($cbDisp, @([EventArgs]::Empty))
+            Check ($cbDisp.DropDownWidth -gt 520 -and $cbDisp.DropDownWidth -le 780) "Display DropDownWidth ($($cbDisp.DropDownWidth)) did not scale with dpiScale=1.5"
+        } finally {
+            $script:dpiScale = $prevDpiScale
+        }
         $cbDisp.SelectedIndex = 2
         $txtVd.Text = '  WorkDisplay  '
         $btnSave.PerformClick()
