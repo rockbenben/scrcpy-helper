@@ -178,6 +178,11 @@ foreach ($case in @('enable-tcpip', 'existing-port', 'no-wifi', 'cancel', 'unaut
     Assert-Equal $btnStop.Enabled $true 'Stop was disabled on the wireless row'
     Assert-Equal $btnCast.Enabled $false 'Wireless row permitted duplicate mirroring'
 
+    $scrcpyProcs[0].MirrorWindow.Closed = $true
+    & $refresh
+    $row = $lv.Items | Where-Object { $_.Tag.Serial -ceq $fixture.Address }
+    Assert-Equal $row.SubItems[2].Text '无线 · Android 13' 'Lingering mirror was labelled as a background recording'
+    $lv.SelectedItems = @($row)
     & $stopSelected
     Assert-Equal $targetProcess.Closed 1 'Stop did not close the migrated mirroring window'
     Assert-Equal $targetProcess.Disposed $true 'Stopped process was not released'
@@ -197,6 +202,41 @@ foreach ($case in @('enable-tcpip', 'existing-port', 'no-wifi', 'cancel', 'unaut
     Assert-Equal $fixture.Launches.Count ($before + 1) 'Cast all did not open exactly one missing mirror'
     Assert-Equal $scrcpyProcs[-1].Serial $fixture.Address 'Cast all chose the wrong device during background recording'
     Assert-Equal $btnAll.Enabled $false 'Cast all permitted another copy of the new mirror'
+}
+
+& {
+    function Add-ErrorLog {}
+    function Find-ScrcpyWindow([int]$ProcId,[switch]$MatchSdlClass) {
+        if ($ProcId -ne 42 -or -not $MatchSdlClass) { throw 'Wrong window lookup' }
+        return $handle
+    }
+    function Stop-ScrcpyGraceful { return @{ Exited=$false; SignalSent=$true } }
+    function Show-ResultDialog($Owner,$Title,$Heading,$Body) { $fixture.Dialog=$Body; return 'cancel' }
+    foreach ($case in 'closed','visible','starting','unseen','recording','camera','failed') {
+        $fixture.Dialog = ''
+        $handle = if ($case -eq 'visible') { [IntPtr]123 } else { [IntPtr]::Zero }
+        $proc = [pscustomobject]@{ Id=42; HasExited=$false; Disposed=$false }
+        $proc | Add-Member ScriptMethod CloseMainWindow { return $false }
+        $proc | Add-Member ScriptMethod WaitForExit { throw 'Still running' }
+        $proc | Add-Member ScriptMethod Kill {
+            if ($case -eq 'failed') { throw 'Access denied' }
+            $this.HasExited=$true
+        }
+        $proc | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
+        $item = [pscustomobject]@{ Proc=$proc; Serial=$otherAddress; Rec=($case -eq 'recording')
+            Starting=($case -eq 'starting'); MirrorWindow=@{ Seen=$true; Closed=$true } }
+        if ($case -eq 'camera') { $item.MirrorWindow=$null }
+        if ($case -eq 'unseen') { $item.MirrorWindow.Seen=$false }
+        $scrcpyProcs = [Collections.ArrayList]@($item)
+        $result = Stop-DevicesUi $dlg -All -ForExit
+        if ($case -eq 'closed') {
+            Assert-Equal $fixture.Dialog '' 'Closed mirror unexpectedly prompted during shutdown'
+            Assert-Equal ($result.Success -and $proc.Disposed -and $proc.HasExited) $true 'Left a stale process behind'
+        } else {
+            Assert-Equal ($result.Cancelled -and -not $proc.HasExited) $true "Unsafe stop for $case"
+            Assert-Equal ($fixture.Dialog -match '视频文件') ($case -eq 'recording') "Wrong recording warning for $case"
+        }
+    }
 }
 
 'PASS USB-to-wireless mirroring regression on PowerShell ' + $PSVersionTable.PSVersion

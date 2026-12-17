@@ -1480,13 +1480,8 @@ function Invoke-StopItems {
         if ($Control.Cancelled) { break }
         $outcome='Exited'; $errorText=''; $sent=[bool]$item.StopSignalSent
         if (-not (Test-ProcessExited $item.Proc)) {
-            if ($Force) {
-                try {
-                    $item.Proc.Kill()
-                    $item.Forced=$true
-                    $outcome=if (Wait-ScrcpyExit $item.Proc 1000 $Control) { 'Killed' } else { 'TimedOut' }
-                } catch { $outcome='Failed'; $errorText=$_.Exception.Message }
-            } else {
+            $terminate = $Force.IsPresent
+            if (-not $terminate) {
                 $left=[Math]::Max(0,[Math]::Min($WaitMs,15000-[int]$clock.ElapsedMilliseconds))
                 if ($item.Rec) {
                     $closed = $false
@@ -1507,7 +1502,20 @@ function Invoke-StopItems {
                 } else {
                     try { [void]$item.Proc.CloseMainWindow() } catch { $errorText=$_.Exception.Message }
                     $outcome=if (Wait-ScrcpyExit $item.Proc ([Math]::Min(1000,$left)) $Control) { 'Stopped' } else { 'TimedOut' }
+                    # 断网后即使手机重新上线，旧进程也可能卡住。只清理已见过窗口的普通投屏，按原 PID 复核。
+                    if ($outcome -eq 'TimedOut' -and $item.MirrorWindow.Seen -and -not $item.Starting -and -not $Control.Cancelled) {
+                        try {
+                            $terminate = (Find-ScrcpyWindow -ProcId $item.Proc.Id -MatchSdlClass) -eq [IntPtr]::Zero
+                        } catch { $errorText=$_.Exception.Message }
+                    }
                 }
+            }
+            if ($terminate -and -not $Control.Cancelled -and -not (Test-ProcessExited $item.Proc)) {
+                try {
+                    $item.Proc.Kill()
+                    $item.Forced=$true
+                    $outcome=if (Wait-ScrcpyExit $item.Proc 1000 $Control) { 'Killed' } else { 'TimedOut' }
+                } catch { $outcome='Failed'; $errorText=$_.Exception.Message }
             }
         }
         if ($Control.Cancelled -and -not (Test-ProcessExited $item.Proc)) { $outcome='Cancelled' }
@@ -1567,7 +1575,7 @@ function Stop-DevicesUi {
     try {
         do {
             $result=Wait-UiTask -Owner $Owner -StatusText $stopText -Kind $(if ($ForExit) { 'shutdown' } else { 'operation' }) -Functions @(
-                'Invoke-StopItems','Stop-ScrcpyGraceful','Get-ParentProcessId','Test-ProcessDescendant','Wait-ScrcpyExit','Test-ProcessExited','Test-CommandSuccess','Get-CommandDetail'
+                'Invoke-StopItems','Find-ScrcpyWindow','Stop-ScrcpyGraceful','Get-ParentProcessId','Test-ProcessDescendant','Wait-ScrcpyExit','Test-ProcessExited','Test-CommandSuccess','Get-CommandDetail'
             ) -Inputs @{ Items=$pending; Adb=$adb; Disconnect=$addresses; Force=$force } -Work {
                 Invoke-StopItems $Inputs.Items $Inputs.Adb $Inputs.Disconnect $Control -Force:$Inputs.Force
             }
@@ -1594,7 +1602,10 @@ function Stop-DevicesUi {
             $errors=@($result.Results | Where-Object { $_.Error } | ForEach-Object { "{0}：{1}" -f $_.Item.Serial,$_.Error })
             if ($errors.Count) { $detail += "`n" + ($errors -join "`n") }
             $heading=if (@($result.Results | Where-Object { $_.Outcome -eq 'Failed' }).Count) { '强制结束失败' } else { '进程尚未正常结束' }
-            $choice=Show-ResultDialog $Owner '停止投屏' $heading '强制结束可能导致视频文件损坏或无法播放。可以继续等待，或取消本次停止。' $detail @('wait','force','cancel')
+            $body=if (@($pending | Where-Object { $_.Rec }).Count) {
+                '强制结束可能导致视频文件损坏或无法播放。可以继续等待，或取消本次停止。'
+            } else { '可以继续等待、强制结束剩余进程，或取消本次停止。' }
+            $choice=Show-ResultDialog $Owner '停止投屏' $heading $body $detail @('wait','force','cancel')
             if ($choice -eq 'cancel' -or $choice -notin @('wait','force')) {
                 $result=[pscustomobject]@{ Success=$false; Cancelled=$true; Error='' }
                 break
@@ -5701,6 +5712,7 @@ function Show-DeviceManager {
     $renderDevices = {
         $state.Active = @(Get-ActiveSerials)
         $state.Mirroring = @(Get-ActiveSerials -ExcludeBackgroundRecording)
+        $backgroundRecordings = @($scrcpyProcs | Where-Object { $_.RecBg -and -not (Test-ProcessExited $_.Proc) } | ForEach-Object { $_.Serial })
         $focusedTag = $lv.FocusedItem.Tag
         $selectedSerials = @($lv.SelectedItems | ForEach-Object { $_.Tag.Serial } | Where-Object { $_ })
         $selectedGroups = @($lv.SelectedItems | ForEach-Object { $_.Tag.GroupKey } | Where-Object { $_ })
@@ -5731,7 +5743,7 @@ function Show-DeviceManager {
                         if (-not $members.Count) { continue }
                         $type = if ($wireless) { 'Wi-Fi' } else { 'USB' }
                         if (@($members | Where-Object { $state.Mirroring -contains $_ }).Count) { $type += ' ▶ 投屏中' }
-                        elseif (@($members | Where-Object { $state.Active -contains $_ }).Count) { $type += ' 后台录屏中' }
+                        elseif (@($members | Where-Object { $backgroundRecordings -contains $_ }).Count) { $type += ' 后台录屏中' }
                         $type
                     }
                     [void]$parent.SubItems.Add($connectionStatus -join ' / ')
@@ -5752,7 +5764,7 @@ function Show-DeviceManager {
                     $sys = if ($info.Ver -gt 0) { "Android $($info.Ver)" } else { '' }
                     $typ = $(if ($wl) { '无线' } else { 'USB' }) + $(if ($sys) { " · $sys" } else { '' })
                     if ($state.Mirroring -contains $s) { $typ += '  ▶ 投屏中' }
-                    elseif ($state.Active -contains $s) { $typ += '  后台录屏中' }
+                    elseif ($backgroundRecordings -contains $s) { $typ += '  后台录屏中' }
                     if (Test-AutoConnectExcluded $s) { $typ += '  ⊘ 不自动连' }
                     [void]$it.SubItems.Add($typ)
                     $it.ToolTipText = "$s · $typ"
