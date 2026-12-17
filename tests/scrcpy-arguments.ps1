@@ -4,7 +4,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path $PSScriptRoot) 'scrcpy-helper.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors.Message -join [Environment]::NewLine) }
 foreach ($name in @('Start-Scrcpy','Split-WindowsArguments','Fm-WinArg','Test-ProcessExited',
-    'Test-ResizableBorderlessSupported','Sync-ResizableFrameWatch',
+    'Test-ResizableBorderlessSupported','Sync-ResizableFrameWatch','Update-ProcessLifecycle','Get-ActiveSerials',
     'Get-HwDecArgs','Get-DisplayCompatibilityArgs','Get-VideoArgs','Get-AudioArgs','Get-ControlArgs','Get-WindowArgs',
     'Get-MirrorArgs','Get-RecordingArgs','Resolve-RecordingPath','Convert-SettingsValue','Resolve-DisplayIdInput','Parse-DisplayList')) {
     $definition = $ast.Find({ param($node)
@@ -66,7 +66,7 @@ function Start-Process {
         Check ($process.ExitCode -eq 0) "Argument spy exited with [$($process.ExitCode)]. $([IO.File]::ReadAllText($stderr))"
         $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([IO.File]::ReadAllText($stdout).Trim()))
         $fixture.Actual = (ConvertFrom-Json -InputObject $json).Arguments
-        return [pscustomobject]@{ HasExited=$false }
+        return [pscustomobject]@{ HasExited=$false; Id=$process.Id }
     } catch {
         $fixture.LaunchError = $_.Exception.Message
     } finally {
@@ -261,6 +261,7 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
     $fixture.Clear()
     Start-Scrcpy @(Get-RecordingArgs -Serial 'usb-1' -Path 'C:\rec\d.mp4' -Wireless $false) -Recording
     Check (-not $fixture.LaunchError -and $scrcpyProcs[2].RecBg) 'Background recording did not start in background mode'
+    Check (-not $scrcpyProcs[2].MirrorWindow) 'Background recording was tracked as a mirror window'
     Check (-not $fixture.FrameEntry -and -not $fixture.Title) 'Background recording registered or waited for a resizable frame'
 
     $fixture.Clear()
@@ -324,6 +325,40 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
     Start-Scrcpy @('-s','usb-2','--record=quiet.mp4') -AudioMode Off
     Check ($scrcpyProcs[4].Rec -and -not $scrcpyProcs[4].Audio -and $fixture.Actual -ccontains '--no-audio-playback' -and
         $fixture.Actual -cnotcontains '--no-audio') 'Explicitly muting the recording preview disabled capture or left playback on'
+
+    & {
+        $sync = $ast.Find({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and
+            $n.Left.Extent.Text -eq '$syncLiveSession' }, $true)
+        . ([scriptblock]::Create($sync.Extent.Text))
+        $script:recCardState = @{ Active=$false; Bg=$false }
+        $tray = @{}; $miTrayStopAll = @{}; $miTrayStopRec = @{}
+        $lblSession = @{}; $btnQuickStop = @{}; $pnlSession = @{}; $layoutMainBody = {}
+        $tt = New-Object psobject
+        $tt | Add-Member ScriptMethod SetToolTip {}
+        $scrcpyProcs = [Collections.ArrayList]::new()
+        $address = '192.0.2.1:5555'
+        function Find-ScrcpyWindow([int]$ProcId, [switch]$MatchSdlClass) {
+            if ($MatchSdlClass -and $ProcId -eq $visibleId) { return [IntPtr]123 }
+            return [IntPtr]::Zero
+        }
+        function Wait-ScrcpyWindow { return 'timeout' }
+        Start-Scrcpy @('-s',$address)
+        $visibleId = 0
+        & $syncLiveSession
+        Check ($pnlSession.Visible) 'Slow startup was mistaken for a closed mirror'
+        $visibleId = $scrcpyProcs[0].Proc.Id
+        & $syncLiveSession
+        Check ($pnlSession.Visible -and $lblSession.Text -like '投屏中*') 'Visible mirror was missing'
+        $visibleId = 0
+        & $syncLiveSession
+        Check (-not $pnlSession.Visible -and $tray.Text -eq 'scrcpy 投屏助手') 'Closed mirror with lingering process still shown as active'
+        Check ($miTrayStopAll.Visible -and @(Get-ActiveSerials).Count -eq 1) 'Lost cleanup access to lingering process'
+        Check (@(Get-ActiveSerials -ExcludeBackgroundRecording).Count -eq 0) 'Closed mirror blocked recasting'
+        Start-Scrcpy @('-s',$address)
+        $visibleId = $scrcpyProcs[1].Proc.Id
+        & $syncLiveSession
+        Check ($pnlSession.Visible -and $scrcpyProcs[1].Audio -and $lblSession.Text -like '投屏中*') 'Stale mirror muted or inflated new session'
+    }
 
     $promptTarget = Resolve-RecordingPath 'mp4' '20261128-053000'
     Check ($promptTarget.Mode -ceq 'prompt') 'Empty recDir did not prompt'

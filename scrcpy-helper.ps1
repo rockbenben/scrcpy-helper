@@ -2106,7 +2106,7 @@ function Get-ControlArgs {
     # scrcpy 会在退出时恢复由本会话关闭的屏幕。同机投屏已请求息屏时，录制沿用屏幕状态。
     $screenOffSession = if ($Recording) {
         $scrcpyProcs | Where-Object {
-            $_.Serial -ceq $Serial -and $_.TurnsScreenOff -and -not (Test-ProcessExited $_.Proc)
+            $_.Serial -ceq $Serial -and $_.TurnsScreenOff -and -not $_.MirrorWindow.Closed -and -not (Test-ProcessExited $_.Proc)
         } | Select-Object -First 1
     }
     if ($screenOffSession) { $a += '--no-power-on' }
@@ -2535,7 +2535,7 @@ function Start-Scrcpy {
     if ($serial -and $playsAudio) {
         $otherLive = $false
         foreach ($it in @($scrcpyProcs)) {
-            if ($it.Serial -ne $serial -or -not $it.Audio) { continue }
+            if ($it.Serial -ne $serial -or -not $it.Audio -or $it.MirrorWindow.Closed) { continue }
             try { if ($it.Proc -and -not $it.Proc.HasExited) { $otherLive = $true; break } } catch {}
         }
         if ($otherLive) {
@@ -2592,6 +2592,9 @@ function Start-Scrcpy {
     # Audio=本会话是否在电脑上出声（被自动静音的新会话记 false，供后续同设备会话判定「是否已有出声窗口」）
     if (-not $p) { return }
     $entry=[pscustomobject]@{ Proc=$p; Rec=[bool]$Recording; RecBg=[bool]($Recording -and -not $hasWindow); Serial=$serial; Audio=[bool]$playsAudio; TurnsScreenOff=$turnsScreenOff; Starting=$true; StopInProgress=$false; StopSignalSent=$false; Forced=$false; ExitReported=$false }
+    if ($hasWindow -and -not $Recording -and -not $isCamera) {
+        $entry | Add-Member MirrorWindow @{ Seen=$false; Closed=$false }
+    }
     if ($resizableBorderless -and $hasWindow) {
         $entry | Add-Member ResizableFrame @{ Handle=[IntPtr]::Zero }
     }
@@ -2611,7 +2614,9 @@ function Start-Scrcpy {
         if (-not $hasWindow) { return }
         if ($settings.showConsole) { return }
         if ($script:showTempHint) { & $script:showTempHint '正在打开投屏窗口…' $cMuted $null; $script:hintHeld = $true }
-        if ((Wait-ScrcpyWindow $p $winTitle) -ne 'exited') { return }
+        $windowResult = Wait-ScrcpyWindow $p $winTitle
+        if ($entry.MirrorWindow -and $windowResult -eq 'shown') { $entry.MirrorWindow.Seen=$true }
+        if ($windowResult -ne 'exited') { return }
         $code = try { $p.ExitCode } catch { '未知' }
         [void](Show-ResultDialog $form '投屏' '投屏窗口没能打开' '投屏在窗口打开前就结束了。到「设置 > 常用」勾选「显示投屏日志窗口」，保存后再投一次，就能看到报错。' ("命令：scrcpy.exe $cmd`r`n退出码：$code") @('ok'))
     } finally {
@@ -2750,8 +2755,17 @@ function Update-ProcessLifecycle {
         if ($session.Stopped -and (Test-ProcessExited $session.Proc)) { Remove-CamSession $session }
     }
     foreach ($entry in @($scrcpyProcs)) {
-        if (Test-ProcessExited $entry.Proc) { Release-ExitedProcess $entry.Proc }
-        elseif ($entry.PSObject.Properties['ResizableFrame']) { Update-ScrcpyResizableFrame $entry }
+        if (Test-ProcessExited $entry.Proc) { Release-ExitedProcess $entry.Proc; continue }
+        if ($entry.PSObject.Properties['ResizableFrame']) { Update-ScrcpyResizableFrame $entry }
+        # 断网后窗口可能先于进程消失。只认本进程已出现过的 SDL 窗口，保留进程供停止和退出清理。
+        $window = $entry.MirrorWindow
+        if ($window -and -not $entry.Starting) {
+            try {
+                $visible = (Find-ScrcpyWindow -ProcId $entry.Proc.Id -MatchSdlClass) -ne [IntPtr]::Zero
+                if ($visible) { $window.Seen=$true }
+                $window.Closed = $window.Seen -and -not $visible
+            } catch {}
+        }
     }
     if (Get-Command Sync-ResizableFrameWatch -ErrorAction SilentlyContinue) { Sync-ResizableFrameWatch }
 }
@@ -2881,7 +2895,7 @@ function Get-ActiveSerials {
     param([switch]$ExcludeBackgroundRecording)
     $res = @()
     foreach ($it in @($scrcpyProcs)) {
-        if ($ExcludeBackgroundRecording -and $it.RecBg) { continue }
+        if ($ExcludeBackgroundRecording -and ($it.RecBg -or $it.MirrorWindow.Closed)) { continue }
         if ($it.Serial -and $it.Proc -and -not $it.Proc.HasExited) { $res += $it.Serial }
     }
     return $res
@@ -8234,7 +8248,8 @@ try {
     $script:trayTextCache = ''
     $syncLiveSession = {
         Update-ProcessLifecycle
-        $activeProcs = @($scrcpyProcs | Where-Object { $_.Proc -and -not (Test-ProcessExited $_.Proc) })
+        $liveProcs = @($scrcpyProcs | Where-Object { $_.Proc -and -not (Test-ProcessExited $_.Proc) })
+        $activeProcs = @($liveProcs | Where-Object { -not $_.MirrorWindow.Closed })
         $activeRecProcs = @($activeProcs | Where-Object { $_.Rec })
         $recCount = $activeRecProcs.Count
         $hasBgRec = (@($activeRecProcs | Where-Object { $_.RecBg }).Count -gt 0)
@@ -8316,7 +8331,7 @@ try {
                 $tray.Text = $trayText
             }
             $miTrayStopRec.Visible = $recActive
-            $miTrayStopAll.Visible = ($activeProcs.Count -gt $recCount)
+            $miTrayStopAll.Visible = ($liveProcs.Count -gt $recCount)
         }
         $changed = ($pnlSession.Visible -ne $showSess)
         $pnlSession.Visible = $showSess
