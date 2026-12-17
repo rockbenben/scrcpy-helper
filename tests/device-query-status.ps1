@@ -657,4 +657,20 @@ foreach ($case in $results) {
     Check ($script:uiState.DotColor -eq $cAmber -and $script:uiState.DevTitle -ceq '无设备访问权限' -and $script:uiState.PillText -ceq '无权限' -and $pnlGuide.Visible) 'Main card did not show no permissions guidance'
 }
 
+& {
+    function Update-ProcessLifecycle {}
+    function Test-ProcessExited { return $false }
+    function Invoke-MainFlow { $fixture.StopAll = $true }
+    $script:phoneRing = @{ Finished=$false }
+    $fixture = @{}
+    $requestStopPhoneRing = { $fixture.StopRing = $true }
+    $scrcpyProcs = @(@{ Proc=@{ Id=42 }; MirrorWindow=@{ Closed=$true } })
+    $quickStop = Get-ClickAction 'btnQuickStop'
+    & $quickStop
+    Check ($fixture.StopRing -and -not $fixture.StopAll) 'Ring-only stop tried to stop a stale mirror first'
+    $scrcpyProcs[0].MirrorWindow.Closed = $false
+    & $quickStop
+    Check $fixture.StopAll 'Quick stop ignored a visible mirror'
+}
+
 'PASS device query status regression on PowerShell ' + $PSVersionTable.PSVersion

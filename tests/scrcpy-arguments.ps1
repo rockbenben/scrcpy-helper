@@ -47,6 +47,14 @@ $fixture = @{}
 $exe = 'fixture-scrcpy'
 $form = @{}
 function Get-FriendlyName { return 'Test phone' }
+& {
+    $wait = $ast.Find({ param($n)
+        $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Wait-ScrcpyWindow'
+    }, $true)
+    . ([scriptblock]::Create($wait.Extent.Text))
+    function Test-WindowShown($Title,$ProcId) { return $ProcId -eq 123 }
+    Check ((Wait-ScrcpyWindow @{ Id=123 } 'Test phone') -eq 'shown') 'Missed a window already visible on the first poll'
+}
 function Wait-ScrcpyWindow { param($Proc, $Title) $fixture.Title = $Title; return 'shown' }
 function Update-ScrcpyResizableFrame { param($Entry) $fixture.FrameEntry = $Entry }
 function Start-Process {
@@ -136,7 +144,8 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
 
     $watchTick = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
-        $node.Member.Value -ceq 'Add_Tick' -and $node.Expression.Extent.Text -ceq '$script:camWatch'
+        $node.Member.Value -ceq 'Add_Tick' -and $node.Expression.Extent.Text -ceq '$script:camWatch' -and
+        $node.Arguments[0] -is [Management.Automation.Language.ScriptBlockExpressionAst]
     }, $true).Arguments[0].ScriptBlock.GetScriptBlock()
     $script:camWatch = [pscustomobject]@{ Enabled=$false }
     $script:camWatch | Add-Member ScriptMethod Start { $this.Enabled=$true }
@@ -456,7 +465,7 @@ $nativeMembers = $winBlock.Find({ param($node)
     $node.StringConstantType -eq 'SingleQuotedHereString'
 }, $true).Value
 $dragStubs = @{
-    EnumWindows = 'public static bool EnumWindows(EnumWinProc callback, System.IntPtr data) { return callback(TestWindow, data); }'
+    EnumWindows = 'public static bool EnumWindows(EnumWinProc callback, System.IntPtr data) { return !TestEnumFailure && callback(TestWindow, data); }'
     IsWindowVisible = 'public static bool IsWindowVisible(System.IntPtr h) { return TestVisible; }'
     GetWindowTextW = 'public static int GetWindowTextW(System.IntPtr h, System.Text.StringBuilder text, int max) { text.Append("Test phone"); return text.Length; }'
     GetWindowThreadProcessId = 'public static uint GetWindowThreadProcessId(System.IntPtr h, out uint pid) { pid = TestProcess; return pid == 0 ? 0u : 1u; }'
@@ -497,6 +506,7 @@ $nativeMembers += @'
 private static readonly System.IntPtr TestWindow = new System.IntPtr(456);
 public static uint TestProcess = 123;
 public static bool TestVisible = true;
+public static bool TestEnumFailure;
 public static bool TestLeftAlt = true, TestCtrl = false, TestShift = false;
 public static int TestMoveCount, TestX, TestY;
 public static string TestClass = "SDL_app";
@@ -530,6 +540,11 @@ Check ([NativeTest.BorderlessDrag]::FindScrcpyWindow(123, 'TEST PHONE', $false) 
 Check ([NativeTest.BorderlessDrag]::FindScrcpyWindow(789, 'Test phone', $false) -eq [IntPtr]::Zero) 'Title lookup accepted a window from another process'
 Check ([NativeTest.BorderlessDrag]::FindScrcpyWindow(123, 'Test', $false) -eq [IntPtr]::Zero) 'Title lookup accepted a prefix'
 Check ([NativeTest.BorderlessDrag]::FindScrcpyWindow(123, '', $true) -eq [IntPtr]456) 'SDL lookup used the title instead of the class'
+[NativeTest.BorderlessDrag]::TestEnumFailure = $true
+$failed = $false
+try { [void][NativeTest.BorderlessDrag]::FindScrcpyWindow(123, '', $true) } catch { $failed = $true }
+Check $failed 'A failed window enumeration was treated as proof the window closed'
+[NativeTest.BorderlessDrag]::TestEnumFailure = $false
 [NativeTest.BorderlessDrag]::TestVisible = $false
 Check ([NativeTest.BorderlessDrag]::FindScrcpyWindow(123, 'Test phone', $false) -eq [IntPtr]::Zero) 'Title lookup accepted a hidden window'
 [NativeTest.BorderlessDrag]::TestVisible = $true

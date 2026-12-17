@@ -132,15 +132,21 @@ public static System.IntPtr FindScrcpyWindow(uint process, string title, bool ma
     var expected = matchSdlClass ? "SDL_app" : title ?? "";
     var comparison = matchSdlClass ? System.StringComparison.Ordinal : System.StringComparison.InvariantCultureIgnoreCase;
     var text = new System.Text.StringBuilder(expected.Length + 2);
-    EnumWindows(delegate(System.IntPtr window, System.IntPtr unused) {
+    bool classReadFailed = false;
+    bool completed = EnumWindows(delegate(System.IntPtr window, System.IntPtr unused) {
         uint owner;
         if (!IsWindowVisible(window) || GetWindowThreadProcessId(window, out owner) == 0 || owner != process) return true;
-        if (matchSdlClass) GetClassNameW(window, text, text.Capacity);
+        if (matchSdlClass) {
+            if (GetClassNameW(window, text, text.Capacity) == 0) { classReadFailed = true; return true; }
+        }
         else GetWindowTextW(window, text, text.Capacity);
         if (!string.Equals(text.ToString(), expected, comparison)) return true;
         found = window;
         return false;
     }, System.IntPtr.Zero);
+    // 命中后回调主动中止枚举也会返回 false。查询失败不能作为自动结束进程的依据。
+    if (matchSdlClass && found == System.IntPtr.Zero && (!completed || classReadFailed))
+        throw new System.InvalidOperationException("无法确认投屏窗口状态。");
     return found;
 }
 [System.Runtime.InteropServices.DllImport("user32.dll", ExactSpelling = true)] private static extern int SetWindowLongW(System.IntPtr h, int index, int value);
@@ -2645,7 +2651,6 @@ function Start-Scrcpy {
 # 判"窗口出现"：按我们自己设的 --window-title 用 EnumWindows 逐个比标题 + 可见性 + 进程 id。
 # 两个代理方案实测都不行：Process.MainWindowHandle 对秒退的 cmd、隐藏控制台的 powershell 也立刻报"有窗口"；
 # FindWindow 按标题找在部分宿主里恒返回 0（本脚本开头「单实例」那一段的兜底激活就吃过这个亏）。
-# 同一台手机已经开着同名窗口时不等——那一屏本来就看得见，硬等还会把旧窗口误判成本次的成功。
 function Find-ScrcpyWindow {
     param([string]$Title, [int]$ProcId, [switch]$MatchSdlClass)
     return [Native.Win]::FindScrcpyWindow($ProcId, $Title, $MatchSdlClass.IsPresent)
@@ -2681,7 +2686,7 @@ function Wait-ScrcpyWindow {
     if (-not $Proc -or -not $Title) { return 'nowait' }
     $pid_ = 0
     try { $pid_ = [int]$Proc.Id } catch { return 'nowait' }
-    if ($pid_ -le 0 -or (Test-WindowShown $Title $pid_)) { return 'nowait' }   # 已有同名窗口：不重复等
+    if ($pid_ -le 0) { return 'nowait' }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
         if (Test-WindowShown $Title $pid_) { return 'shown' }
@@ -5710,9 +5715,16 @@ function Show-DeviceManager {
         } else { $btnAuto.Enabled = $false; $btnAuto.Text = '不自动连' }
     }
     $renderDevices = {
-        $state.Active = @(Get-ActiveSerials)
-        $state.Mirroring = @(Get-ActiveSerials -ExcludeBackgroundRecording)
+        param([switch]$OnlyIfChanged)
+        $active = @(Get-ActiveSerials)
+        $mirroring = @(Get-ActiveSerials -ExcludeBackgroundRecording)
         $backgroundRecordings = @($scrcpyProcs | Where-Object { $_.RecBg -and -not (Test-ProcessExited $_.Proc) } | ForEach-Object { $_.Serial })
+        if ($OnlyIfChanged -and ($active -join "`n") -ceq ($state.Active -join "`n") -and
+            ($mirroring -join "`n") -ceq ($state.Mirroring -join "`n") -and
+            ($backgroundRecordings -join "`n") -ceq ($state.BackgroundRecordings -join "`n")) { return }
+        $state.Active = $active
+        $state.Mirroring = $mirroring
+        $state.BackgroundRecordings = $backgroundRecordings
         $focusedTag = $lv.FocusedItem.Tag
         $selectedSerials = @($lv.SelectedItems | ForEach-Object { $_.Tag.Serial } | Where-Object { $_ })
         $selectedGroups = @($lv.SelectedItems | ForEach-Object { $_.Tag.GroupKey } | Where-Object { $_ })
@@ -5989,10 +6001,20 @@ function Show-DeviceManager {
         $btnIp, $btnRefresh2, $btnDone))
     $dlg.AcceptButton = $btnDone
     $dlg.CancelButton = $btnDone   # Esc=完成（关闭）
+    # 复用会话看门狗更新后的本地状态，避免重查 ADB 或在用户操作时重建列表。
+    [System.EventHandler]$syncSessions = {
+        if ($dlg.Visible -and -not $script:dmFlow.Busy -and -not $state.Rebuilding -and $state.SnapshotReady) {
+            & $renderDevices -OnlyIfChanged
+        }
+    }
+    $script:camWatch.Add_Tick($syncSessions)
     try {
         & $refresh
         [void]$dlg.ShowDialog($owner)
-    } finally { $dlgTip.Dispose() }
+    } finally {
+        $script:camWatch.Remove_Tick($syncSessions)
+        $dlgTip.Dispose()
+    }
 }
 
 # ---------------- 文件管理：基于 adb shell 的可视化文件管理器 ----------------
@@ -8720,7 +8742,7 @@ try {
 
     $btnQuickStop.Add_Click({
         Update-ProcessLifecycle
-        $activeProcs = @($scrcpyProcs | Where-Object { $_.Proc -and -not (Test-ProcessExited $_.Proc) })
+        $activeProcs = @($scrcpyProcs | Where-Object { $_.Proc -and -not $_.MirrorWindow.Closed -and -not (Test-ProcessExited $_.Proc) })
         if ($activeProcs.Count -eq 0 -and $script:phoneRing -and -not $script:phoneRing.Finished) {
             & $requestStopPhoneRing
             return

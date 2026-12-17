@@ -178,8 +178,13 @@ foreach ($case in @('enable-tcpip', 'existing-port', 'no-wifi', 'cancel', 'unaut
     Assert-Equal $btnStop.Enabled $true 'Stop was disabled on the wireless row'
     Assert-Equal $btnCast.Enabled $false 'Wireless row permitted duplicate mirroring'
 
+    $before = $fixture.Commands.Count
+    & $renderDevices -OnlyIfChanged
+    Assert-Equal ([object]::ReferenceEquals($row,($lv.Items | Where-Object { $_.Tag.Serial -ceq $fixture.Address }))) $true 'Unchanged session rebuilt the list'
     $scrcpyProcs[0].MirrorWindow.Closed = $true
-    & $refresh
+    & $renderDevices -OnlyIfChanged
+    Assert-Equal $fixture.Commands.Count $before 'Session refresh queried ADB'
+    Assert-Equal $btnCast.Enabled $true 'Window closure did not enable recasting'
     $row = $lv.Items | Where-Object { $_.Tag.Serial -ceq $fixture.Address }
     Assert-Equal $row.SubItems[2].Text '无线 · Android 13' 'Lingering mirror was labelled as a background recording'
     $lv.SelectedItems = @($row)
@@ -208,11 +213,12 @@ foreach ($case in @('enable-tcpip', 'existing-port', 'no-wifi', 'cancel', 'unaut
     function Add-ErrorLog {}
     function Find-ScrcpyWindow([int]$ProcId,[switch]$MatchSdlClass) {
         if ($ProcId -ne 42 -or -not $MatchSdlClass) { throw 'Wrong window lookup' }
+        if ($case -eq 'unknown') { throw 'Window enumeration failed' }
         return $handle
     }
     function Stop-ScrcpyGraceful { return @{ Exited=$false; SignalSent=$true } }
     function Show-ResultDialog($Owner,$Title,$Heading,$Body) { $fixture.Dialog=$Body; return 'cancel' }
-    foreach ($case in 'closed','visible','starting','unseen','recording','camera','failed') {
+    foreach ($case in 'closed','visible','starting','unseen','recording','camera','failed','unknown') {
         $fixture.Dialog = ''
         $handle = if ($case -eq 'visible') { [IntPtr]123 } else { [IntPtr]::Zero }
         $proc = [pscustomobject]@{ Id=42; HasExited=$false; Disposed=$false }
