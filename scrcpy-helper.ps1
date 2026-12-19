@@ -6635,8 +6635,83 @@ function Get-FmUploadTree {
         }
     )
 }
+# Get-FmUploadTree 按深度优先排列，父目录不存在时整棵子树都是新项。
+# 只回传编号，避免文件名混入协议。每次从基目录逐级进入，不能沿中间链接探测。
+function Get-FmUploadConflicts {
+    param($Owner, $Serial, [string]$Base, $Entries)
+    $probe = @'
+missing='';
+p() {
+  if [ -n "$missing" ]; then
+    case "$2" in "$missing"*) echo "$1 FM_NEW"; return;; esac;
+  fi;
+  cd "$base" || exit 1;
+  path=$2;
+  while [ "${path#*/}" != "$path" ]; do
+    parent="./${path%%/*}";
+    [ ! -L "$parent" ] && cd "$parent" || exit 1;
+    path=${path#*/};
+  done;
+  q="./$path";
+  if [ -L "$q" ]; then type=FAIL;
+  elif [ -d "$q" ]; then type=DIR;
+  elif [ -f "$q" ]; then type=FILE;
+  elif [ -e "$q" ]; then type=FAIL;
+  else type=NEW; missing="$2/"; fi;
+  echo "$1 FM_$type";
+};
+'@
+    $header = "base=$(Fm-ShQuote $Base); " + ($probe -replace "`r?`n", ' ')
+    $conflicts = [Collections.Generic.List[string]]::new()
+    $result = @{ Conflicts=$conflicts; BadTarget=$null }
+    $next = 0
+    $missing = ''
+    while ($next -lt $Entries.Count) {
+        if ($Owner.IsDisposed -or -not $Owner.Visible) { return }
+        $first = $next
+        $cmd = [Text.StringBuilder]::new($header)
+        # 按转义后的 UTF-8 字节分批，给结束标记和 shell 包装留余量。
+        $bytes = [Text.Encoding]::UTF8.GetByteCount($header)
+        while ($next -lt $Entries.Count) {
+            $line = "p $next $(Fm-ShQuote $Entries[$next].Relative); "
+            $bytes += [Text.Encoding]::UTF8.GetByteCount($line)
+            if ($bytes -gt 16000) { break }
+            [void]$cmd.Append($line)
+            $next++
+        }
+        $count = $next - $first
+        $result.BadTarget = $Entries[$first].Relative
+        if (-not $count) { return $result }
+        $end = "FM_DONE $count"
+        $reply = Invoke-FmShell $Owner $Serial ($cmd.ToString() + "echo $end")
+        if ($Owner.IsDisposed -or -not $Owner.Visible) { return }
+        if (-not $reply.Ok -or $reply.Err) { return $result }
+        $lines = $reply.Lines
+        $n = $lines.Count
+        if ($n -and $lines[-1] -ceq '') { $n-- }
+        if ($n -ne $count + 1 -or $lines[$count] -cne $end) { return $result }
+        for ($i = $first; $i -lt $next; $i++) {
+            $entry = $Entries[$i]
+            $result.BadTarget = $entry.Relative
+            if ($lines[$i - $first] -cnotmatch "\A$i FM_(NEW|FILE|DIR)\z") { return $result }
+            $type = $Matches[1]
+            if ($type -eq 'NEW') {
+                if ($entry.IsDir -and (-not $missing -or -not $entry.Relative.StartsWith($missing, [StringComparison]::Ordinal))) {
+                    $missing = $entry.Relative + '/'
+                }
+            } elseif ($type -eq 'FILE' -and -not $entry.IsDir) {
+                $conflicts.Add($entry.Relative)
+            } elseif ($type -ne 'DIR' -or -not $entry.IsDir) { return $result }
+        }
+        # 跨批时也跳过缺失目录，下一批无需重新进入不存在的父目录。
+        while ($missing -and $next -lt $Entries.Count -and $Entries[$next].Relative.StartsWith($missing, [StringComparison]::Ordinal)) { $next++ }
+    }
+    $result.BadTarget = $null
+    return $result
+}
 function Invoke-FmUploadEntry {
     param($Owner, $Serial, [string]$Base, $Entry, [string]$Stage, [bool]$Overwrite, $Status)
+    if (-not $Stage) { return 'FM_FAIL' }
     $parts = $Entry.Relative.Split('/')
     $q = './' + (Fm-ShQuote $parts[-1])
     # 逐级进入已检查的父目录，避免让上传沿着合并树里的链接走到别处。
@@ -6646,9 +6721,7 @@ function Invoke-FmUploadEntry {
         $commands += "[ ! -L $parent ] && cd $parent || exit 1"
     }
     $guard = "if [ -L $q ]; then echo FM_FAIL;"
-    if (-not $Stage) {
-        $commands += "$guard elif [ -d $q ]; then echo FM_DIR; elif [ -f $q ]; then echo FM_FILE; elif [ -e $q ]; then echo FM_FAIL; else echo FM_NEW; fi"
-    } elseif ($Entry.IsDir) {
+    if ($Entry.IsDir) {
         $commands += "$guard elif [ -d $q ] || mkdir $q; then echo FM_OK; else echo FM_FAIL; fi"
     } else {
         $source = Fm-ShQuote (Fm-ChildPath $Stage $Entry.Relative)
@@ -6657,7 +6730,7 @@ function Invoke-FmUploadEntry {
         $commands += "$guard elif [ ! -f $source ] || [ -L $source ]; then echo FM_FAIL; elif [ -f $q ]; then $replace; elif [ -e $q ]; then echo FM_FAIL; elif (set -C; cat $source > $q); then touch -r $source $q 2>/dev/null; echo FM_OK; else echo FM_FAIL; fi"
     }
     $command = $commands -join '; '
-    if ($Stage -and -not $Entry.IsDir) {
+    if (-not $Entry.IsDir) {
         $result = Fm-ShellLong $Serial $command $Owner $Status "正在上传：$($Entry.Relative)"
         if ($result.Aborted -or $result.Code -ne 0) { return 'FM_FAIL' }
         $lines = @($result.Output -split "`r?`n")
@@ -7041,25 +7114,10 @@ function Invoke-FmUploadRequest {
             }
             if ($dlg.IsDisposed -or -not $dlg.Visible -or $snapshot.Cancelled) { $aborted = $true; return }
             if (-not $snapshot.Ok) { $fail += "$name → $($snapshot.Error)"; continue }
-            $conflicts = @()
-            $missingDirs = @{}
-            $badTarget = $null
-            foreach ($entry in $snapshot.Entries) {
-                $slash = $entry.Relative.LastIndexOf('/')
-                $parent = if ($slash -ge 0) { $entry.Relative.Substring(0, $slash) } else { '' }
-                $type = if ($missingDirs.ContainsKey($parent)) { 'FM_NEW' } else {
-                    Invoke-FmUploadEntry $dlg $batchSerial $batchPath $entry
-                }
-                if ($dlg.IsDisposed -or -not $dlg.Visible) { $aborted = $true; return }
-                if ($type -eq 'FM_NEW') {
-                    if ($entry.IsDir) { $missingDirs[$entry.Relative] = $true }
-                } elseif ($type -eq 'FM_FILE' -and -not $entry.IsDir) {
-                    $conflicts += $entry.Relative
-                } elseif ($type -ne 'FM_DIR' -or -not $entry.IsDir) {
-                    $badTarget = $entry.Relative
-                    break
-                }
-            }
+            $check = Get-FmUploadConflicts $dlg $batchSerial $batchPath $snapshot.Entries
+            if ($dlg.IsDisposed -or -not $dlg.Visible) { $aborted = $true; return }
+            $badTarget = $check.BadTarget
+            $conflicts = $check.Conflicts.ToArray()
             if ($badTarget) { $fail += "$badTarget → 无法安全写入目标"; continue }
             $plans += @{ Local=$f; Name=$name; Entries=$snapshot.Entries; Conflicts=$conflicts }
         }

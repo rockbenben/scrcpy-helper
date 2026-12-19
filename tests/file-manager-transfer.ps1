@@ -11,6 +11,7 @@ $cGreen = [Drawing.Color]::Green; $cRed = [Drawing.Color]::Red
 $fixture = @{}
 function Reset-Fixture([string]$Name) {
     $fixture.Clear()
+    $fixture.Batches=0
     $fixture.Prompts=0; $fixture.Errors=0; $fixture.Transfers=0; $fixture.Checks=0; $fixture.Snapshots=0
     $fixture.Choices=@('overwrite'); $fixture.Remote=@{}; $fixture.Closed=$false
     $fixture.Confirmations=[Collections.ArrayList]::new()
@@ -200,15 +201,19 @@ foreach ($phase in @('snapshot', 'transfer', 'conflicts', 'copy')) {
     Check (@(Get-ChildItem -LiteralPath $physical -Force).Count -eq 0) 'Close committed data or leaked staging files'
     "PASS download close during $phase"
 }
-function Fm-Shell {
-    param($Serial, $Command, $Owner)
+function Test-FixtureUploadClose($Serial) {
     $fixture.Checks++
     Check ($Serial -ceq 'fixture') 'Upload checks did not use the request device'
     if ($fixture.ChangeSelection) { $state.Serial = 'other'; $state.Path = '/other' }
     if ($fixture.CloseAt -eq $fixture.Checks) {
         $fixture.Closed=$true; $dlg.IsDisposed=$true; $dlg.Visible=$false
-        return @()
+        return $true
     }
+    return $false
+}
+function Fm-Shell {
+    param($Serial, $Command, $Owner)
+    if (Test-FixtureUploadClose $Serial) { return @() }
     if ($Command -match "^mkdir '(/sdcard/\.scrcpy-upload-[0-9a-f]{32})' && echo FM_OK$") {
         $fixture.Stage = $Matches[1]
         return 'FM_OK'
@@ -245,6 +250,33 @@ function Fm-ShellLong {
 }
 function Invoke-FmShell {
     param($Owner, $Serial, $Command)
+    if ($Owner) {
+        $fixture.Batches++
+        if (Test-FixtureUploadClose $Serial) { return @{ Ok=$false; Cancelled=$true } }
+        Check ($Command.Contains("'/sdcard'")) 'Preflight lost the request directory'
+        Check ([Text.Encoding]::UTF8.GetByteCount($Command) -lt 16384) 'Preflight exceeded the byte budget'
+        $probes = [regex]::Matches($Command, "p (\d+) '([^']+)'")
+        Check ($probes.Count -gt 0 -and $Command.EndsWith("echo FM_DONE $($probes.Count)")) 'Missing batch probes or count'
+        $lines = @(foreach ($probe in $probes) {
+            $target = '/sdcard/' + $probe.Groups[2].Value
+            $type = $fixture.Remote[$target]
+            if (-not $type) { $type = 'FM_NEW' }
+            if ($type -eq 'FM_LINK') { $type = 'FM_FAIL' }
+            "$($probe.Groups[1].Value) $type"
+        })
+        $lines += "FM_DONE $($probes.Count)"
+        switch ($fixture.Fault) {
+            'duplicate' { $lines[1] = $lines[0] }
+            'reordered' { $lines[1], $lines[2] = $lines[2], $lines[1] }
+            'unknown' { $lines[1] = '1 FM_OTHER' }
+            'missing-row' { $lines = $lines[1..($lines.Count-1)] }
+            'missing-end' { $lines = $lines[0..($lines.Count-2)] }
+            'wrong-count' { $lines[-1] = 'FM_DONE 0' }
+            'extra' { $lines += 'FM_DONE 0' }
+        }
+        $diagnostic = if ($fixture.Fault -eq 'stderr') { 'permission denied' } else { '' }
+        return @{ Ok=($fixture.Fault -ne 'failed'); Lines=($lines + ''); Err=$diagnostic }
+    }
     Check ($null -eq $Owner -and $Command -ceq ('rm -rf ' + (Fm-ShQuote $fixture.Stage))) 'Cleanup must target only the owned staging directory'
     $fixture.Stage=$null
     return @{ Ok=$true }
@@ -290,6 +322,7 @@ foreach ($case in @('new-file', 'overwrite-file', 'skip-file', 'cancel-file', 'n
         Check ($fixture.Errors -eq 0 -and $fixture.Closed -and $fixture.Writes.Count -eq 0) 'Upload continued or showed a result popup after close'
     }
     if ($case -match '^merge-') {
+        Check ($fixture.Batches -eq 1) 'Small folder should use one preflight request'
         Check ($fixture.Errors -eq 0 -and $fixture.Confirmations[0].Count -eq 1 -and $fixture.Confirmations[0][0] -ceq 'upload-folder/nested/child.txt') 'Initial authorization must name the conflicting child only'
         Check ($fixture.Writes -contains "$remote/new.txt") 'Upload lost the nonconflicting sibling'
         Check (($fixture.Writes -contains $conflict) -eq ($case -ne 'merge-skip')) 'Upload did not honor the initial decision'
@@ -299,5 +332,41 @@ foreach ($case in @('new-file', 'overwrite-file', 'skip-file', 'cancel-file', 'n
         }
     }
     "PASS upload $case"
+}
+foreach ($fault in @('duplicate','reordered','unknown','missing-row','missing-end','wrong-count','extra','failed','stderr','type-mismatch')) {
+    $null = Reset-Fixture ('preflight-' + $fault)
+    $fixture.Fault = $fault
+    $fixture.Remote['/sdcard/upload-folder'] = 'FM_DIR'
+    $fixture.Remote['/sdcard/upload-folder/nested'] = 'FM_DIR'
+    $fixture.Remote['/sdcard/upload-folder/nested/child.txt'] = 'FM_FILE'
+    if ($fault -eq 'type-mismatch') { $fixture.Remote['/sdcard/upload-folder/new.txt'] = 'FM_DIR' }
+    & $upload @($folder)
+    Check ($fixture.Errors -eq 1 -and $fixture.Prompts -eq 0) "Unsafe preflight reached confirmation: $fault"
+    Check ($fixture.Transfers -eq 0 -and $fixture.Writes.Count -eq 0 -and -not $fixture.Stage) "Unsafe preflight reached transfer: $fault"
+    "PASS upload rejects $fault"
+}
+# Keep the last conflict and the skipped subtree on opposite sides of a batch boundary.
+$large = @(@{ Relative='album'; IsDir=$true })
+foreach ($i in 1..400) {
+    $large += @{ Relative="album/照片 文件夹 备份 $i.jpg"; IsDir=$false }
+}
+foreach ($case in @('existing','missing','close')) {
+    $null = Reset-Fixture ('preflight-many-' + $case)
+    if ($case -ne 'missing') {
+        $fixture.Remote['/sdcard/album']='FM_DIR'
+        $fixture.Remote['/sdcard/' + $large[1].Relative]='FM_FILE'
+        $fixture.Remote['/sdcard/' + $large[-1].Relative]='FM_FILE'
+    }
+    if ($case -eq 'close') { $fixture.CloseAt=2 }
+    $plan = Get-FmUploadConflicts $dlg 'fixture' '/sdcard' $large
+    if ($case -eq 'close') {
+        Check ($fixture.Closed -and $fixture.Batches -eq 2 -and $null -eq $plan) 'Closed preflight returned a partial plan'
+    } elseif ($case -eq 'missing') {
+        Check ($fixture.Batches -eq 1 -and !$plan.BadTarget -and !$plan.Conflicts.Count) 'Preflight probed descendants of a missing root in a later batch'
+    } else {
+        Check ($fixture.Batches -gt 1 -and !$plan.BadTarget -and $plan.Conflicts.Count -eq 2) 'Lost a batch of conflicts'
+        Check ($plan.Conflicts[0] -ceq $large[1].Relative -and $plan.Conflicts[1] -ceq $large[-1].Relative) 'Conflicts lost their original paths'
+    }
+    "PASS upload multiple batches $case"
 }
 'PASS file manager transfer regressions on PowerShell ' + $PSVersionTable.PSVersion
