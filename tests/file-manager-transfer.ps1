@@ -16,6 +16,8 @@ function Reset-Fixture([string]$Name) {
     $fixture.Choices=@('overwrite'); $fixture.Remote=@{}; $fixture.Closed=$false
     $fixture.Confirmations=[Collections.ArrayList]::new()
     $fixture.Writes=[Collections.ArrayList]::new()
+    $fixture.Sessions=0; $fixture.Steps=[Collections.ArrayList]::new()
+    $fixture.Authorized=@{}
     $dlg.Visible=$true; $dlg.IsDisposed=$false
     $state.Serial='fixture'; $state.Path='/sdcard'; $cmbDev.Enabled=$true
     $path = Join-Path $root $Name
@@ -49,6 +51,9 @@ function Fm-ConfirmOverwrite {
     $fixture.Prompts++
     $fixture.LastNames = @($Names)
     [void]$fixture.Confirmations.Add(@($Names))
+    if ($Action -eq '上传' -and $fixture.Choices[$index] -eq 'overwrite') {
+        foreach ($name in $Names) { $fixture.Authorized[$name]=$true }
+    }
     return $fixture.Choices[$index]
 }
 function Invoke-FmTask {
@@ -76,7 +81,7 @@ function Fm-Transfer {
     if ($Argv[2] -eq 'push') {
         $expectedTarget = $fixture.Stage + '/' + [IO.Path]::GetFileName($Argv[3])
         Check ($Argv[4] -ceq $expectedTarget) 'ADB push must explicitly name the staged file or folder'
-        if ($fixture.UploadLate) { $fixture.Remote[$fixture.UploadLate]='FM_FILE' }
+        foreach ($latePath in $fixture.UploadLate) { $fixture.Remote[$latePath]='FM_FILE' }
         if ($fixture.CloseDuringPush) {
             $fixture.Closed=$true; $dlg.IsDisposed=$true; $dlg.Visible=$false
             return @{ Ok=$false; Aborted=$true; Detail='' }
@@ -201,6 +206,35 @@ foreach ($phase in @('snapshot', 'transfer', 'conflicts', 'copy')) {
     Check (@(Get-ChildItem -LiteralPath $physical -Force).Count -eq 0) 'Close committed data or leaked staging files'
     "PASS download close during $phase"
 }
+# 在有 Git for Windows 的环境验证真正的 shell 和双向管道，模拟应答无法发现缓冲或编码问题。
+& {
+    $git = Get-Command git.exe -ErrorAction SilentlyContinue
+    if (!$git) { return }
+    $adb = Join-Path (Split-Path (Split-Path $git.Source)) 'bin\sh.exe'
+    if (!(Test-Path -LiteralPath $adb)) { return }
+    function Get-FmShellArgs($Serial, $Command) { return @('-c', $Command) }
+    $base = (Reset-Fixture 'commit-pipe').Replace('\','/')
+    $stage = "$base/stage"
+    [void][IO.Directory]::CreateDirectory("$stage/album")
+    $name = "album/ 测试 '01' `$(false).txt"
+    [IO.File]::WriteAllText("$stage/$name", 'new')
+    [IO.File]::WriteAllText("$stage/album/conflict", 'approved')
+    $session = Start-FmUploadSession $dlg 'fixture' $base $stage
+    try {
+        Check ((Invoke-FmUploadStep $session $dlg 1 D 'album') -ceq '1 FM_OK') 'Directory creation failed'
+        Check ((Invoke-FmUploadStep $session $dlg 2 N $name) -ceq '2 FM_OK') 'Literal path creation failed'
+        Check ([IO.File]::ReadAllText("$base/$name") -ceq 'new') 'Wrong UTF-8 file contents'
+        [IO.File]::WriteAllText("$base/album/conflict", 'original')
+        Check ((Invoke-FmUploadStep $session $dlg 3 N 'album/conflict') -ceq '3 FM_FILE') 'Late conflict missing'
+        Check ([IO.File]::ReadAllText("$base/album/conflict") -ceq 'original') 'Overwrote without approval'
+        Check ((Invoke-FmUploadStep $session $dlg 4 O 'album/conflict') -ceq '4 FM_OK') 'Approved overwrite failed'
+        Check ([IO.File]::ReadAllText("$base/album/conflict") -ceq 'approved') 'Approved contents missing'
+        Check ((Invoke-FmUploadStep $session $dlg 5 D 'album/empty') -ceq '5 FM_OK') 'Empty folder omitted by push'
+        Check ([IO.Directory]::Exists("$base/album/empty")) 'Empty folder not created'
+        Check ((Invoke-FmUploadStep $session $dlg 6 N 'album/missing') -ceq '6 FM_FAIL') 'Missing source accepted'
+    } finally { Stop-FmUploadSession $session }
+    'PASS upload shell protocol and UTF-8 pipe'
+}
 function Test-FixtureUploadClose($Serial) {
     $fixture.Checks++
     Check ($Serial -ceq 'fixture') 'Upload checks did not use the request device'
@@ -218,35 +252,45 @@ function Fm-Shell {
         $fixture.Stage = $Matches[1]
         return 'FM_OK'
     }
-    $path = Get-FixtureUploadPath $Command
-    if ($fixture.Remote[$path] -eq 'FM_LINK') { return 'FM_FAIL' }
-    if ($Command -match ' \|\| mkdir ') {
-        Check ($null -eq $fixture.Remote[$path] -or $fixture.Remote[$path] -eq 'FM_DIR') 'Commit tried to replace a file with a directory'
-        $fixture.Remote[$path] = 'FM_DIR'
-        return 'FM_OK'
-    }
-    if ($fixture.Remote.ContainsKey($path)) { return $fixture.Remote[$path] }
-    return 'FM_NEW'
+    throw "Unexpected upload command: $Command"
 }
-function Get-FixtureUploadPath([string]$Command) {
-    $match = [regex]::Match($Command, "if \[ -L \./'([^']+)' \]")
-    Check $match.Success 'Upload did not test for a link first'
-    $parents = @([regex]::Matches($Command, "&& cd \./'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
-    return '/sdcard/' + (($parents + $match.Groups[1].Value) -join '/')
+function Start-FmUploadSession($Owner, $Serial, $Base, $Stage) {
+    Check ($Serial -ceq 'fixture' -and $Base -ceq '/sdcard') 'Commit lost request device or directory'
+    Check (!$fixture.Active -and $Stage -and $Stage -ceq $fixture.Stage) 'Wrong upload stage'
+    $fixture.Sessions++
+    $fixture.Active=@{ Base=$Base }
+    return $fixture.Active
 }
-function Fm-ShellLong {
-    param($Serial, $Command, $Owner, $Status, $Tip)
-    Check ($Serial -ceq 'fixture' -and $Command.StartsWith("cd '/sdcard'")) 'Upload commit did not use the request device and directory'
-    $path = Get-FixtureUploadPath $Command
-    $staged = $fixture.Stage + $path.Substring('/sdcard'.Length)
-    Check ($Command.Contains((Fm-ShQuote $staged))) 'Commit did not use the staged file for this path'
-    if ($fixture.Remote[$path] -eq 'FM_FILE' -and $Command -notmatch 'mv -f ') {
-        return @{ Code=0; Output='FM_FILE'; Aborted=$false }
+function Invoke-FmUploadStep($Session, $Owner, $Id, $Action, $Path) {
+    [void]$fixture.Steps.Add("$Action $Path")
+    Check ($Session -eq $fixture.Active -and !$Owner.IsDisposed) 'Commit outside active session'
+    if ($null -ne $Session.LastId) { Check ($Id -eq $Session.LastId + 1) 'Repeated or missing commit ID' }
+    $Session.LastId=$Id
+    $target=$Session.Base + '/' + $Path
+    if ($Action -ceq 'D') {
+        Check (!$fixture.Remote[$target] -or $fixture.Remote[$target] -eq 'FM_DIR') 'Directory replaced a file'
+        $fixture.Remote[$target]='FM_DIR'
+        return "$Id FM_OK"
     }
-    Check ($Command.Contains('set -C;') -and $Command.Contains('cat ')) 'New file creation must refuse existing names'
-    [void]$fixture.Writes.Add($path)
-    $fixture.Remote[$path] = 'FM_FILE'
-    return @{ Code=0; Output='FM_OK'; Aborted=$false }
+    Check ($Action -cin @('O','N')) 'Unknown commit action'
+    Check ($Action -cne 'O' -or $fixture.Authorized.ContainsKey($Path)) 'Overwrite without path-specific approval'
+    if ($fixture.Remote[$target] -eq 'FM_FILE' -and $Action -ceq 'N') { return "$Id FM_FILE" }
+    Check ($fixture.Writes -cnotcontains $target) 'Replayed a completed upload'
+    [void]$fixture.Writes.Add($target)
+    $fixture.Remote[$target]='FM_FILE'
+    if ($fixture.Writes.Count -eq 1) {
+        switch ($fixture.CommitFault) {
+            'wrong-id' { return "$($Id + 1) FM_OK" }
+            'eof' { return $null }
+            'unexpected' { return "$Id FM_UNKNOWN" }
+            'close' { $dlg.IsDisposed=$true; $dlg.Visible=$false; $fixture.Closed=$true }
+        }
+    }
+    return "$Id FM_OK"
+}
+function Stop-FmUploadSession($Session) {
+    Check ($Session -eq $fixture.Active) 'Stopped a different upload session'
+    $fixture.Active=$null
 }
 function Invoke-FmShell {
     param($Owner, $Serial, $Command)
@@ -277,6 +321,7 @@ function Invoke-FmShell {
         $diagnostic = if ($fixture.Fault -eq 'stderr') { 'permission denied' } else { '' }
         return @{ Ok=($fixture.Fault -ne 'failed'); Lines=($lines + ''); Err=$diagnostic }
     }
+    Check (!$fixture.Active) 'Staging cleanup raced a live upload session'
     Check ($null -eq $Owner -and $Command -ceq ('rm -rf ' + (Fm-ShQuote $fixture.Stage))) 'Cleanup must target only the owned staging directory'
     $fixture.Stage=$null
     return @{ Ok=$true }
@@ -332,6 +377,38 @@ foreach ($case in @('new-file', 'overwrite-file', 'skip-file', 'cancel-file', 'n
         }
     }
     "PASS upload $case"
+}
+$flat = Join-Path $root 'flat'
+[void][IO.Directory]::CreateDirectory($flat)
+foreach ($name in 'a','b','c','d') { [IO.File]::WriteAllText((Join-Path $flat $name), 'fixture') }
+foreach ($fault in 'wrong-id','eof','unexpected','close','late-cancel','late-mixed') {
+    $null = Reset-Fixture ('commit-' + $fault)
+    $fixture.CommitFault=$fault
+    if ($fault -like 'late-*') {
+        $fixture.UploadLate=@('/sdcard/flat/a','/sdcard/flat/b','/sdcard/flat/c','/sdcard/flat/d')
+        $fixture.Choices=@('cancel')
+        if ($fault -eq 'late-mixed') { $fixture.Choices=@('overwrite','skip','cancel') }
+    }
+    $cancel = $fault -like 'late-*' -or $fault -eq 'close'
+    if ($cancel) { & $upload @($flat, $local) } else { & $upload @($flat) }
+    Check (!$fixture.Stage -and !$fixture.Active) "Leaked session or staging after $fault"
+    Check ($fixture.Sessions -eq 1 -and $fixture.Transfers -eq 1) "Started another plan after $fault"
+    if ($fault -like 'late-*') {
+        $mixed = $fault -eq 'late-mixed'
+        $expectedPrompts = if ($mixed) { 3 } else { 1 }
+        Check ($fixture.Prompts -eq $expectedPrompts -and $fixture.Errors -eq 0) "Late prompt count: $fault"
+        Check ($fixture.Writes.Count -eq [int]$mixed) "Skipped or cancelled file was written: $fault"
+        if ($mixed) {
+            Check ($fixture.Writes[0] -ceq ('/sdcard/' + $fixture.Confirmations[0][0])) 'Late approval went to another path'
+            Check ($fixture.Steps.Count -eq 5) 'Expected one directory, three conflicts and one approved retry'
+        } else { Check ($fixture.Steps.Count -eq 2) 'Commit continued after cancellation' }
+    } elseif ($fault -eq 'close') {
+        Check ($fixture.Closed -and !$fixture.Errors -and $fixture.Writes.Count -eq 1 -and $fixture.Steps.Count -eq 2) 'Close did not stop commit'
+    } else {
+        Check ($fixture.Errors -eq 1 -and !$fixture.Prompts) "Uncertain write reported success: $fault"
+        Check ($fixture.Writes.Count -eq 1 -and $fixture.Steps.Count -eq 2) "Continued or replayed uncertain write: $fault"
+    }
+    "PASS upload interrupted commit $fault"
 }
 foreach ($fault in @('duplicate','reordered','unknown','missing-row','missing-end','wrong-count','extra','failed','stderr','type-mismatch')) {
     $null = Reset-Fixture ('preflight-' + $fault)

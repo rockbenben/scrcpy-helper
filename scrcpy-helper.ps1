@@ -6709,37 +6709,119 @@ p() {
     $result.BadTarget = $null
     return $result
 }
-function Invoke-FmUploadEntry {
-    param($Owner, $Serial, [string]$Base, $Entry, [string]$Stage, [bool]$Overwrite, $Status)
-    if (-not $Stage) { return 'FM_FAIL' }
-    $parts = $Entry.Relative.Split('/')
-    $q = './' + (Fm-ShQuote $parts[-1])
-    # 逐级进入已检查的父目录，避免让上传沿着合并树里的链接走到别处。
-    $commands = @("cd $(Fm-ShQuote $Base) || exit 1")
-    for ($i = 0; $i -lt $parts.Count - 1; $i++) {
-        $parent = './' + (Fm-ShQuote $parts[$i])
-        $commands += "[ ! -L $parent ] && cd $parent || exit 1"
+# 一个暂存目录对应一个 shell。路径只通过 stdin 传数据，不拼进可执行脚本。
+# Assert-FmNames 已排除竖线和换行。每次只发一项，关窗后设备没有待执行的下一项。
+function Start-FmUploadSession {
+    param($Owner, $Serial, [string]$Base, [string]$Stage)
+    if (-not $Stage -or $Owner.IsDisposed -or -not $Owner.Visible) { return }
+    # adb push 可能省略空目录，D 以本地清单为准，暂存区若有同名项则必须是目录。
+    $worker = @'
+commit() {
+  cd "$base" || return 1;
+  dir=$stage;
+  path=$rel;
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 1;
+  while [ "${path#*/}" != "$path" ]; do
+    parent=${path%%/*};
+    dir="$dir/$parent";
+    [ ! -L "$dir" ] && [ ! -L "./$parent" ] && cd "./$parent" || return 1;
+    path=${path#*/};
+  done;
+  q="./$path";
+  src="$dir/$path";
+  [ ! -L "$q" ] && [ ! -L "$src" ] || return 1;
+  if [ "$op" = D ]; then
+    [ ! -e "$src" ] || [ -d "$src" ] || return 1;
+    [ -d "$q" ] || mkdir "$q";
+    return;
+  fi;
+  [ -f "$src" ] || return 1;
+  if [ -f "$q" ]; then
+    if [ "$op" = N ]; then result=FM_FILE; return 0; fi;
+    mv -f "$src" ./ || return 1;
+  else
+    [ ! -e "$q" ] && (set -C; cat "$src" > "$q") || return 1;
+    touch -r "$src" "$q" 2>/dev/null || :;
+  fi;
+};
+while IFS='|' read -r id op rel; do
+  case "$op" in D|N|O) :;; *) exit 1;; esac;
+  result=FM_OK;
+  commit || { echo "$id FM_FAIL"; exit 1; };
+  echo "$id $result" || exit 1;
+done
+'@
+    $command = "base=$(Fm-ShQuote $Base); stage=$(Fm-ShQuote $Stage); " + ($worker -replace "`r?`n", ' ')
+    $argv = @(Get-FmShellArgs $Serial $command)
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $adb
+    $psi.Arguments = (@($argv | ForEach-Object { Fm-WinArg $_ }) -join ' ')
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $p = [Diagnostics.Process]::Start($psi)
+    [void]$p.StandardError.ReadToEndAsync()
+    return $p
+}
+
+function Stop-FmUploadSession {
+    param($Session)
+    if (-not $Session) { return }
+    try {
+        $Session.StandardInput.Close()
+        if (-not $Session.WaitForExit(300)) { $Session.Kill() }
+    } catch { try { $Session.Kill() } catch {} }
+    finally { $Session.Dispose() }
+}
+
+function Invoke-FmUploadStep {
+    param($Session, $Owner, $Id, $Action, $Path)
+    [Windows.Forms.Application]::DoEvents()
+    if ($Owner.IsDisposed -or -not $Owner.Visible) { return }
+    # 5.1 的 StandardInput 默认使用控制台编码，直接发 UTF-8 和 LF。
+    $bytes = [Text.Encoding]::UTF8.GetBytes("$Id|$Action|$Path`n")
+    $Session.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+    $Session.StandardInput.BaseStream.Flush()
+    $line = $Session.StandardOutput.ReadLineAsync()
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $line.Wait(20)) {
+        [Windows.Forms.Application]::DoEvents()
+        if ($Owner.IsDisposed -or -not $Owner.Visible) { return }
+        if ($Action -eq 'D' -and $clock.ElapsedMilliseconds -gt 15000) { return }
     }
-    $guard = "if [ -L $q ]; then echo FM_FAIL;"
-    if ($Entry.IsDir) {
-        $commands += "$guard elif [ -d $q ] || mkdir $q; then echo FM_OK; else echo FM_FAIL; fi"
-    } else {
-        $source = Fm-ShQuote (Fm-ChildPath $Stage $Entry.Relative)
-        # 已授权文件按原名移入已定位的父目录。新文件用独占创建，覆盖检查到真正写入之间也不能覆盖原件。
-        $replace = if ($Overwrite) { "mv -f $source ./ && echo FM_OK" } else { 'echo FM_FILE' }
-        $commands += "$guard elif [ ! -f $source ] || [ -L $source ]; then echo FM_FAIL; elif [ -f $q ]; then $replace; elif [ -e $q ]; then echo FM_FAIL; elif (set -C; cat $source > $q); then touch -r $source $q 2>/dev/null; echo FM_OK; else echo FM_FAIL; fi"
-    }
-    $command = $commands -join '; '
-    if (-not $Entry.IsDir) {
-        $result = Fm-ShellLong $Serial $command $Owner $Status "正在上传：$($Entry.Relative)"
-        if ($result.Aborted -or $result.Code -ne 0) { return 'FM_FAIL' }
-        $lines = @($result.Output -split "`r?`n")
-    } else {
-        $lines = @(Fm-Shell $Serial $command $Owner)
-    }
-    $markers = @($lines | Where-Object { $_ -cmatch '^FM_(NEW|DIR|FILE|OK|FAIL)$' })
-    if ($markers.Count -eq 1) { return $markers[0] }
-    return 'FM_FAIL'
+    return $line.Result
+}
+
+function Invoke-FmUploadCommit {
+    param($Owner, $Serial, $Base, $Plan, $Stage, $Approved, $Skipped, $Status)
+    $session = $null
+    $id = 0
+    $path = $Plan.Name
+    try {
+        $session = Start-FmUploadSession $Owner $Serial $Base $Stage
+        if (-not $session) { return @{ Failed=$path } }
+        foreach ($entry in $Plan.Entries) {
+            $path = $entry.Relative
+            if ($Skipped.ContainsKey($path)) { continue }
+            $action = if ($entry.IsDir) { 'D' } elseif ($Approved.ContainsKey($path)) { 'O' } else { 'N' }
+            $Status.Text = "正在上传：$path"
+            while ($true) {
+                if ($Owner.IsDisposed -or -not $Owner.Visible) { return @{ Failed=$path } }
+                $id++
+                $line = Invoke-FmUploadStep $session $Owner $id $action $path
+                if ($Owner.IsDisposed -or -not $Owner.Visible) { return @{ Failed=$path } }
+                if ($line -ceq "$id FM_OK") { break }
+                # 仅在设备明确表示尚未写入时，才允许为当前路径重新授权。
+                if ($action -ne 'N' -or $line -cne "$id FM_FILE") { return @{ Failed=$path } }
+                $choice = Fm-ConfirmOverwrite $Owner '上传' @($path) "手机上的 $Base"
+                if ($choice -eq 'skip') { break }
+                if ($choice -ne 'overwrite') { return @{ Aborted=$true } }
+                $action = 'O'
+            }
+        }
+        return @{ Ok=$true }
+    } catch { return @{ Failed=$path } }
+    finally { Stop-FmUploadSession $session }
 }
 function Assert-FmLocalPath {
     param([string]$Path)
@@ -7151,28 +7233,10 @@ function Invoke-FmUploadRequest {
                 $r = Fm-Transfer (@('-s', $batchSerial, 'push', $plan.Local, $stagedItem)) $dlg $lblInfo "正在上传 ($i/$($list.Count))：$name" $progState
                 if ($r.Aborted -or $dlg.IsDisposed -or -not $dlg.Visible) { $aborted = $true; break }
                 if (-not $r.Ok) { $fail += "$name → $($r.Detail)"; continue }
-                $itemOk = $true
-                foreach ($entry in $plan.Entries) {
-                    if ($dlg.IsDisposed -or -not $dlg.Visible) { $aborted = $true; break }
-                    $path = $entry.Relative
-                    if ($skipped.ContainsKey($path)) { continue }
-                    $result = Invoke-FmUploadEntry $dlg $batchSerial $batchPath $entry $stage ($approved.ContainsKey($path)) $lblInfo
-                    if ($dlg.IsDisposed -or -not $dlg.Visible) { $aborted = $true; break }
-                    if ($result -eq 'FM_FILE') {
-                        $choice = Fm-ConfirmOverwrite $dlg '上传' @($path) "手机上的 $batchPath"
-                        if ($choice -eq 'cancel' -or $dlg.IsDisposed -or -not $dlg.Visible) { $aborted = $true; break }
-                        if ($choice -eq 'skip') { continue }
-                        $result = Invoke-FmUploadEntry $dlg $batchSerial $batchPath $entry $stage $true $lblInfo
-                        if ($dlg.IsDisposed -or -not $dlg.Visible) { $aborted = $true; break }
-                    }
-                    if ($result -ne 'FM_OK') {
-                        $fail += "$path → 无法安全写入目标"
-                        $itemOk = $false
-                        break
-                    }
-                }
-                if ($aborted) { break }
-                if ($itemOk) { $okN++ }
+                $commit = Invoke-FmUploadCommit $dlg $batchSerial $batchPath $plan $stage $approved $skipped $lblInfo
+                if ($commit.Aborted -or $dlg.IsDisposed -or -not $dlg.Visible) { $aborted = $true; break }
+                if ($commit.Ok) { $okN++ }
+                else { $fail += "$($commit.Failed) → 无法安全写入目标" }
             } finally {
                 # 暂存文件由本批拥有，关掉文件窗口后也要尝试清理。
                 $cleanup = Invoke-FmShell $null $batchSerial "rm -rf $qStage"
