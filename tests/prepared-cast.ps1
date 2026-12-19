@@ -11,12 +11,12 @@ $metrics.ReadLine('INFO: Renderer: direct3d11')
 if ($metrics.Renderer -cne 'direct3d11') { throw 'Actual renderer missing' }
 $metrics.ReadLine('INFO: Texture (D3D11VA): 1080x2400')
 $metrics.ReadLine('INFO: 42 fps (+1 frames skipped)')
-if ($metrics.Summary -notlike '42 FPS *1080x2400*D3D11VA*') { throw $metrics.Summary }
+if ($metrics.Summary -ne '42 FPS · 硬件解码' -or $metrics.Details -notlike '*纹理尺寸 1080×2400*D3D11VA*direct3d11*') { throw $metrics.Details }
 $metrics.ReadLine('INFO: Texture: 2400x1080')
 $metrics.ReadLine('INFO: 0 fps')
-if ($metrics.Summary -notlike '0 FPS *2400x1080*' -or $metrics.Summary.Contains('D3D11VA')) { throw $metrics.Summary }
+if ($metrics.Summary -ne '暂无新帧 · 软件解码' -or $metrics.Details -notlike '0 FPS *2400×1080*' -or $metrics.Details.Contains('D3D11VA')) { throw $metrics.Details }
 $metrics.ReadLine('INFO: FPS counter stopped')
-if ($metrics.Summary -notlike '-- FPS *') { throw $metrics.Summary }
+if ($metrics.Summary -ne '等待采样 · 软件解码') { throw $metrics.Summary }
 foreach ($name in 'Update-PreparedCast','Cancel-PreparedCast','Get-RecordingStatus','Update-StartupStatus') {
     $fn=$ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name },$true)
     . ([scriptblock]::Create($fn.Extent.Text))

@@ -2614,7 +2614,7 @@ namespace Native {
 public sealed class CastMetrics {
     readonly object sync = new object();
     readonly Stopwatch age = new Stopwatch();
-    string fps, texture = "分辨率未知 · 解码未知";
+    string fps, texture, decoder;
     public volatile string Renderer;
 
     public void ReadLine(string line) {
@@ -2632,16 +2632,36 @@ public sealed class CastMetrics {
                 age.Reset();
             } else {
                 var size = Regex.Match(line, @"^INFO: Texture(?: \((D3D11VA)\))?: (\d+x\d+)$");
-                if (size.Success)
-                    texture = size.Groups[2].Value + (size.Groups[1].Success ? " · D3D11VA 硬解" : " · 软解");
+                if (size.Success) {
+                    // D3D11VA 输出的纹理可能包含为对齐补齐的像素，不能当成可见画面尺寸。
+                    texture = size.Groups[2].Value.Replace('x', '×');
+                    decoder = size.Groups[1].Value;
+                }
             }
         }
     }
 
+    bool HasSample { get { return age.IsRunning && age.ElapsedMilliseconds < 4000; } }
+
     public string Summary {
         get {
             lock (sync) {
-                return (age.IsRunning && age.ElapsedMilliseconds < 4000 ? fps : "--") + " FPS · " + texture;
+                string rate = !HasSample ? "等待采样" : fps == "0" ? "暂无新帧" : fps + " FPS";
+                if (texture == null) return rate;
+                return rate + (decoder.Length > 0 ? " · 硬件解码" : " · 软件解码");
+            }
+        }
+    }
+
+    public string Details {
+        get {
+            lock (sync) {
+                string details = HasSample ? fps + " FPS" : "等待采样";
+                if (texture != null)
+                    details += " · 纹理尺寸 " + texture + (decoder.Length > 0 ? " · " + decoder + " 硬解" : " · 软件解码");
+                if (Renderer != null) details += " · 渲染后端 " + Renderer;
+                if (HasSample && fps == "0") details += "\r\n画面静止时，帧率可能为 0。";
+                return details;
             }
         }
     }
@@ -4966,7 +4986,7 @@ function Show-Settings {
     foreach ($nud in @($nudSize, $nudFps, $nudBit)) { $nud.Add_ValueChanged($syncPreset) }
     $x = 14
     foreach ($preset in @(
-        @{ Name='低延迟'; Size=1280; Fps=60; Rate=6 },
+        @{ Name='均衡'; Size=$defaults.maxSize; Fps=$defaults.maxFps; Rate=$defaults.bitRate },
         @{ Name='高清'; Size=1920; Fps=60; Rate=12 },
         @{ Name='流畅'; Size=1280; Fps=60; Rate=4 },
         @{ Name='低功耗'; Size=960; Fps=30; Rate=3 }
@@ -4974,7 +4994,9 @@ function Show-Settings {
         $btnPreset = New-SecondaryBtn $preset.Name $x 40 90 32
         $btnPreset.Tag = $preset
         $presetButtons += $btnPreset
-        $tt.SetToolTip($btnPreset, "$($preset.Size) px · $($preset.Fps) 帧/秒 · $($preset.Rate) Mbps · H.264")
+        $fpsTip = if ($preset.Fps) { "$($preset.Fps) 帧/秒" } else { '帧率不限' }
+        $rateTip = if ($preset.Rate) { "$($preset.Rate) Mbps" } else { '默认码率' }
+        $tt.SetToolTip($btnPreset, "$($preset.Size) px · $fpsTip · $rateTip · H.264")
         $btnPreset.Add_Click({
             $p = $this.Tag
             $nudSize.Value = $p.Size
@@ -5058,7 +5080,7 @@ function Show-Settings {
     $tabPerf.Controls.AddRange(@(
         (New-Lbl '性能预设' 14 10), $capPreset,
         (New-Caption '选用预设后，可在「常用」和「画面」微调。保存后下次启动生效。' 14 106),
-        $chkMonitor, (New-Caption '查看投屏和独立窗口的帧率、分辨率与解码方式。' 14 169),
+        $chkMonitor, (New-Caption '查看帧率和解码方式，悬停在会话栏可看纹理尺寸和渲染后端。' 14 169),
         $capMonitor,
         (New-Lbl '手机视频编码器' 14 213), $cbEncoder, $btnEncoders, $capEncoder))
 
@@ -9170,13 +9192,14 @@ try {
         $g = $e.Graphics; $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
         $s = $script:dpiScale
         $dotSz = [float](7 * $s)
-        $db = New-Object System.Drawing.SolidBrush($cRed)
+        $db = New-Object System.Drawing.SolidBrush($p.ForeColor)
         $g.FillEllipse($db, [float](10 * $s), [float](($p.ClientSize.Height - $dotSz) / 2.0), $dotSz, $dotSz); $db.Dispose()
     })
     $sessLine = New-Object System.Windows.Forms.Panel; $sessLine.Location = New-Object System.Drawing.Point(0, 0); $sessLine.Size = New-Object System.Drawing.Size(488, 1); $sessLine.BackColor = $cLine
     $lblSession = New-Lbl '' 25 8
     $lblSession.AutoSize = $false; $lblSession.Size = New-Object System.Drawing.Size(374, 18)
     $lblSession.AutoEllipsis = $true
+    $lblSession.TextAlign = 'MiddleLeft'
     $lblSession.ForeColor = $cRed; $lblSession.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5, [System.Drawing.FontStyle]::Bold)
     $btnQuickStop = New-SecondaryBtn '■ 停止' 408 4 70 26
     $btnQuickStop.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5, [System.Drawing.FontStyle]::Bold)
@@ -9372,6 +9395,10 @@ try {
         $ringName = if ($ringActive -and $ring.DeviceName) { $ring.DeviceName } else { '手机' }
         $showSess = ($activeProcs.Count -gt 0 -or $ringActive)
         if ($showSess) {
+            $alert = $recCount -gt 0 -or $ringActive
+            $pnlSession.BackColor = if ($alert) { $cRedStripBg } else { $cGreenBg }
+            $pnlSession.ForeColor = if ($alert) { $cRed } else { $cGreen }
+            $lblSession.ForeColor = $pnlSession.ForeColor
             if ($activeProcs.Count -gt 0) {
                 $camCount = @($script:camSessions | Where-Object { -not $_.Stopped -and $_.Proc -and -not (Test-ProcessExited $_.Proc) }).Count
                 $firstSerial = [string]$activeProcs[0].Serial
@@ -9382,10 +9409,12 @@ try {
                     } elseif ($camCount -gt 0) {
                         $sessText = "摄像头运行中 · $firstName"
                     } else {
-                        if ($activeProcs[0].Metrics) { $firstName = "$($activeProcs[0].Metrics.Summary) · $firstName" }
                         $sessText = if ($activeProcs[0].MirrorWindow -and (!$activeProcs[0].MirrorWindow.Seen -or
                             ($activeProcs[0].Gate -and !($activeProcs[0].Gate.Frame -and $activeProcs[0].Gate.Texture)))) {
                             "等待投屏画面 · $firstName"
+                        } elseif ($activeProcs[0].Metrics) {
+                            $targetName = if ($firstSerial -cne $script:uiState.SelectedSerial) { " · $firstName" }
+                            "投屏中$targetName · $($activeProcs[0].Metrics.Summary)"
                         } else { "投屏中 · $firstName" }
                     }
                 } else {
@@ -9396,8 +9425,8 @@ try {
                 }
                 $details = @(foreach ($item in $activeProcs) {
                     if ($item.Metrics) {
-                        $backend = if ($item.Metrics.Renderer) { " · 渲染后端 $($item.Metrics.Renderer)" }
-                        "$($item.Serial)（进程 $($item.Proc.Id)） · $($item.Metrics.Summary)$backend"
+                        $instance = if ($activeProcs.Count -gt 1) { "（进程 $($item.Proc.Id)）" }
+                        "$($item.Serial)$instance · $($item.Metrics.Details)"
                     }
                 })
                 if ($details.Count -and $activeProcs.Count -gt 1) { $sessText += ' · 悬停查看性能' }
@@ -9889,7 +9918,7 @@ try {
         foreach ($opt in @(
             @{ Text = '原画（不限制）'; Val = 0 },
             @{ Text = '1920 px（超清）'; Val = 1920 },
-            @{ Text = '1496 px（均衡推荐）'; Val = 1496 },
+            @{ Text = '1496 px（默认）'; Val = 1496 },
             @{ Text = '1280 px（更流畅）'; Val = 1280 },
             @{ Text = '960 px（弱网省流）'; Val = 960 }
         )) {

@@ -399,6 +399,13 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
         $visibleId = $scrcpyProcs[0].Proc.Id
         & $syncLiveSession
         Check ($pnlSession.Visible -and $lblSession.Text -like '投屏中*') 'Visible mirror was missing'
+        $script:uiState = @{ SelectedSerial=$address }
+        $scrcpyProcs[0] | Add-Member Metrics @{ Summary='暂无新帧 · 硬件解码'; Details='0 FPS' }
+        & $syncLiveSession
+        Check ($lblSession.Text -eq '投屏中 · 暂无新帧 · 硬件解码') 'Monitor repeated device or exposed raw counters'
+        $script:uiState.SelectedSerial = 'another-phone'
+        & $syncLiveSession
+        Check ($lblSession.Text -like '投屏中 · Test phone · *') 'Monitor hid a different device'
         $visibleId = 0
         & $syncLiveSession
         Check (-not $pnlSession.Visible -and $tray.Text -eq 'scrcpy 投屏助手') 'Closed mirror with lingering process still shown as active'

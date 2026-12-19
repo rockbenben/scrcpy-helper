@@ -438,11 +438,13 @@ try {
             Check ($nav.SelectedItem -eq '性能') 'Performance shortcut failed'
             $perf = $tabs[$nav.SelectedIndex]
             Check $perf.Visible 'Performance panel hidden'
-            foreach ($profile in @(@('低延迟',1280,60,6), @('高清',1920,60,12), @('流畅',1280,60,4))) {
+            foreach ($profile in @(@('高清',1920,60,12), @('流畅',1280,60,4))) {
                 ($perf.Controls | Where-Object Text -eq $profile[0]).PerformClick()
                 $summary = "$($profile[1]) px  ·  $($profile[2]) 帧/秒  ·  $($profile[3]) Mbps  ·  H.264"
                 Check ($perf.Controls.Text -contains $summary) "Wrong preset summary for $($profile[0])"
             }
+            ($perf.Controls | Where-Object Text -eq '均衡').PerformClick()
+            Check ($perf.Controls.Text -contains '1496 px  ·  帧率不限  ·  默认码率  ·  H.264') 'Balanced preset did not restore default video settings'
             $codec = $tabs[$nav.Items.IndexOf('画面')].Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.Items.Contains('H.265') }
             $encoder = $perf.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] }
             $codec.SelectedIndex = 1
