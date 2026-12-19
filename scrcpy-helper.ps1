@@ -6697,6 +6697,7 @@ p() {
             $type = $Matches[1]
             if ($type -eq 'NEW') {
                 if ($entry.IsDir -and (-not $missing -or -not $entry.Relative.StartsWith($missing, [StringComparison]::Ordinal))) {
+                    if ($i -eq 0) { $result.NewRoot = $true }
                     $result.NeedsDirectory = $true
                     $missing = $entry.Relative + '/'
                 }
@@ -6731,22 +6732,22 @@ commit() {
   q="./$path";
   src="$dir/$path";
   [ ! -L "$q" ] && [ ! -L "$src" ] || return 1;
-  if [ "$op" = D ]; then
+  if [ "$op" = D ] || [ "$op" = X ]; then
     [ ! -e "$src" ] || [ -d "$src" ] || return 1;
-    [ -d "$q" ] || mkdir "$q";
+    { [ "$op" = D ] && [ -d "$q" ]; } || mkdir "$q";
     return;
   fi;
   [ -f "$src" ] || return 1;
   if [ -f "$q" ]; then
     if [ "$op" = N ]; then result=FM_FILE; return 0; fi;
-    mv -f "$src" ./ || return 1;
+    [ "$op" = O ] && mv -f "$src" ./ || return 1;
   else
     [ ! -e "$q" ] && (set -C; cat "$src" > "$q") || return 1;
     touch -r "$src" "$q" 2>/dev/null || :;
   fi;
 };
 while IFS='|' read -r id op rel; do
-  case "$op" in D|N|O) :;; *) exit 1;; esac;
+  case "$op" in D|N|O|X|C) :;; *) exit 1;; esac;
   result=FM_OK;
   commit || { echo "$id FM_FAIL"; exit 1; };
   echo "$id $result" || exit 1;
@@ -6788,9 +6789,39 @@ function Invoke-FmUploadStep {
     while (-not $line.Wait(20)) {
         [Windows.Forms.Application]::DoEvents()
         if ($Owner.IsDisposed -or -not $Owner.Visible) { return }
-        if ($Action -eq 'D' -and $clock.ElapsedMilliseconds -gt 15000) { return }
+        if ($Action -in 'D','X' -and $clock.ElapsedMilliseconds -gt 15000) { return }
     }
     return $line.Result
+}
+
+# 仅处理已验包的单层新目录。mkdir 独占根目录，toybox tar -k 排他创建文件。
+# mv -nT 在部分 Android 上仍会使用允许覆盖的 renameat2，不能用来消除检查与写入间的竞争。
+function Invoke-FmNewDirectoryCommit {
+    param($Owner, $Serial, $Base, $Stage, $Plan)
+    # 先固定包的文件描述符，探测与复验通过 /proc 独立读取，提取不再按路径重开。
+    $worker = @'
+cd "$stage" && [ ! -L "$stage" ] && [ ! -L .fm.tar ] && [ -f .fm.tar ] || exit 1;
+exec 3< .fm.tar || exit 1;
+[ -r /proc/self/fd/0 ] <&3 || { echo FM_SERIAL; exit 0; };
+sum=$(sha256sum /proc/self/fd/0 <&3) || exit 1;
+[ "${sum%% *}" = "$expected" ] || exit 1;
+opts="--strip-components=2 --exclude=.fm-check";
+toybox tar -tkf /proc/self/fd/0 $opts <&3 >/dev/null 2>&1 || { echo FM_SERIAL; exit 0; };
+[ ! -L "$name" ] && [ -d "$name" ] && [ ! -L .fm-check ] || exit 1;
+links=$(find "$name" -type l) && [ -z "$links" ] || exit 1;
+cd "$base" && mkdir "$name" && [ ! -L "$name" ] && cd "$name" || exit 1;
+toybox tar -xkf - $opts <&3 || exit 1;
+cd "$base" && [ ! -L "$name" ] && sha256sum -c "$stage/.fm-check" >/dev/null && echo FM_CREATED
+'@
+    $command = "base=$(Fm-ShQuote $Base); stage=$(Fm-ShQuote $Stage); name=$(Fm-ShQuote ('./' + $Plan.Name)); expected=$($Plan.PackedHash); " + ($worker -replace "`r?`n", ' ')
+    $check = Invoke-FmShell $Owner $Serial $command
+    if ($check.Cancelled -or $Owner.IsDisposed -or -not $Owner.Visible) { return @{ Aborted=$true } }
+    $reply = @($check.Lines | Where-Object { $_ })
+    if ($check.Ok -and -not $check.Err -and $reply.Count -eq 1) {
+        if ($reply[0] -ceq 'FM_SERIAL') { return }
+        if ($reply[0] -ceq 'FM_CREATED') { return @{ Ok=$true } }
+    }
+    return @{ Failed=$Plan.Name }
 }
 
 function Invoke-FmUploadCommit {
@@ -6799,12 +6830,20 @@ function Invoke-FmUploadCommit {
     $id = 0
     $path = $Plan.Name
     try {
+        $exclusive = $Plan.NewRoot -and -not $Plan.Conflicts.Count
+        if ($exclusive -and $Plan.PackedHash -and $Plan.Entries.Where({ $_.IsDir }, 'First', 2).Count -eq 1 -and
+            $Plan.Entries.Relative -notcontains "$path/.fm-check") {
+            $Status.Text = "正在上传：$path"
+            $result = Invoke-FmNewDirectoryCommit $Owner $Serial $Base $Stage $Plan
+            if ($null -ne $result) { return $result }
+        }
         $session = Start-FmUploadSession $Owner $Serial $Base $Stage
         if (-not $session) { return @{ Failed=$path } }
         foreach ($entry in $Plan.Entries) {
             $path = $entry.Relative
             if ($Skipped.ContainsKey($path)) { continue }
-            $action = if ($entry.IsDir) { 'D' } elseif ($Approved.ContainsKey($path)) { 'O' } else { 'N' }
+            $action = if ($exclusive) { if ($entry.IsDir) { 'X' } else { 'C' } }
+                      elseif ($entry.IsDir) { 'D' } elseif ($Approved.ContainsKey($path)) { 'O' } else { 'N' }
             $Status.Text = "正在上传：$path"
             while ($true) {
                 if ($Owner.IsDisposed -or -not $Owner.Visible) { return @{ Failed=$path } }
@@ -7266,7 +7305,7 @@ function Invoke-FmPackedUpload {
         $reply = @($check.Lines | Where-Object { $_ })
         if ($check.Ok -and -not $check.Err -and $reply.Count -eq 1) {
             if ($reply[0] -ceq 'FM_DIRECT') { return }
-            if ($reply[0] -ceq 'FM_PACKED') { return @{ Ok=$true } }
+            if ($reply[0] -ceq 'FM_PACKED') { $Plan.PackedHash = $pack.Hash; return @{ Ok=$true } }
         }
         return @{ Ok=$false; Detail='上传包解压或校验失败' }
     } catch { return @{ Ok=$false; Detail=$_.Exception.Message } }
@@ -7306,7 +7345,7 @@ function Invoke-FmUploadRequest {
             $badTarget = $check.BadTarget
             $conflicts = $check.Conflicts.ToArray()
             if ($badTarget) { $fail += "$badTarget → 无法安全写入目标"; continue }
-            $plans += @{ Local=$f; Name=$name; Entries=$snapshot.Entries; Conflicts=$conflicts; NeedsDirectory=$check.NeedsDirectory }
+            $plans += @{ Local=$f; Name=$name; Entries=$snapshot.Entries; Conflicts=$conflicts; NeedsDirectory=$check.NeedsDirectory; NewRoot=$check.NewRoot }
         }
         $approved = @{}
         $skipped = @{}

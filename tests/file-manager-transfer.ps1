@@ -238,6 +238,21 @@ foreach ($phase in @('snapshot', 'transfer', 'conflicts', 'copy')) {
         Check ([IO.Directory]::Exists("$base/album/empty")) 'Empty folder not created'
         Check ((Invoke-FmUploadStep $session $dlg 6 N 'album/missing') -ceq '6 FM_FAIL') 'Missing source accepted'
     } finally { Stop-FmUploadSession $session }
+    foreach ($op in 'X','C') {
+        $session = Start-FmUploadSession $dlg 'fixture' $base $stage
+        try {
+            if ($op -eq 'X') {
+                Check ((Invoke-FmUploadStep $session $dlg 1 X 'fresh') -ceq '1 FM_OK') 'Exclusive mkdir failed'
+                Check ((Invoke-FmUploadStep $session $dlg 2 X 'fresh') -ceq '2 FM_FAIL') 'Exclusive mkdir merged an existing directory'
+            } else {
+                [IO.File]::WriteAllText("$stage/album/first", 'first')
+                Check ((Invoke-FmUploadStep $session $dlg 1 C 'album/first') -ceq '1 FM_OK') 'Exclusive create failed'
+                [IO.File]::WriteAllText("$stage/album/first", 'second')
+                Check ((Invoke-FmUploadStep $session $dlg 2 C 'album/first') -ceq '2 FM_FAIL') 'Exclusive create overwrote a file'
+                Check ([IO.File]::ReadAllText("$base/album/first") -ceq 'first') 'Existing file modified'
+            }
+        } finally { Stop-FmUploadSession $session }
+    }
     'PASS upload shell protocol and UTF-8 pipe'
 }
 function Test-FixtureUploadClose($Serial) {
@@ -272,12 +287,13 @@ function Invoke-FmUploadStep($Session, $Owner, $Id, $Action, $Path) {
     if ($null -ne $Session.LastId) { Check ($Id -eq $Session.LastId + 1) 'Repeated or missing commit ID' }
     $Session.LastId=$Id
     $target=$Session.Base + '/' + $Path
-    if ($Action -ceq 'D') {
+    if ($Action -cin 'X','C' -and $fixture.Remote[$target]) { return "$Id FM_FAIL" }
+    if ($Action -cin 'D','X') {
         Check (!$fixture.Remote[$target] -or $fixture.Remote[$target] -eq 'FM_DIR') 'Directory replaced a file'
         $fixture.Remote[$target]='FM_DIR'
         return "$Id FM_OK"
     }
-    Check ($Action -cin @('O','N')) 'Unknown commit action'
+    Check ($Action -cin @('O','N','C')) 'Unknown commit action'
     Check ($Action -cne 'O' -or $fixture.Authorized.ContainsKey($Path)) 'Overwrite without path-specific approval'
     if ($fixture.Remote[$target] -eq 'FM_FILE' -and $Action -ceq 'N') { return "$Id FM_FILE" }
     Check ($fixture.Writes -cnotcontains $target) 'Replayed a completed upload'
@@ -300,8 +316,21 @@ function Stop-FmUploadSession($Session) {
 function Invoke-FmShell {
     param($Owner, $Serial, $Command)
     if ($Owner) {
+        if ($Command.Contains('FM_CREATED')) {
+            $fixture.Whole++
+            Check ($fixture.Whole -eq 1 -and $fixture.Digest -and $Command.Contains($fixture.Digest)) 'Unverified archive or replay'
+            switch ($fixture.WholeMode) {
+                'success' { return @{ Ok=$true; Lines=@('FM_CREATED') } }
+                'unsupported' { return @{ Ok=$true; Lines=@('FM_SERIAL') } }
+                'cancel' { return @{ Cancelled=$true } }
+                'ambiguous' { return @{ Ok=$true; Lines=@('FM_CREATED','FM_SERIAL') } }
+                'failure' { return @{ Ok=$false; Lines=@('FM_SERIAL') } }
+                default { throw 'Unexpected whole directory commit' }
+            }
+        }
         if ($Command.Contains('FM_PACKED')) {
             Check ($fixture.Temp -and $Command.Contains((Get-FileHash $fixture.Temp).Hash.ToLowerInvariant())) 'Unbound archive verification'
+            $fixture.Digest = (Get-FileHash $fixture.Temp).Hash.ToLowerInvariant()
             switch ($fixture.PackMode) {
                 'unsupported' { return @{ Ok=$true; Lines=@('FM_DIRECT') } }
                 'failed' { return @{ Ok=$false; Lines=@('FM_PACKED') } }
@@ -375,6 +404,7 @@ try { New-FmUploadPack $plan @{} $archive @{} } catch { $blocked = $true }
 Check $blocked 'Unsafe member accepted'
 foreach ($mode in 'ok','unsupported','failed','cancelled','ambiguous','close') {
     $null = Reset-Fixture "pack-$mode"
+    $fixture.Remote['/sdcard/packed']='FM_DIR'
     $fixture.PackMode=$mode
     $fixture.CloseDuringPush=($mode -eq 'close')
     & $upload @($album)
@@ -386,6 +416,19 @@ foreach ($mode in 'ok','unsupported','failed','cancelled','ambiguous','close') {
         Check (!$fixture.Sessions -and !$fixture.Writes.Count -and $fixture.Errors -eq [int]($mode -in 'failed','ambiguous')) "Pack failure entered commit: $mode"
     }
     Write-Host "PASS upload pack $mode"
+}
+foreach ($mode in 'success','unsupported','cancel','ambiguous','failure','nested') {
+    $null = Reset-Fixture "whole-$mode"
+    $fixture.WholeMode=$mode
+    $fixture.Whole=0
+    if ($mode -eq 'nested') { [void][IO.Directory]::CreateDirectory("$album/empty") }
+    & $upload @($album)
+    Check ($fixture.Whole -eq [int]($mode -ne 'nested') -and !$fixture.Prompts -and !$fixture.Stage) "Wrong whole commit route: $mode"
+    Check ($fixture.Errors -eq [int]($mode -in 'failure','ambiguous')) "Wrong whole commit status: $mode"
+    if ($mode -in 'unsupported','nested') {
+        Check ($fixture.Sessions -eq 1 -and $fixture.Writes.Count -eq 34 -and $fixture.Steps[0] -eq 'X packed') 'Missing exclusive fallback'
+    } else { Check (!$fixture.Sessions) 'Unexpected replay after directory commit' }
+    "PASS whole directory $mode"
 }
 $local = Join-Path $root '照片 01.txt'; [IO.File]::WriteAllText($local, 'fixture')
 $folder = Join-Path $root 'upload-folder'; [void][IO.Directory]::CreateDirectory($folder)
@@ -470,6 +513,7 @@ $flat = Join-Path $root 'flat'
 foreach ($name in 'a','b','c','d') { [IO.File]::WriteAllText((Join-Path $flat $name), 'fixture') }
 foreach ($fault in 'wrong-id','eof','unexpected','close','late-cancel','late-mixed') {
     $null = Reset-Fixture ('commit-' + $fault)
+    $fixture.Remote['/sdcard/flat']='FM_DIR'
     $fixture.CommitFault=$fault
     if ($fault -like 'late-*') {
         $fixture.UploadLate=@('/sdcard/flat/a','/sdcard/flat/b','/sdcard/flat/c','/sdcard/flat/d')
