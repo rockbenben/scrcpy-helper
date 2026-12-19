@@ -4602,9 +4602,9 @@ function Show-Settings {
     $nav.Location = New-Object System.Drawing.Point(16, 14)
     $nav.Size = New-Object System.Drawing.Size(110, 352)
     $nav.BorderStyle = 'None'; $nav.BackColor = $cPaper
-    $nav.DrawMode = 'OwnerDrawFixed'; $nav.ItemHeight = 33; $nav.IntegralHeight = $false
+    $nav.DrawMode = 'OwnerDrawFixed'; $nav.ItemHeight = 42; $nav.IntegralHeight = $false
     # Control.Scale 不缩放自绘列表的行高，等 Set-DpiScale 完成后再同步。
-    $dlg.Add_Load({ $nav.ItemHeight = [int](33 * $script:dpiScale) })
+    $dlg.Add_Load({ $nav.ItemHeight = [int](42 * $script:dpiScale) })
     $nav.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10.5)
     $nav.Add_DrawItem({
         param($navSender, $e)
@@ -4666,7 +4666,7 @@ function Show-Settings {
     $commonLine.BackColor = $cLine
     $btnPerf = New-SecondaryBtn '性能预设' 296 236 102 32
     $btnPlayback = New-SecondaryBtn '播放设置' 296 295 102 32
-    $btnPerf.Add_Click({ $nav.SelectedItem = '性能' })
+    $btnPerf.Add_Click({ $nav.SelectedItem = '画质' })
     $btnPlayback.Add_Click({ $nav.SelectedItem = '播放' })
     $lblProfile = New-Lbl '' 14 230
     $capProfile = New-Caption '' 14 254
@@ -4676,14 +4676,12 @@ function Show-Settings {
         $chkStay, $chkScreenOff, $chkReconnect, $chkDisconnect, $chkShowConsole, $chkMonitor, $capMonitor,
         $commonLine, $lblProfile, $capProfile, $btnPerf, $lblPlayback, $capPlayback, $btnPlayback))
 
-    # ===== 画面 =====
-    $tabVideo = New-Object System.Windows.Forms.Panel
-    $txtCrop = New-Txt 110 96 230
+    # ===== 屏幕与窗口 =====
+    $tabWin = New-Object System.Windows.Forms.Panel
+    $txtCrop = New-Txt 110 78 284
     $txtCrop.Text = $settings.crop
-    $chkIgnoreEnc = New-Chk '忽略画面尺寸限制（高级）' $settings.ignoreEncoderConstraints 14 164
+    $chkIgnoreEnc = New-Chk '忽略画面尺寸限制（高级）' $settings.ignoreEncoderConstraints 14 139
     $tt.SetToolTip($chkIgnoreEnc, '画面比设定的尺寸小很多时可以试试。若开启后投屏打不开，关掉再试。')
-    $cbHwDec = New-Combo @('自动（推荐）', '软件解码') @('', 'disabled') $settings.hwDec 110 234 230
-    $tt.SetToolTip($cbHwDec, '平时选「自动」即可。遇到花屏、偏色或黑屏时，可换「软件解码」再试。')
     $cbDisplayId = New-Object System.Windows.Forms.ComboBox
     $cbDisplayId.DropDownStyle = 'DropDown'
     $cbDisplayId.Location = New-Object System.Drawing.Point(110, 16)
@@ -4756,34 +4754,25 @@ function Show-Settings {
         } finally { $displayQueryState.Busy = $false }
     })
     $tt.SetToolTip($txtCrop, '按设备的自然方向填写宽:高:左:上（像素）。手机通常以竖屏为准，例如 1080:1080:0:300。不填=投整屏。')
-    $tabVideo.Controls.AddRange(@(
+    $chkFull = New-Chk '启动即全屏' $settings.fullscreen 14 198
+    $chkTop = New-Chk '窗口总在最前' $settings.onTop 164 198
+    $chkBorderless = New-Chk '无边框窗口' $settings.borderless 14 230
+    $borderlessHelp = Get-BorderlessWindowHelp
+    $capBorderless = New-Caption "适用于普通投屏和带预览的录制。`n$($borderlessHelp.Caption)" 32 256
+    $chkMinTray = New-Chk '最小化时收起到系统托盘（不在任务栏占位）' $settings.minToTray 14 309
+    $tt.SetToolTip($chkFull, '投屏后画面直接铺满整个屏幕；在投屏窗口按 左 Alt+f（或 F11）可退出全屏。')
+    $tt.SetToolTip($chkTop, '投屏窗口始终浮在其它窗口上方，边看手机边操作电脑很方便。')
+    $tt.SetToolTip($chkBorderless, "适用于普通投屏和带预览的录制。$($borderlessHelp.Tip)也可在主界面点「■ 停止」。")
+    $tt.SetToolTip($chkMinTray, '勾上后点标题栏最小化，助手窗口会收起到右下角托盘区，任务栏不再占位；单击/双击托盘图标还原，右键菜单可退出或停止会话。投屏、录制等功能在托盘下照常运行。')
+    $windowLine = New-Object System.Windows.Forms.Panel
+    $windowLine.Location = New-Object Drawing.Point(14, 179)
+    $windowLine.Size = New-Object Drawing.Size(384, 1)
+    $windowLine.BackColor = $cLine
+    $tabWin.Controls.AddRange(@(
         (New-Lbl '投屏屏幕：' 14 19), $cbDisplayId, $btnQueryDisplays, $capDisplayId,
-        (New-Lbl '裁剪画面：' 14 99), $txtCrop,
-        (New-Caption '宽:高:左:上，不填=投整屏。例 1080:1080:0:300' 110 128),
-        $chkIgnoreEnc, (New-Caption '仅在手机错误限制画面尺寸时尝试。' 32 190),
-        (New-Lbl '解码方式：' 14 237), $cbHwDec,
-        (New-Caption '花屏或偏色时，可换软件解码再试。' 110 266)))
-
-    # ===== 声音 =====
-    $tabAudio = New-Object System.Windows.Forms.Panel
-    $cbASrc = New-Combo @('手机正在播放的声音', '手机麦克风') @('', 'mic') $settings.audioSource 110 73 230
-    $cbACodec = New-Combo @('默认（Opus）', 'AAC（兼容）', 'FLAC（无损）', '原始 PCM') @('', 'aac', 'flac', 'raw') $settings.audioCodec 110 111 230
-    $chkAudio = New-Chk '把手机声音也传到电脑' $settings.audioOn 14 18
-    $syncAudioEnabled = {
-        $enabled = $chkAudio.Checked
-        $cbASrc.Enabled = $enabled
-        $cbACodec.Enabled = $enabled
-    }.GetNewClosure()
-    $chkAudio.Add_CheckedChanged($syncAudioEnabled)
-    & $syncAudioEnabled
-    $lblAudioTip = New-Caption '需 Android 11+。Android 11 请先解锁手机再开始。' 14 46
-    $tt.SetToolTip($cbASrc, '想听手机里正在播放的内容，选第一项，声音会改从电脑播放。想收周围的声音，选「手机麦克风」。')
-    $tt.SetToolTip($cbACodec, '默认使用 Opus。若录屏文件在播放器里没有声音，可选 AAC 后重新录制。选原始 PCM 时录屏使用 mkv。')
-    $tabAudio.Controls.AddRange(@(
-        $lblAudioTip,
-        $chkAudio,
-        (New-Lbl '声音来源：' 14 76), $cbASrc,
-        (New-Lbl '音频编码：' 14 114), $cbACodec))
+        (New-Lbl '裁剪画面：' 14 81), $txtCrop,
+        (New-Caption '宽:高:左:上，不填=投整屏。例 1080:1080:0:300' 110 109),
+        $chkIgnoreEnc, $windowLine, $chkFull, $chkTop, $chkBorderless, $capBorderless, $chkMinTray))
 
     # ===== 控制 =====
     $tabCtrl = New-Object System.Windows.Forms.Panel
@@ -4846,20 +4835,6 @@ function Show-Settings {
         (New-Lbl '鼠标模式：' 14 92), $cbMouse, $capMouse,
         $chkNoCtrl, $chkPowerOff, $chkTouches, $chkGamepad, $capKbCn, $capControlPreset, $btnControlPreset))
 
-    # ===== 窗口 =====
-    $tabWin = New-Object System.Windows.Forms.Panel
-    $chkFull = New-Chk '启动即全屏' $settings.fullscreen 14 18
-    $chkTop = New-Chk '窗口总在最前' $settings.onTop 14 46
-    $chkBorderless = New-Chk '无边框窗口' $settings.borderless 14 74
-    $borderlessHelp = Get-BorderlessWindowHelp
-    $capBorderless = New-Caption "适用于普通投屏和带预览的录制。`n$($borderlessHelp.Caption)" 32 99
-    $chkMinTray = New-Chk '最小化时收起到系统托盘（不在任务栏占位）' $settings.minToTray 14 148
-    $tt.SetToolTip($chkFull, '投屏后画面直接铺满整个屏幕；在投屏窗口按 左 Alt+f（或 F11）可退出全屏。')
-    $tt.SetToolTip($chkTop, '投屏窗口始终浮在其它窗口上方，边看手机边操作电脑很方便。')
-    $tt.SetToolTip($chkBorderless, "适用于普通投屏和带预览的录制。$($borderlessHelp.Tip)也可在主界面点「■ 停止」。")
-    $tt.SetToolTip($chkMinTray, '勾上后点标题栏最小化，助手窗口会收起到右下角托盘区，任务栏不再占位；单击/双击托盘图标还原，右键菜单可退出或停止会话。投屏、录制等功能在托盘下照常运行。')
-    $tabWin.Controls.AddRange(@($chkFull, $chkTop, $chkBorderless, $capBorderless, $chkMinTray))
-
     # ===== 独立窗口 =====
     $tabNd = New-Object System.Windows.Forms.Panel
     $cbNdSize = New-Object System.Windows.Forms.ComboBox
@@ -4918,7 +4893,7 @@ function Show-Settings {
     $capRecDir.MaximumSize = New-Object System.Drawing.Size(294, 0)
     $capRecVideo = New-Caption '' 14 278
     $btnRecVideo = New-SecondaryBtn '调整画质' 298 238 100 30
-    $btnRecVideo.Add_Click({ $nav.SelectedItem = '性能' })
+    $btnRecVideo.Add_Click({ $nav.SelectedItem = '画质' })
     $capRecVideo.MaximumSize = New-Object System.Drawing.Size(384, 0)
     $tt.SetToolTip($nudTime, '到达指定秒数自动停止录制。0=不限时。后台录制可在主界面点「停止录制」或上方「■ 停止」结束。')
     $tt.SetToolTip($cbRecFmt, 'mp4 通用好打开；mkv 更稳——录制中途若被强退，mp4 可能整段丢失，mkv 一般能保住已录部分。')
@@ -5084,10 +5059,27 @@ function Show-Settings {
         (New-Lbl '手机编码器：' 14 232), $cbEncoder, $btnEncoders, $capEncoder,
         (New-Caption '选预设后可直接微调。保存后，下次普通投屏和录屏生效。' 14 316)))
 
+    # ===== 播放 =====
     $tabPlayback = New-Object System.Windows.Forms.Panel
-    $nudVideoBuffer = New-Nud $settings.videoBuffer 0 2000 10 110 48
-    $nudAudioBuffer = New-Nud $settings.audioBuffer 0 2000 10 110 91
-    $chkAutoBuffer = New-Chk '自动' (!$settings.customAudioBuffer) 266 91
+    $cbHwDec = New-Combo @('自动（推荐）', '软件解码') @('', 'disabled') $settings.hwDec 110 10 275
+    $tt.SetToolTip($cbHwDec, '平时选「自动」即可。遇到花屏、偏色或黑屏时，可换「软件解码」再试。')
+    $cbRenderer = New-Combo @('自动（推荐）','Direct3D 11','Direct3D 12','Direct3D 9','OpenGL','软件渲染') @('','direct3d11','direct3d12','direct3d','opengl','software') $settings.renderDriver 110 46 275
+    $cbASrc = New-Combo @('手机正在播放的声音', '手机麦克风') @('', 'mic') $settings.audioSource 110 210 275
+    $cbACodec = New-Combo @('默认（Opus）', 'AAC（兼容）', 'FLAC（无损）', '原始 PCM') @('', 'aac', 'flac', 'raw') $settings.audioCodec 110 246 275
+    $chkAudio = New-Chk '把手机声音也传到电脑' $settings.audioOn 14 155
+    $syncAudioEnabled = {
+        $enabled = $chkAudio.Checked
+        $cbASrc.Enabled = $enabled
+        $cbACodec.Enabled = $enabled
+    }.GetNewClosure()
+    $chkAudio.Add_CheckedChanged($syncAudioEnabled)
+    & $syncAudioEnabled
+    $lblAudioTip = New-Caption '需 Android 11+。Android 11 请先解锁手机再开始。' 14 182
+    $tt.SetToolTip($cbASrc, '想听手机里正在播放的内容，选第一项，声音会改从电脑播放。想收周围的声音，选「手机麦克风」。')
+    $tt.SetToolTip($cbACodec, '默认使用 Opus。若录屏文件在播放器里没有声音，可选 AAC 后重新录制。选原始 PCM 时录屏使用 mkv。')
+    $nudVideoBuffer = New-Nud $settings.videoBuffer 0 2000 10 110 82
+    $nudAudioBuffer = New-Nud $settings.audioBuffer 0 2000 10 110 282
+    $chkAutoBuffer = New-Chk '自动' (!$settings.customAudioBuffer) 266 282
     $nudAudioBuffer.Tag = $nudAudioBuffer.Value
     $syncBuffer = {
         if ($chkAutoBuffer.Checked) {
@@ -5099,22 +5091,27 @@ function Show-Settings {
     $chkAutoBuffer.Add_CheckedChanged($syncBuffer)
     $cbACodec.Add_SelectedIndexChanged($syncBuffer)
     & $syncBuffer
-    $cbRenderer = New-Combo @('自动（推荐）','Direct3D 11','Direct3D 12','Direct3D 9','OpenGL','软件渲染') @('','direct3d11','direct3d12','direct3d','opengl','software') $settings.renderDriver 110 222 275
+    $tt.SetToolTip($cbRenderer, '硬件解码建议选「自动」或 Direct3D 11。系统可能改用其他后端，开启性能监控后可悬停在会话栏查看。')
+    $tt.SetToolTip($nudVideoBuffer, '无线画面抖动时可先试 50 毫秒。增大缓冲会增加播放延迟，不改变录制文件。')
+    $tt.SetToolTip($chkAutoBuffer, '自动时一般为 50 毫秒，FLAC 为 120 毫秒。取消勾选可手动调节。')
+    $playLine = New-Object System.Windows.Forms.Panel
+    $playLine.Location = New-Object Drawing.Point(14, 141)
+    $playLine.Size = New-Object Drawing.Size(384, 1)
+    $playLine.BackColor = $cLine
     $tabPlayback.Controls.AddRange(@(
-        (New-Lbl '播放缓冲' 14 10),
-        (New-Lbl '视频缓冲：' 14 51), $nudVideoBuffer, (New-Caption '毫秒，0=不额外缓冲' 210 53),
-        (New-Lbl '音频缓冲：' 14 94), $nudAudioBuffer, (New-Caption '毫秒' 210 96), $chkAutoBuffer,
-        (New-Caption '音频自动时一般为 50 毫秒，FLAC 为 120 毫秒。手动 0=不缓冲。' 14 128),
-        (New-Caption '无线画面抖动或声音断续时可增加对应缓冲，延迟也会增加。' 14 152),
-        (New-Caption '缓冲只影响电脑播放，不改变录制文件。' 14 176),
-        (New-Lbl '渲染后端：' 14 225), $cbRenderer,
-        (New-Caption '优先使用所选后端，无法使用时可能回退。' 14 264),
-        (New-Caption '需要硬件解码时，建议选「自动」或 Direct3D 11。' 14 288),
-        (New-Caption '开启「性能监控」后，悬停在会话栏可查看实际后端。' 14 312)))
+        (New-Lbl '解码方式：' 14 13), $cbHwDec,
+        (New-Lbl '渲染后端：' 14 49), $cbRenderer,
+        (New-Lbl '视频缓冲：' 14 85), $nudVideoBuffer, (New-Caption '毫秒，0=不额外缓冲' 210 87),
+        (New-Caption '增大缓冲可减轻卡顿，也会增加播放延迟。' 110 113),
+        $playLine, $chkAudio, $lblAudioTip,
+        (New-Lbl '声音来源：' 14 213), $cbASrc,
+        (New-Lbl '音频编码：' 14 249), $cbACodec,
+        (New-Lbl '音频缓冲：' 14 285), $nudAudioBuffer, (New-Caption '毫秒' 210 287), $chkAutoBuffer,
+        (New-Caption '自动随音频编码调整，手动 0=不额外缓冲。' 110 314)))
 
     $pages = [ordered]@{
-        '常用' = $tabCommon; '性能' = $tabPerf; '画面' = $tabVideo; '声音' = $tabAudio; '播放' = $tabPlayback
-        '控制' = $tabCtrl; '窗口' = $tabWin; '独立窗口' = $tabNd; '录制' = $tabRec; '通用' = $tabGen
+        '常用' = $tabCommon; '画质' = $tabPerf; '播放' = $tabPlayback; '屏幕与窗口' = $tabWin
+        '控制' = $tabCtrl; '独立窗口' = $tabNd; '录制' = $tabRec; '通用' = $tabGen
     }
     foreach ($name in $pages.Keys) {
         $p = $pages[$name]
@@ -9320,7 +9317,7 @@ try {
     $tt.SetToolTip($btnRecord, '把手机屏幕录制成视频文件（可边投边录或后台静默录）。录制沿用普通投屏的画面设置（清晰度、帧率、视频码率、编码）。带预览的录制支持「显示触摸点」、默认或模拟实体键鼠模式，以及手柄。')
     $tt.SetToolTip($btnNd, '在电脑上单开一块屏运行某个 App，不影响手机（需 Android 11+）。')
     $tt.SetToolTip($btnShortcuts, 'scrcpy 常用快捷键速查（全屏、息屏、旋转、复制粘贴、拖文件装 APK 等）。')
-    $tt.SetToolTip($btnSettings, '在「常用」开启性能监控，在「性能」选择预设或自定义画质，在「播放」调整缓冲与渲染后端。')
+    $tt.SetToolTip($btnSettings, '在「常用」开启性能监控，在「画质」调整预设和编码，在「播放」调整声音、缓冲和渲染后端。')
     $tt.SetToolTip($btnFiles, '浏览手机上的文件：上传、下载、新建文件夹、重命名、删除（直接走 ADB，不用装 App）。')
     $tt.SetToolTip($btnDevices, '管理多台设备：切换、断开、设默认、忘记，或输入 IP 直连。')
     $tt.SetToolTip($btnCapAudio, '开关「把手机声音也传到电脑」（需要 Android 11+）。点一下自动保存，新投屏生效。')
@@ -9967,7 +9964,7 @@ try {
         [void]$resMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
         $custom = New-Object System.Windows.Forms.ToolStripMenuItem('自定义画质…')
         $custom.Checked = $current -eq '自定义'
-        $custom.Add_Click({ & $openSettings '性能' })
+        $custom.Add_Click({ & $openSettings '画质' })
         [void]$resMenu.Items.Add($custom)
         $resMenu.Show($btnCapRes, 0, $btnCapRes.Height)
     })
@@ -10549,7 +10546,7 @@ try {
         # 本进程激活自己的窗口是可靠的：Activate + TopMost 翻转 + SetForegroundWindow(自身句柄)。
         try { $form.Activate(); $form.TopMost = $true; $form.TopMost = $false; [void][Native.Win]::SetForegroundWindow($form.Handle) } catch {}
     })
-    # ---------------- 最小化到系统托盘（设置 > 窗口 里开关，默认关） ----------------
+    # ---------------- 最小化到系统托盘（设置 > 屏幕与窗口 里开关，默认关） ----------------
     $tray = New-Object System.Windows.Forms.NotifyIcon
     $tray.Icon = Get-AppIcon
     $tray.Text = 'scrcpy 投屏助手'

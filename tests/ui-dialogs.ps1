@@ -250,19 +250,19 @@ try {
 
         $nav = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.ListBox] } | Select-Object -First 1
         $panels = @($dlg.Controls | Where-Object { $_ -is [Windows.Forms.Panel] -and $_.Width -gt 400 })
-        Check ($panels.Count -eq 10) 'Settings did not create all 10 panels'
+        Check ($panels.Count -eq 8 -and ($nav.Items -join ',') -eq '常用,画质,播放,屏幕与窗口,控制,独立窗口,录制,通用') 'Unexpected settings categories'
 
         Check (@($panels.Controls | Where-Object Text -eq '把手机声音也传到电脑').Count -eq 1) 'Duplicate audio toggle'
-        $tabAudio = $panels[$nav.Items.IndexOf('声音')]
-        $chkAudio = $tabAudio.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -eq '把手机声音也传到电脑' } | Select-Object -First 1
-        $audioCombos = @($tabAudio.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] })
-        Check ($audioCombos.Count -eq 2) 'Audio tab combos were missing'
+        $tabPlayback = $panels[$nav.Items.IndexOf('播放')]
+        $chkAudio = $tabPlayback.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -eq '把手机声音也传到电脑' } | Select-Object -First 1
+        $audioCombos = @($tabPlayback.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and ($_.Items.Contains('手机麦克风') -or $_.Items.Contains('AAC（兼容）')) })
+        Check ($audioCombos.Count -eq 2) 'Playback audio combos were missing'
         Check ($audioCombos[0].Enabled -eq $chkAudio.Checked -and $audioCombos[1].Enabled -eq $chkAudio.Checked) 'Audio combos initial enabled state did not match checkbox'
         $chkAudio.Checked = $false
         Check (-not $audioCombos[0].Enabled -and -not $audioCombos[1].Enabled) 'Unchecking audio did not disable audio combos'
         $chkAudio.Checked = $true
         Check ($audioCombos[0].Enabled -and $audioCombos[1].Enabled) 'Re-checking audio did not re-enable audio combos'
-        foreach ($category in @('窗口','独立窗口')) {
+        foreach ($category in @('屏幕与窗口','独立窗口')) {
             $borderlessHelp = $panels[$nav.Items.IndexOf($category)].Controls | Where-Object {
                 $_ -is [Windows.Forms.Label] -and $_.Text -match '拖动画面移动|当前环境仅隐藏标题栏'
             } | Select-Object -First 1
@@ -276,7 +276,7 @@ try {
             Check ($ctrl.Right -le $tabCtrl.Width) "Control tab item '$($ctrl.Text)' exceeded panel width"
             Check ($ctrl.Bottom -le ($tabCtrl.Height - 6)) "Control tab item '$($ctrl.Text)' clipped near panel bottom ($($ctrl.Bottom)/$($tabCtrl.Height))"
         }
-        foreach ($panelIndex in @('画面','独立窗口')) {
+        foreach ($panelIndex in @('播放','屏幕与窗口','独立窗口')) {
             $panel = $panels[$nav.Items.IndexOf($panelIndex)]
             foreach ($ctrl in $panel.Controls) {
                 Check ($ctrl.Right -le $panel.Width) "Settings panel $panelIndex item '$($ctrl.Text)' exceeded panel width"
@@ -377,7 +377,7 @@ try {
     $fixture.OnShowDialog = {
         param($dlg)
         $nav = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.ListBox] } | Select-Object -First 1
-        $nav.SelectedItem = '画面'
+        $nav.SelectedItem = '屏幕与窗口'
         $panels = @($dlg.Controls | Where-Object { $_ -is [Windows.Forms.Panel] -and $_.Width -gt 400 })
         $btnQuery = $panels[$nav.SelectedIndex].Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -ceq '查询' } | Select-Object -First 1
         $cbDisp = $panels[$nav.SelectedIndex].Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.DropDownStyle -eq 'DropDown' } | Select-Object -First 1
@@ -435,7 +435,7 @@ try {
             $tabs = @($dlg.Controls | Where-Object { $_ -is [Windows.Forms.Panel] -and $_.Width -gt 400 })
             $common = $tabs[0]
             ($common.Controls | Where-Object Text -eq '性能预设').PerformClick()
-            Check ($nav.SelectedItem -eq '性能') 'Performance shortcut failed'
+            Check ($nav.SelectedItem -eq '画质') 'Performance shortcut failed'
             $perf = $tabs[$nav.SelectedIndex]
             Check $perf.Visible 'Performance panel hidden'
             $videoFields = @($perf.Controls | Where-Object { $_ -is [Windows.Forms.NumericUpDown] } | Sort-Object Top)
@@ -461,7 +461,7 @@ try {
             $rec = $tabs[$nav.SelectedIndex]
             Check ($rec.Controls.Text -like '960 px*30 帧/秒*3 Mbps*') 'Recording summary did not follow performance'
             ($rec.Controls | Where-Object Text -eq '调整画质').PerformClick()
-            Check ($nav.SelectedItem -eq '性能') 'Recording shortcut did not open performance'
+            Check ($nav.SelectedItem -eq '画质') 'Recording shortcut did not open performance'
             $nav.SelectedItem = '常用'
             ($common.Controls | Where-Object Text -eq '性能监控').Checked = $true
             $console = $common.Controls | Where-Object Text -eq '显示投屏日志窗口'
@@ -476,9 +476,11 @@ try {
             $play = $tabs[$nav.SelectedIndex]
             $buffers = @($play.Controls | Where-Object { $_ -is [Windows.Forms.NumericUpDown] } | Sort-Object Top)
             $auto = $play.Controls | Where-Object Text -eq '自动'
-            $renderer = $play.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] }
+            $renderer = $play.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.Items.Contains('OpenGL') }
+            $decoder = $play.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.Items.Contains('软件解码') }
+            Check ($null -ne $decoder -and $null -ne $renderer) 'Playback video controls missing'
             Check ($play.Visible -and $auto.Checked -and !$buffers[1].Enabled -and $buffers[1].Value -eq 50) 'Expected automatic audio buffer'
-            ($tabs[$nav.Items.IndexOf('声音')].Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.Items.Contains('FLAC（无损）') }).SelectedIndex = 2
+            ($play.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.Items.Contains('FLAC（无损）') }).SelectedIndex = 2
             Check ($buffers[1].Value -eq 120) 'FLAC buffer default missing'
             $buffers[0].Value = 80
             $auto.Checked = $false
