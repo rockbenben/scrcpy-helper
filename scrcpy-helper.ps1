@@ -6663,7 +6663,7 @@ p() {
 '@
     $header = "base=$(Fm-ShQuote $Base); " + ($probe -replace "`r?`n", ' ')
     $conflicts = [Collections.Generic.List[string]]::new()
-    $result = @{ Conflicts=$conflicts; BadTarget=$null }
+    $result = @{ Conflicts=$conflicts; BadTarget=$null; NeedsDirectory=$false }
     $next = 0
     $missing = ''
     while ($next -lt $Entries.Count) {
@@ -6697,6 +6697,7 @@ p() {
             $type = $Matches[1]
             if ($type -eq 'NEW') {
                 if ($entry.IsDir -and (-not $missing -or -not $entry.Relative.StartsWith($missing, [StringComparison]::Ordinal))) {
+                    $result.NeedsDirectory = $true
                     $missing = $entry.Relative + '/'
                 }
             } elseif ($type -eq 'FILE' -and -not $entry.IsDir) {
@@ -7201,7 +7202,7 @@ function Invoke-FmUploadRequest {
             $badTarget = $check.BadTarget
             $conflicts = $check.Conflicts.ToArray()
             if ($badTarget) { $fail += "$badTarget → 无法安全写入目标"; continue }
-            $plans += @{ Local=$f; Name=$name; Entries=$snapshot.Entries; Conflicts=$conflicts }
+            $plans += @{ Local=$f; Name=$name; Entries=$snapshot.Entries; Conflicts=$conflicts; NeedsDirectory=$check.NeedsDirectory }
         }
         $approved = @{}
         $skipped = @{}
@@ -7217,7 +7218,15 @@ function Invoke-FmUploadRequest {
             if ($dlg.IsDisposed -or -not $dlg.Visible) { $aborted = $true; break }
             $i++
             $name = $plan.Name
-            if ($skipped.ContainsKey($name)) { continue }
+            # 文件夹内的冲突按相对路径授权。全跳过时，仍可能需要创建空目录。
+            $push = $true
+            if ($skipped.Count -and $plan.Conflicts.Count) {
+                $push = $false
+                foreach ($entry in $plan.Entries) {
+                    if (-not $entry.IsDir -and -not $skipped.ContainsKey($entry.Relative)) { $push = $true; break }
+                }
+                if (-not $push -and -not $plan.NeedsDirectory) { continue }
+            }
             # push 只写入本次独占的暂存目录，ADB 自带的目录合并不会直接碰到用户文件。
             $stage = Fm-ChildPath $batchPath ('.scrcpy-upload-' + [guid]::NewGuid().ToString('N'))
             $qStage = Fm-ShQuote $stage
@@ -7228,11 +7237,13 @@ function Invoke-FmUploadRequest {
             }
             try {
                 $progState.Index = $i; $progState.WatchPath = ''; $progState.TotalBytes = 0L
-                # Windows 版 adb 向目录推送时可能截短中文文件名，显式指定暂存项的完整路径。
-                $stagedItem = Fm-ChildPath $stage $name
-                $r = Fm-Transfer (@('-s', $batchSerial, 'push', $plan.Local, $stagedItem)) $dlg $lblInfo "正在上传 ($i/$($list.Count))：$name" $progState
-                if ($r.Aborted -or $dlg.IsDisposed -or -not $dlg.Visible) { $aborted = $true; break }
-                if (-not $r.Ok) { $fail += "$name → $($r.Detail)"; continue }
+                if ($push) {
+                    # Windows 版 adb 向目录推送时可能截短中文文件名，显式指定暂存项的完整路径。
+                    $stagedItem = Fm-ChildPath $stage $name
+                    $r = Fm-Transfer (@('-s', $batchSerial, 'push', $plan.Local, $stagedItem)) $dlg $lblInfo "正在上传 ($i/$($list.Count))：$name" $progState
+                    if ($r.Aborted -or $dlg.IsDisposed -or -not $dlg.Visible) { $aborted = $true; break }
+                    if (-not $r.Ok) { $fail += "$name → $($r.Detail)"; continue }
+                }
                 $commit = Invoke-FmUploadCommit $dlg $batchSerial $batchPath $plan $stage $approved $skipped $lblInfo
                 if ($commit.Aborted -or $dlg.IsDisposed -or -not $dlg.Visible) { $aborted = $true; break }
                 if ($commit.Ok) { $okN++ }
@@ -7248,6 +7259,9 @@ function Invoke-FmUploadRequest {
         & $refresh
         if ($fail.Count -gt 0) {
             [void](Show-ResultDialog $dlg '上传' "有 $($fail.Count) 项没传成功" '点「查看原因」看哪些文件没传过去。手机不允许写入时，可换到「内部存储 > Download」再试。' ($fail -join "`r`n") @('ok'))
+        } elseif ($okN -eq 0 -and $skipped.Count) {
+            $lblInfo.ForeColor = $cMuted
+            $lblInfo.Text = '已跳过全部文件，未上传'
         } else {
             $lblInfo.ForeColor = $cGreen
             $lblInfo.Text = "已上传 $okN 项到 $batchPath"

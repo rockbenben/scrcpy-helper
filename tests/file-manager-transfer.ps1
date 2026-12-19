@@ -378,6 +378,32 @@ foreach ($case in @('new-file', 'overwrite-file', 'skip-file', 'cancel-file', 'n
     }
     "PASS upload $case"
 }
+foreach ($case in 'skip-all','skip-with-empty','skip-mixed') {
+    $null = Reset-Fixture $case
+    $fixture.Choices=@('skip')
+    foreach ($dir in 'upload-folder','upload-folder/nested') { $fixture.Remote["/sdcard/$dir"]='FM_DIR' }
+    foreach ($leaf in 'nested/child.txt','new.txt','late.txt') { $fixture.Remote["/sdcard/upload-folder/$leaf"]='FM_FILE' }
+    $paths = @($folder)
+    if ($case -eq 'skip-with-empty') {
+        [void][IO.Directory]::CreateDirectory((Join-Path $folder 'nested/空目录'))
+    }
+    if ($case -eq 'skip-mixed') {
+        $fixture.Remote['/sdcard/upload-folder/nested/空目录']='FM_DIR'
+        $paths += $local
+    }
+    & $upload $paths
+    Check (!$fixture.Errors -and $fixture.Prompts -eq 1 -and $fixture.LastNames.Count -eq 3) "Unexpected skip confirmation: $case"
+    Check ($fixture.Transfers -eq [int]($case -eq 'skip-mixed')) "Skipped files reached push: $case"
+    Check ($fixture.Writes.Count -eq [int]($case -eq 'skip-mixed') -and !$fixture.Stage -and !$fixture.Active) "Unexpected writes or leaked stage: $case"
+    if ($case -eq 'skip-all') {
+        Check ($fixture.Checks -eq 1 -and !$fixture.Sessions -and $lblInfo.Text -like '*已跳过*') 'All skipped still staged or reported success'
+    } elseif ($case -eq 'skip-with-empty') {
+        Check ($fixture.Remote['/sdcard/upload-folder/nested/空目录'] -eq 'FM_DIR') 'Skipping files lost an empty directory'
+    } else {
+        Check ($fixture.Writes[0] -ceq '/sdcard/照片 01.txt') 'Skipping one plan suppressed another'
+    }
+    "PASS upload $case"
+}
 $flat = Join-Path $root 'flat'
 [void][IO.Directory]::CreateDirectory($flat)
 foreach ($name in 'a','b','c','d') { [IO.File]::WriteAllText((Join-Path $flat $name), 'fixture') }
