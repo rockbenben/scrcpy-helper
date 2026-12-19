@@ -12,17 +12,31 @@ $releaseUrl = 'https://github.com/rockbenben/scrcpy-helper/releases/latest'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-function Initialize-NativeTypes {
-    $dpiMembers = @'
-[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(System.IntPtr value);
-[System.Runtime.InteropServices.DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int value);
-[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern int GetDpiForWindow(System.IntPtr hwnd);
-[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr GetDC(System.IntPtr hwnd);
-[System.Runtime.InteropServices.DllImport("gdi32.dll")] public static extern int GetDeviceCaps(System.IntPtr hdc, int index);
-[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern int ReleaseDC(System.IntPtr hwnd, System.IntPtr hdc);
-'@
+function Initialize-DpiType {
+    $name = [Reflection.AssemblyName]::new('scrcpyHelperDpi')
+    $assembly = if ($PSVersionTable.PSEdition -eq 'Core') {
+        [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly($name, 'Run')
+    } else {
+        [AppDomain]::CurrentDomain.DefineDynamicAssembly($name, 'Run')
+    }
+    $type = $assembly.DefineDynamicModule($name.Name).DefineType('Native.Dpi', 'Public, Sealed, Abstract')
+    foreach ($api in @(
+        @('SetProcessDpiAwarenessContext', 'user32.dll', [bool], @([IntPtr])),
+        @('SetProcessDpiAwareness', 'shcore.dll', [int], @([int])),
+        @('SetProcessDPIAware', 'user32.dll', [bool], @()),
+        @('GetDpiForWindow', 'user32.dll', [int], @([IntPtr])),
+        @('GetDC', 'user32.dll', [IntPtr], @([IntPtr])),
+        @('GetDeviceCaps', 'gdi32.dll', [int], @([IntPtr], [int])),
+        @('ReleaseDC', 'user32.dll', [int], @([IntPtr], [IntPtr]))
+    )) {
+        $method = $type.DefinePInvokeMethod($api[0], $api[1], 'Public, Static, PinvokeImpl',
+            'Standard', $api[2], [type[]]$api[3], 'Winapi', 'Auto')
+        $method.SetImplementationFlags([Reflection.MethodImplAttributes]::PreserveSig)
+    }
+    [void]$type.CreateType()
+}
 
+function Initialize-NativeTypes {
     # 后台录制没有窗口可 CloseMainWindow，Stop-ScrcpyGraceful 用 Ctrl+C 让 scrcpy 写完 mp4。
     $conMembers = @'
 [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)] public static extern bool AttachConsole(uint dwProcessId);
@@ -817,14 +831,11 @@ public sealed class PreparedCast {
 }
 }
 '@
-    # Windows PowerShell 5.1 分开编译这四段 C# 会多次启动 csc。
+    # Windows PowerShell 5.1 分开编译会多次启动 csc。
     try {
         Add-Type -ErrorAction Stop -TypeDefinition @"
 $castSource
 namespace Native {
-public static class Dpi {
-$dpiMembers
-}
 public static class ConIO {
 $conMembers
 }
@@ -834,13 +845,11 @@ $winMembers
 }
 "@
     } catch {
-        try { Add-Type -Namespace Native -Name Dpi -MemberDefinition $dpiMembers -ErrorAction Stop } catch {}
         try { Add-Type -Namespace Native -Name ConIO -MemberDefinition $conMembers -ErrorAction Stop } catch {}
         try { Add-Type -Namespace Native -Name Win -MemberDefinition $winMembers -ErrorAction Stop } catch {}
         try { Add-Type -TypeDefinition $castSource -ErrorAction Stop } catch {}
     }
 }
-Initialize-NativeTypes
 
 # 高 DPI 清晰化：必须在创建任何窗口之前声明进程 DPI 感知，否则 Windows 会把 96DPI 画面整体位图放大 → 文字发虚。
 # 只声明感知还不够——本脚本布局全是写死像素坐标，声明后窗体会按原始像素在高分屏上显示（清晰但偏小），
@@ -852,6 +861,7 @@ Initialize-NativeTypes
 # 拖到别的 DPI 屏时由系统整幅位图缩放（副屏略微发软但绝不截断），是本场景最稳的取舍。
 # 逐级兜底：System-Aware 上下文（Win10 1607+）→ 旧的系统级感知（Win8.1+）→ 最旧的 SetProcessDPIAware（Vista+）。任何异常都吞掉、不阻断启动。
 try {
+    Initialize-DpiType
     $ok = $false
     # DPI_AWARENESS_CONTEXT_SYSTEM_AWARE = -2
     try { $ok = [Native.Dpi]::SetProcessDpiAwarenessContext([System.IntPtr](-2)) } catch {}
@@ -919,6 +929,7 @@ $script:actEventName = 'rockbenben.scrcpyHelper.activate'   # 命名事件：后
 $script:isFirstInstance = $true
 try { $script:appMutex = New-Object System.Threading.Mutex($true, 'rockbenben.scrcpyHelper.singleton', [ref]$script:isFirstInstance) } catch { $script:isFirstInstance = $true }
 if (-not $script:isFirstInstance) {
+    Initialize-NativeTypes
     # 已有实例：核心思路——让"已在运行的那个实例激活它自己的窗口"（进程激活自己的窗口远比外部进程抢前台可靠）。
     # 本次(后启动的)实例先 AllowSetForegroundWindow(ASFW_ANY) 把抢前台权限授权出去，再 Set 命名事件通知对方，然后退出。
     try { [void][Native.Win]::AllowSetForegroundWindow([uint32]::MaxValue) } catch {}   # ASFW_ANY = -1：允许任意进程设置前台（授权给第一实例）
@@ -9027,7 +9038,19 @@ function Stop-ActivationWaiter {
     try { if ($script:actEvent) { [void]$script:actEvent.Set() } } catch {}
 }
 
+function Start-NativeInit {
+    $worker = [powershell]::Create()
+    try {
+        [void]$worker.AddScript((Get-Item function:Initialize-NativeTypes).Definition)
+        return @{ Worker = $worker; Async = $worker.BeginInvoke() }
+    } catch {
+        $worker.Dispose()
+        throw
+    }
+}
+
 try {
+    try { $nativeInit = Start-NativeInit } catch { Initialize-NativeTypes }
     # ---------------- 主窗口（方案 A：设备中心 · 卡片工作台 + 宣纸墨印 2.0） ----------------
     $form = New-Object System.Windows.Forms.Form
     Set-DpiScale $form   # 高 DPI 清晰化：Load 时按真实 DPI 等比放大
@@ -9053,6 +9076,8 @@ try {
     $tt.AutoPopDelay = 12000
 
     $script:uiState = @{
+        Starting       = $true
+        PendingLaunch  = $null
         SelectedSerial = ''
         PreferredSerials = @()
         OnlineDevices  = @()
@@ -10019,6 +10044,13 @@ try {
     }
     function Invoke-MainFlow {
         param([scriptblock]$Body, $Owner, $Flag, $Source, [switch]$WithDevices, [switch]$Launch)
+        if ($Launch -and $script:uiState.Starting) {
+            if (!$script:uiState.PendingLaunch) {
+                $script:uiState.PendingLaunch = $Source
+                $Source.UseWaitCursor = $true
+            }
+            return
+        }
         if (-not $Flag) { $Flag = $script:mainFlow }
         if ($Flag.Busy) {
             & $script:showTempHint '正在处理，请稍候…' $cMuted $null
@@ -10477,12 +10509,6 @@ try {
         if (!(Get-LaunchSnapshot) -or $script:deviceFeed.Verified.Elapsed.TotalSeconds -ge 60) { & $updateStatus }
     })
 
-    if ('Native.Win' -as [type]) {
-        $script:textInputWatch = New-Object System.Windows.Forms.Timer
-        $script:textInputWatch.Interval = 80
-        $script:textInputWatch.Add_Tick({ Receive-ScrcpyTextInput $form })
-    }
-
     # 无边框窗口快扫定时器：仅在存在可缩放无边框会话时运行，及时去掉新开或退出全屏后的标题栏
     $script:frameWatch = New-Object System.Windows.Forms.Timer
     $script:frameWatch.Interval = 150
@@ -10553,13 +10579,41 @@ try {
         & $syncLiveSession
         if ($scrcpyProcs.Count -eq 0 -and $script:camSessions.Count -eq 0) { $script:camWatch.Stop() }
     })
-    $form.Add_Shown({
-        & $syncLiveSession
-        & $layoutMainBody
+    # 首次 Activated 早于绘制。用 WinForms 定时器让首屏的 WM_PAINT 先于设备查询执行。
+    $startupTimer = [Windows.Forms.Timer]::new()
+    $startupTimer.Interval = 15
+    $startupTimer.Add_Tick({
+        if ($script:closeState.InProgress -or $script:mainFlow.Busy) { return }
+        if ($nativeInit.Worker -and !$nativeInit.Async.IsCompleted) { return }
+        $startupTimer.Stop()
+        if ($nativeInit) {
+            try { [void]$nativeInit.Worker.EndInvoke($nativeInit.Async) } catch {}
+            finally { $nativeInit.Worker.Dispose(); $nativeInit.Worker = $null }
+        }
+        if ('Native.Win' -as [type]) {
+            $script:textInputWatch = [Windows.Forms.Timer]::new()
+            $script:textInputWatch.Interval = 80
+            $script:textInputWatch.Add_Tick({ Receive-ScrcpyTextInput $form })
+        }
+        $script:uiState.Starting = $false
+        try { Start-ActivationWaiter $form.Handle $script:actEvent } catch {}
+        if ($form.ContainsFocus) {
+            $script:prepareOnce = $settings.quickStart -ne 'off'
+            if ($script:prepareOnce) { $prepareTimer.Start() }
+            if ($settings.liveStatus -or $settings.autoConnect) { $timer.Start() }
+        }
         if (!$script:deviceScanState.Active) { & $updateStatus }
-        if ($settings.liveStatus -or $settings.autoConnect) { $timer.Start() }
         Connect-RememberedAsync $renderConnectedStatus
-        Start-ActivationWaiter $form.Handle $script:actEvent   # 开始监听"再次启动时激活本窗口"的信号
+        if ($script:uiState.PendingLaunch) {
+            $button = $script:uiState.PendingLaunch
+            $script:uiState.PendingLaunch = $null
+            $button.UseWaitCursor = $false
+            $button.PerformClick()
+        }
+    })
+    $form.Add_Shown({
+        & $layoutMainBody
+        $startupTimer.Start()
         # 首次显示主动抢一次前台：conhost --headless 启动的进程窗口有时不会自动到前台/不聚焦，用户以为"没反应"。
         # 本进程激活自己的窗口是可靠的：Activate + TopMost 翻转 + SetForegroundWindow(自身句柄)。
         try { $form.Activate(); $form.TopMost = $true; $form.TopMost = $false; [void][Native.Win]::SetForegroundWindow($form.Handle) } catch {}
@@ -10647,6 +10701,7 @@ try {
 
     # 激活事件仅排队查询，资源管理器可以立即处理还原窗口的消息。
     $form.Add_Activated({
+        if ($script:uiState.Starting) { return }
         $script:prepareOnce = !$script:prepared -and $settings.quickStart -ne 'off'
         if ($script:prepareOnce) { $prepareTimer.Start() }
         & $updateStatus
@@ -10659,6 +10714,7 @@ try {
         Request-AppClose $sender $eventArgs $updateStatus
     })
     $form.Add_FormClosed({
+        $startupTimer.Dispose()
         $prepareTimer.Stop(); $prepareTimer.Dispose()
         foreach ($pending in $script:retiring) { if ($pending.Finished) { $pending.Client.Dispose() } }
         if ($script:textInputWatch) { $script:textInputWatch.Stop(); $script:textInputWatch.Dispose(); $script:textInputWatch = $null }
@@ -10674,4 +10730,7 @@ try {
 }
 catch {
     [System.Windows.Forms.MessageBox]::Show("启动出错：`n$($_.Exception.Message)", 'scrcpy 投屏助手') | Out-Null
+}
+finally {
+    if ($nativeInit.Worker) { $nativeInit.Worker.Dispose() }
 }

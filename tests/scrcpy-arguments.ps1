@@ -531,8 +531,19 @@ foreach (`$fn in @('Test-ProcessExited','Wait-ScrcpyExit','Get-ParentProcessId',
 $winBlock = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Initialize-NativeTypes' }, $true)
 Check ($null -ne $winBlock) 'Native.Win block not found in scrcpy-helper.ps1'
 . ([scriptblock]::Create($winBlock.Extent.Text))
-Initialize-NativeTypes
-foreach ($nativeType in [Native.Dpi], [Native.ConIO], [Native.PreparedCast]) {
+$dpiBlock = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Initialize-DpiType' }, $true)
+. ([scriptblock]::Create($dpiBlock.Extent.Text))
+Initialize-DpiType
+$dc = [Native.Dpi]::GetDC([IntPtr]::Zero)
+try { Check ([Native.Dpi]::GetDeviceCaps($dc, 88) -gt 0) 'Invalid display DPI' }
+finally { [void][Native.Dpi]::ReleaseDC([IntPtr]::Zero, $dc) }
+$initBlock = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Start-NativeInit' }, $true)
+. ([scriptblock]::Create($initBlock.Extent.Text))
+$init = Start-NativeInit
+try {
+    [void]$init.Worker.EndInvoke($init.Async)
+} finally { $init.Worker.Dispose() }
+foreach ($nativeType in [Native.ConIO], [Native.PreparedCast]) {
     Check ($nativeType.Assembly -eq [Native.Win].Assembly) "Startup compiled $nativeType separately"
 }
 Check ([Native.Win]::SupportsResizableBorderless()) 'SupportsResizableBorderless returned false on Windows host'

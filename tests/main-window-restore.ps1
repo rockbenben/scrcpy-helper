@@ -21,6 +21,19 @@ $restoreFromTray = $ast.Find({
     $node.Left.Extent.Text -eq '$restoreFromTray'
 }, $true).Right.Expression.ScriptBlock.GetScriptBlock()
 
+$onStartup = $ast.Find({
+    param($node)
+    $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+    $node.Expression.Extent.Text -eq '$startupTimer' -and $node.Member.Value -eq 'Add_Tick'
+}, $true).Arguments[0].ScriptBlock.GetScriptBlock()
+$flow = $ast.Find({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-MainFlow'
+}, $true)
+. ([scriptblock]::Create($flow.Extent.Text))
+function Start-ActivationWaiter {}
+function Connect-RememberedAsync {}
+
 $settings = @{ minToTray=$false }
 $script:dpiScale = 1.0
 $script:mainLayoutPending = $false
@@ -57,6 +70,24 @@ try {
     $form.Add_Resize($onResize)
     $form.Show()
     & $layoutMainBody
+    $script:uiState = @{ Starting=$true }
+    $settings.quickStart = 'off'
+    $startupTimer = [Windows.Forms.Timer]::new()
+    $nativeInit = @{ Worker=$true; Async=@{ IsCompleted=$false } }
+    $seen = @{ Clicks=0; Queries=0 }
+    $updateStatus = { $seen.Queries++ }
+    $btnCastHero.Add_Click({ $seen.Clicks++ })
+    try {
+        Invoke-MainFlow -Launch -Source $btnCastHero
+        Invoke-MainFlow -Launch -Source $btnCastHero
+        & $onStartup
+        if ($seen.Clicks -or $seen.Queries) { throw 'Launch ran before native initialization completed' }
+        $nativeInit = $null
+        & $onStartup
+        if ($seen.Clicks -ne 1 -or $seen.Queries -ne 1 -or $btnCastHero.UseWaitCursor) {
+            throw 'Startup did not replay one launch and refresh devices'
+        }
+    } finally { $startupTimer.Dispose() }
     $normalWidth = $form.ClientSize.Width
     $expandedHeight = $form.ClientSize.Height
     $restoreBounds = $form.RestoreBounds
