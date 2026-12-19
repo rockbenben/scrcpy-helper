@@ -80,6 +80,11 @@ function Fm-Transfer {
     Check (-not $cmbDev.Enabled -and $prog.Bar.Visible) 'Transfer did not lock the device or show progress'
     if ($Argv[2] -eq 'push') {
         $expectedTarget = $fixture.Stage + '/' + [IO.Path]::GetFileName($Argv[3])
+        if ($Argv[4] -ceq ($fixture.Stage + '/.fm.tar')) {
+            $fixture.Temp = $Argv[3]
+            Check ((Get-Item $fixture.Temp).Length -gt 0) 'Missing upload archive'
+            $expectedTarget = $fixture.Stage + '/.fm.tar'
+        }
         Check ($Argv[4] -ceq $expectedTarget) 'ADB push must explicitly name the staged file or folder'
         foreach ($latePath in $fixture.UploadLate) { $fixture.Remote[$latePath]='FM_FILE' }
         if ($fixture.CloseDuringPush) {
@@ -295,6 +300,16 @@ function Stop-FmUploadSession($Session) {
 function Invoke-FmShell {
     param($Owner, $Serial, $Command)
     if ($Owner) {
+        if ($Command.Contains('FM_PACKED')) {
+            Check ($fixture.Temp -and $Command.Contains((Get-FileHash $fixture.Temp).Hash.ToLowerInvariant())) 'Unbound archive verification'
+            switch ($fixture.PackMode) {
+                'unsupported' { return @{ Ok=$true; Lines=@('FM_DIRECT') } }
+                'failed' { return @{ Ok=$false; Lines=@('FM_PACKED') } }
+                'ambiguous' { return @{ Ok=$true; Lines=@('FM_PACKED','FM_DIRECT') } }
+                'cancelled' { return @{ Ok=$false; Cancelled=$true } }
+                default { return @{ Ok=$true; Lines=@('FM_PACKED') } }
+            }
+        }
         $fixture.Batches++
         if (Test-FixtureUploadClose $Serial) { return @{ Ok=$false; Cancelled=$true } }
         Check ($Command.Contains("'/sdcard'")) 'Preflight lost the request directory'
@@ -325,6 +340,52 @@ function Invoke-FmShell {
     Check ($null -eq $Owner -and $Command -ceq ('rm -rf ' + (Fm-ShQuote $fixture.Stage))) 'Cleanup must target only the owned staging directory'
     $fixture.Stage=$null
     return @{ Ok=$true }
+}
+# Inspect the actual archive bytes, including independent payloads for hard links.
+$album = Join-Path $root 'packed'
+[void][IO.Directory]::CreateDirectory($album)
+foreach ($n in 1..31) { [IO.File]::WriteAllText("$album/$n.txt", "data$n") }
+[void](New-Item -ItemType HardLink -Path "$album/32.txt" -Target "$album/1.txt")
+[IO.File]::WriteAllText("$album/skip.txt", 'private')
+$plan = @{ Local=$album; Name='packed'; Entries=@(Get-FmUploadTree (Get-Item $album) 'packed' @{}) }
+[IO.File]::WriteAllText("$album/unlisted.txt", 'late')
+$archive = Join-Path $root 'test.tar'
+[IO.File]::WriteAllBytes($archive, @())
+$skip = @{'packed/skip.txt'=$true}
+$digest = New-FmUploadPack $plan $skip $archive @{}
+Check ($digest -eq (Get-FileHash $archive).Hash) 'Archive checksum mismatch'
+$raw = [IO.File]::ReadAllBytes($archive)
+$contents = @{}
+for ($offset=0; $raw[$offset]; $offset+=512 + [int](512*[Math]::Ceiling($len/512))) {
+    $name = [Text.Encoding]::UTF8.GetString($raw,$offset,100).TrimEnd([char]0)
+    $len = [Convert]::ToInt32([Text.Encoding]::ASCII.GetString($raw,$offset+124,11),8)
+    Check ($raw[$offset+156] -eq 48) 'Non-regular tar member'
+    $contents[$name] = [Text.Encoding]::UTF8.GetString($raw,$offset+512,$len)
+}
+Check ($contents.Count -eq 33 -and $contents['.fm-check'] -and !$contents['./packed/skip.txt'] -and !$contents['./packed/unlisted.txt']) 'Archive did not respect snapshot or skip'
+foreach ($n in 1..32) {
+    $expectedData = if ($n -eq 32) { 'data1' } else { "data$n" }
+    Check ($contents["./packed/$n.txt"] -ceq $expectedData) 'Missing file or hard link payload'
+}
+$skip['packed/1.txt']=$true
+Check ($null -eq (New-FmUploadPack $plan $skip $archive @{})) '31 pending files should use direct push'
+$plan.Entries[1].Relative = 'packed/../bad'
+$blocked = $false
+try { New-FmUploadPack $plan @{} $archive @{} } catch { $blocked = $true }
+Check $blocked 'Unsafe member accepted'
+foreach ($mode in 'ok','unsupported','failed','cancelled','ambiguous','close') {
+    $null = Reset-Fixture "pack-$mode"
+    $fixture.PackMode=$mode
+    $fixture.CloseDuringPush=($mode -eq 'close')
+    & $upload @($album)
+    Check ($fixture.Temp -and !(Test-Path -LiteralPath $fixture.Temp) -and !$fixture.Stage) "Pack cleanup failed: $mode"
+    Check ($fixture.Transfers -eq (1+[int]($mode -eq 'unsupported'))) "Unexpected pack retry: $mode"
+    if ($mode -in 'ok','unsupported') {
+        Check ($fixture.Sessions -eq 1 -and $fixture.Writes.Count -eq 34 -and !$fixture.Errors) "Pack commit failed: $mode"
+    } else {
+        Check (!$fixture.Sessions -and !$fixture.Writes.Count -and $fixture.Errors -eq [int]($mode -in 'failed','ambiguous')) "Pack failure entered commit: $mode"
+    }
+    Write-Host "PASS upload pack $mode"
 }
 $local = Join-Path $root '照片 01.txt'; [IO.File]::WriteAllText($local, 'fixture')
 $folder = Join-Path $root 'upload-folder'; [void][IO.Directory]::CreateDirectory($folder)

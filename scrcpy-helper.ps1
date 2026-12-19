@@ -6625,7 +6625,7 @@ function Get-FmUploadTree {
     if ($Control.Cancelled) { throw '操作已取消' }
     if ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "路径包含链接：$($Item.FullName)" }
     return @(
-        @{ Relative = $Relative; IsDir = [bool]$Item.PSIsContainer }
+        @{ Relative = $Relative; IsDir = [bool]$Item.PSIsContainer; Size = $Item.Length }
         if ($Item.PSIsContainer) {
             $children = @(Get-ChildItem -LiteralPath $Item.FullName -Force -ErrorAction Stop)
             Assert-FmNames @($children | ForEach-Object { $_.Name })
@@ -7170,6 +7170,110 @@ function Get-FmUploadPaths {
     })
 }
 
+# 只写 USTAR 普通文件。即使两个路径指向同一个 NTFS 文件，也各自带完整内容。
+function Write-FmTarFile {
+    param($Stream, [string]$Path, [byte[]]$Bytes, [long]$Time)
+    $header = [byte[]]::new(512)
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    if ($utf8.GetByteCount($Path) -gt 100) { throw '打包路径过长' }
+    [void]$utf8.GetBytes($Path, 0, $Path.Length, $header, 0)
+    $size = [Convert]::ToString($Bytes.Length, 8).PadLeft(11,'0')
+    $stamp = [Convert]::ToString($Time, 8).PadLeft(11,'0')
+    # mode、uid、gid、大小、时间，计算校验和时 8 字节校验区填空格，类型 0。
+    $fields = ('0000644','0000000','0000000',$size,$stamp,'        0') -join [char]0
+    $utf8.GetBytes($fields).CopyTo($header, 100)
+    $utf8.GetBytes(("ustar`0" + '00')).CopyTo($header, 257)
+    $sum = 0
+    foreach ($b in $header) { $sum += $b }
+    $utf8.GetBytes([Convert]::ToString($sum,8).PadLeft(6,'0') + "`0 ").CopyTo($header, 148)
+    $Stream.Write($header, 0, 512)
+    $Stream.Write($Bytes, 0, $Bytes.Length)
+    $Stream.Write([byte[]]::new(512), 0, (512 - $Bytes.Length % 512) % 512)
+}
+
+function New-FmUploadPack {
+    param($Plan, $Skipped, $File, $Control)
+    # 32 个起摊薄额外的核验往返。限制内存和暂存空间，长路径留给 adb。
+    $files = [Collections.ArrayList]::new()
+    $total = 0L
+    foreach ($entry in $Plan.Entries) {
+        if ($Control.Cancelled) { throw '操作已取消' }
+        if ($entry.IsDir -or $Skipped.ContainsKey($entry.Relative)) { continue }
+        [void]$files.Add($entry)
+        $total += $entry.Size
+        if ($entry.Size -gt 1MB -or $total -gt 16MB -or [Text.Encoding]::UTF8.GetByteCount($entry.Relative) -gt 98) { return }
+    }
+    if ($files.Count -lt 32 -or $files.Count -gt 1024) { return }
+    $stream = [IO.File]::Open($File, 'Truncate', 'ReadWrite', 'None')
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $checks = [Text.StringBuilder]::new()
+        foreach ($entry in $files) {
+            if ($Control.Cancelled) { throw '操作已取消' }
+            $rel = $entry.Relative
+            if (-not $rel.StartsWith($Plan.Name + '/', [StringComparison]::Ordinal)) { throw '无效的上传路径' }
+            $local = [IO.Path]::GetDirectoryName($Plan.Local)
+            foreach ($part in $rel.Split('/')) {
+                if (-not (Fm-ValidName $part -ForWindows)) { throw '无效的上传路径' }
+                $local = [IO.Path]::Combine($local, $part)
+                if ([IO.File]::GetAttributes($local) -band [IO.FileAttributes]::ReparsePoint) { throw "路径包含链接：$local" }
+            }
+            $source = [IO.File]::OpenRead($local)
+            try {
+                if ($source.Length -ne $entry.Size) { throw "文件大小已改变：$rel" }
+                $time = ([DateTimeOffset][IO.File]::GetLastWriteTimeUtc($local)).ToUnixTimeSeconds()
+                if ($time -lt 0 -or $time -gt 8589934591L) { return }
+                $bytes = [byte[]]::new($entry.Size)
+                if ($source.Read($bytes, 0, $bytes.Length) -ne $bytes.Length) { throw "读取不完整：$rel" }
+            } finally { $source.Dispose() }
+            Write-FmTarFile $stream "./$rel" $bytes $time
+            $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','').ToLowerInvariant()
+            [void]$checks.Append("$hash  ./$rel`n")
+        }
+        Write-FmTarFile $stream '.fm-check' ([Text.Encoding]::UTF8.GetBytes($checks.ToString())) 0
+        $stream.Write([byte[]]::new(1024), 0, 1024)
+        $stream.Position = 0
+        return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','').ToLowerInvariant()
+    } finally { $stream.Dispose(); if ($sha) { $sha.Dispose() } }
+}
+
+function Invoke-FmPackedUpload {
+    param($Owner, $Serial, $Plan, $Skipped, $Stage, $Label, $Message, $Progress)
+    if ($Plan.Entries.Count -lt 33 -or $Plan.Name -in '.fm.tar','.fm-check') { return }
+    try { $file = [IO.Path]::GetTempFileName() } catch { return }
+    try {
+        $pack = Invoke-FmTask $Owner -Functions @('Fm-ValidName','Write-FmTarFile','New-FmUploadPack') -Inputs @{ Plan=$Plan; Skipped=$Skipped; File=$file } -Work {
+            try {
+                $hash = New-FmUploadPack $Inputs.Plan $Inputs.Skipped $Inputs.File $Control
+                [pscustomobject]@{ Info=@{}; Connected=@(); Ok=$true; Hash=$hash }
+            } catch { [pscustomobject]@{ Info=@{}; Connected=@(); Ok=$false; Detail=$_.Exception.Message } }
+        }
+        if ($pack.Cancelled -or $Owner.IsDisposed -or -not $Owner.Visible) { return @{ Aborted=$true } }
+        if (-not $pack.Ok) { return @{ Ok=$false; Detail=$pack.Detail } }
+        if (-not $pack.Hash) { return }
+        $r = Fm-Transfer @('-s', $Serial, 'push', $file, "$Stage/.fm.tar") $Owner $Label $Message $Progress
+        if ($r.Aborted -or $Owner.IsDisposed -or -not $Owner.Visible) { return @{ Aborted=$true } }
+        if (-not $r.Ok) { return $r }
+        # 仅工具缺失时回退到直传，校验失败绝不重试。
+        $verify = 'command -v tar >/dev/null && command -v sha256sum >/dev/null || { echo FM_DIRECT; exit 0; }; ' +
+            "test ! -L $(Fm-ShQuote $Stage) && cd $(Fm-ShQuote $Stage) && " +
+            "test ! -e $(Fm-ShQuote ('./' + $Plan.Name)) && test ! -L $(Fm-ShQuote ('./' + $Plan.Name)) && " +
+            'test ! -e .fm-check && test ! -L .fm-check && test ! -L .fm.tar && test -f .fm.tar && digest=$(sha256sum .fm.tar) && ' +
+            ('test "${digest%% *}" = ' + $pack.Hash + ' && ') +
+            'tar -xf .fm.tar && sha256sum -c .fm-check >/dev/null && echo FM_PACKED'
+        $check = Invoke-FmShell $Owner $Serial $verify
+        if ($check.Cancelled -or $Owner.IsDisposed -or -not $Owner.Visible) { return @{ Aborted=$true } }
+        $reply = @($check.Lines | Where-Object { $_ })
+        if ($check.Ok -and -not $check.Err -and $reply.Count -eq 1) {
+            if ($reply[0] -ceq 'FM_DIRECT') { return }
+            if ($reply[0] -ceq 'FM_PACKED') { return @{ Ok=$true } }
+        }
+        return @{ Ok=$false; Detail='上传包解压或校验失败' }
+    } catch { return @{ Ok=$false; Detail=$_.Exception.Message } }
+    finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+}
+
+
 function Invoke-FmUploadRequest {
     param($request, $dlg, $lblInfo, $progState, $cmbDev, [scriptblock]$refresh)
     $batchSerial = $request.Serial
@@ -7238,9 +7342,13 @@ function Invoke-FmUploadRequest {
             try {
                 $progState.Index = $i; $progState.WatchPath = ''; $progState.TotalBytes = 0L
                 if ($push) {
-                    # Windows 版 adb 向目录推送时可能截短中文文件名，显式指定暂存项的完整路径。
-                    $stagedItem = Fm-ChildPath $stage $name
-                    $r = Fm-Transfer (@('-s', $batchSerial, 'push', $plan.Local, $stagedItem)) $dlg $lblInfo "正在上传 ($i/$($list.Count))：$name" $progState
+                    $message = "正在上传 ($i/$($list.Count))：$name"
+                    $r = Invoke-FmPackedUpload $dlg $batchSerial $plan $skipped $stage $lblInfo $message $progState
+                    if ($null -eq $r) {
+                        # Windows 版 adb 向目录推送时可能截短中文文件名，显式指定暂存项的完整路径。
+                        $stagedItem = Fm-ChildPath $stage $name
+                        $r = Fm-Transfer (@('-s', $batchSerial, 'push', $plan.Local, $stagedItem)) $dlg $lblInfo $message $progState
+                    }
                     if ($r.Aborted -or $dlg.IsDisposed -or -not $dlg.Visible) { $aborted = $true; break }
                     if (-not $r.Ok) { $fail += "$name → $($r.Detail)"; continue }
                 }

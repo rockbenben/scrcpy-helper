@@ -7,7 +7,7 @@ if ($errors.Count) { throw ($errors.Message -join "`n") }
 # Loading definitions through the parser avoids the application's startup and device operations.
 $ast.FindAll({ param($node)
     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
-    $node.Name -match '^(Fm-|(?:Assert|Merge|Move|Copy|Test|Get|Invoke|Select|New|Update|Start|Stop|Complete|Set)-Fm)'
+    $node.Name -match '^(Fm-|(?:Write|Assert|Merge|Move|Copy|Test|Get|Invoke|Select|New|Update|Start|Stop|Complete|Set)-Fm)'
 }, $true) | ForEach-Object { Invoke-Expression $_.Extent.Text }
 function Check($Condition, $Message) {
     if (-not $Condition) { throw $Message }
