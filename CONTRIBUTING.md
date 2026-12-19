@@ -36,6 +36,7 @@ pwsh -NoProfile -File tests/run-file-manager-regression.ps1
 
 | 范围 | 测试脚本 |
 | --- | --- |
+| 设备监听、启动回退、会话状态 | [device-feed](tests/device-feed.ps1) |
 | 有线切无线、设备状态、自动重连排除 | [usb-wireless-mirror](tests/usb-wireless-mirror.ps1)、[device-query-status](tests/device-query-status.ps1)、[auto-connect-exclusion](tests/auto-connect-exclusion.ps1) |
 | 独立窗口、参数解析、摄像头重连与变焦 | [independent-window](tests/independent-window.ps1)、[scrcpy-arguments](tests/scrcpy-arguments.ps1)、[camera-reconnect-zoom](tests/camera-reconnect-zoom.ps1) |
 | 对话框、主窗口还原、设置与退出断连 | [ui-dialogs](tests/ui-dialogs.ps1)、[main-window-restore](tests/main-window-restore.ps1)、[settings-persistence](tests/settings-persistence.ps1)、[exit-disconnect](tests/exit-disconnect.ps1) |

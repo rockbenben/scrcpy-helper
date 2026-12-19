@@ -4,7 +4,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path $PSScriptRoot) 'scrcpy-helper.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors.Message -join [Environment]::NewLine) }
 foreach ($name in @('Start-Scrcpy','Split-WindowsArguments','Fm-WinArg','Test-ProcessExited',
-    'Test-ResizableBorderlessSupported','Sync-ResizableFrameWatch','Update-ProcessLifecycle','Get-ActiveSerials',
+    'Test-ResizableBorderlessSupported','Sync-ResizableFrameWatch','Update-ProcessLifecycle','Get-SessionView',
     'Get-HwDecArgs','Get-DisplayCompatibilityArgs','Get-VideoArgs','Get-AudioArgs','Get-ControlArgs','Get-WindowArgs',
     'Get-MirrorArgs','Get-RecordingArgs','Resolve-RecordingPath','Convert-SettingsValue','Resolve-DisplayIdInput','Parse-DisplayList')) {
     $definition = $ast.Find({ param($node)
@@ -361,8 +361,8 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
         $visibleId = 0
         & $syncLiveSession
         Check (-not $pnlSession.Visible -and $tray.Text -eq 'scrcpy 投屏助手') 'Closed mirror with lingering process still shown as active'
-        Check ($miTrayStopAll.Visible -and @(Get-ActiveSerials).Count -eq 1) 'Lost cleanup access to lingering process'
-        Check (@(Get-ActiveSerials -ExcludeBackgroundRecording).Count -eq 0) 'Closed mirror blocked recasting'
+        Check ($miTrayStopAll.Visible -and (Get-SessionView).Serials.Count -eq 1) 'Lost cleanup access to lingering process'
+        Check ((Get-SessionView).Mirroring.Count -eq 0) 'Closed mirror blocked recasting'
         Start-Scrcpy @('-s',$address)
         $visibleId = $scrcpyProcs[1].Proc.Id
         & $syncLiveSession

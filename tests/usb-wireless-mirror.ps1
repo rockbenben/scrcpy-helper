@@ -8,11 +8,11 @@ if ($errors.Count) { throw ($errors.Message -join "`n") }
 $definitions = @(
     'Invoke-UsbWirelessConnection','Invoke-ConnectDevices','Invoke-DeviceScan','Wait-DeviceScan','Get-AdbDeviceState',
     'Test-CommandSuccess','Get-CommandDetail','Test-TcpAddress','Test-MdnsSerial','Test-Wireless',
-    'Start-WirelessMirror','Start-Scrcpy','Split-WindowsArguments','Fm-WinArg','Get-MirrorArgs','Get-VideoArgs',
+    'Start-WirelessMirror','New-ScreenLaunch','Start-Scrcpy','Split-WindowsArguments','Fm-WinArg','Get-MirrorArgs','Get-VideoArgs',
     'Get-DeviceConnectionGroups','Get-DeviceMirrorTargets',
     'Get-DisplayCompatibilityArgs','Get-HwDecArgs','Get-AudioArgs',
     'Get-ControlArgs','Get-WindowArgs','Get-FriendlyName','Touch-KnownDevice','Test-AutoConnectExcluded',
-    'Get-ActiveSerials','Stop-DevicesUi','Invoke-StopItems','Test-ProcessExited','Wait-ScrcpyExit',
+    'Get-SessionView','Stop-DevicesUi','Invoke-StopItems','Test-ProcessExited','Wait-ScrcpyExit',
     'Update-ProcessLifecycle','Release-ExitedProcess'
 )
 foreach ($definition in $definitions) {

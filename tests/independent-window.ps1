@@ -5,7 +5,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path $PSScriptRoot) 'scrcpy-helper.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors.Message -join "`n") }
 foreach ($name in @(
-    'Show-NewDisplay','Show-AppPicker','Read-PhoneAppList','Get-AppFavorites','Move-AppFavorite','Add-AppFavorite','Remove-AppFavorite',
+    'Test-LaunchTarget','Show-NewDisplay','Show-AppPicker','Read-PhoneAppList','Get-AppFavorites','Move-AppFavorite','Add-AppFavorite','Remove-AppFavorite',
     'Get-AppPickerEntries','Get-AppPickerEntryAtIndex','Get-AppPickerSelectionIndex','Get-NewDisplayArgs','Get-DisplayCompatibilityArgs','Get-HwDecArgs',
     'Get-VideoArgs','Get-ControlArgs','New-Lbl','New-Combo','New-Chk','New-Caption','New-Txt',
     'Invoke-UiCommand','Invoke-ShortCommand','Get-BorderlessWindowHelp'
@@ -35,7 +35,7 @@ $btnNd = @{}
 $fixture = @{}
 
 function Invoke-MainFlow {
-    param([scriptblock]$Body, $Source, [switch]$WithDevices)
+    param([scriptblock]$Body, $Source, [switch]$WithDevices, [switch]$Launch)
     if ($WithDevices) { $fixture.Scans++; & $Body @('test-device') }
     else { & $Body }
 }

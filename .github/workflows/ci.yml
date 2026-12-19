@@ -152,6 +152,14 @@ jobs:
         shell: pwsh
         run: ./tests/camera-reconnect-zoom.ps1
 
+      - name: Device feed and session regression with Windows PowerShell 5.1
+        shell: powershell
+        run: ./tests/device-feed.ps1
+
+      - name: Device feed and session regression with PowerShell 7
+        shell: pwsh
+        run: ./tests/device-feed.ps1
+
       - name: Device query status regression with Windows PowerShell 5.1
         shell: powershell
         run: ./tests/device-query-status.ps1

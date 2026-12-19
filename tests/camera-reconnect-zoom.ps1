@@ -5,7 +5,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path $PSScriptRoot) 'scrcpy-helper.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors.Message -join [Environment]::NewLine) }
 foreach ($name in @('Resume-CameraSession','Read-CamZoom','Start-CamProc','Start-Scrcpy',
-        'Test-SettingsZoom','Split-WindowsArguments','Fm-WinArg','Remove-CamSession','Format-Zoom','Get-CameraSizes','Test-CommandSuccess',
+        'Test-SettingsZoom','Split-WindowsArguments','Fm-WinArg','Remove-CamSession','Format-Zoom','Test-LaunchTarget','Get-CameraSizes','Test-CommandSuccess',
         'New-SegSwitch','Enable-DoubleBuffer','New-Lbl','New-Caption','New-Combo','New-Chk','Get-CamRemembered','Get-CamZoom')) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
@@ -119,7 +119,7 @@ try {
 Write-Host 'Camera reconnect zoom regression passed.'
 
 function Invoke-MainFlow {
-    param([scriptblock]$Body, $Source, [switch]$WithDevices)
+    param([scriptblock]$Body, $Source, [switch]$WithDevices, [switch]$Launch)
     & $Body @('test-camera')
 }
 function Resolve-TargetForFeature { return 'test-camera' }

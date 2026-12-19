@@ -751,6 +751,74 @@ function Invoke-DeviceScan {
 }
 
 $script:deviceScanState = @{ Active = $null; Pending = (New-Object Collections.ArrayList); Closing = $false; Paused = $false }
+# track-devices -l 每帧以四位十六进制字节数开头。Windows 客户端可能把 LF 写成 CRLF。
+# 一旦开始接收新帧，旧快照立即失效。后台只发布完整列表，UI 线程负责处理变化。
+function Read-DeviceFeed {
+    param($Stream, $Shared, $Owner, $Notify)
+    $ErrorActionPreference = 'Stop'
+    try {
+        $generation = 0
+        while (($first = $Stream.ReadByte()) -ge 0) {
+            $Shared.Snapshot = $null
+            $header = [string][char]$first
+            for ($i=1; $i -lt 4; $i++) { $header += [char]$Stream.ReadByte() }
+            if ($header -notmatch '^[0-9a-f]{4}$') { return }
+            $size = [Convert]::ToInt32($header,16)
+            $bytes = [byte[]]::new($size)
+            for ($i=0; $i -lt $size; $i++) {
+                $value = $Stream.ReadByte()
+                if ($value -eq 13) { $value = $Stream.ReadByte(); if ($value -ne 10) { return } }
+                if ($value -lt 0) { return }
+                $bytes[$i] = $value
+            }
+            $transports = @{}
+            $devices = @(foreach ($line in ([Text.Encoding]::UTF8.GetString($bytes) -split "\n")) {
+                if (!$line) { continue }
+                if ($line -notmatch '^(\S+)\s+(.+)$') { return }
+                $serial = $Matches[1]; $state = $Matches[2]
+                if ($state -cmatch '^device\s+.*\btransport_id:(\d+)\s*$') {
+                    if ($transports.ContainsKey($serial)) { return }
+                    $transports[$serial] = $Matches[1]
+                    $serial
+                } elseif ($state -cmatch '^device(?:\s|$)') { return }
+            })
+            $generation++
+            $Shared.Snapshot = @{ Generation=$generation; Devices=$devices; Transports=$transports }
+            [void]$Owner.BeginInvoke($Notify)
+        }
+    } finally { $Shared.Snapshot = $null }
+}
+
+function Stop-DeviceFeed {
+    $feed = $script:deviceFeed
+    $script:deviceFeed = $null
+    if (!$feed) { return }
+    try { if (!$feed.Process.HasExited) { $feed.Process.Kill(); [void]$feed.Process.WaitForExit(1000) } } catch {}
+    if ($feed.Worker) { $feed.Worker.Dispose() }
+    $feed.Process.Dispose()
+}
+
+function Start-DeviceFeed {
+    param($Owner, [Action]$Notify)
+    Stop-DeviceFeed
+    $proc = [Diagnostics.Process]::new()
+    $proc.StartInfo.FileName = $adb
+    $proc.StartInfo.Arguments = 'track-devices -l'
+    $proc.StartInfo.UseShellExecute = $false
+    $proc.StartInfo.CreateNoWindow = $true
+    $proc.StartInfo.RedirectStandardOutput = $true
+    $proc.StartInfo.RedirectStandardError = $true
+    $feed = @{ Path=$adb; Process=$proc; Shared=[hashtable]::Synchronized(@{}) }
+    $script:deviceFeed = $feed
+    try {
+        [void]$proc.Start()
+        $proc.BeginErrorReadLine()
+        $feed.Worker = [powershell]::Create()
+        [void]$feed.Worker.AddScript((Get-Item function:Read-DeviceFeed).Definition).AddArgument($proc.StandardOutput.BaseStream).AddArgument($feed.Shared).AddArgument($Owner).AddArgument($Notify)
+        $feed.Async = $feed.Worker.BeginInvoke()
+    } catch { Stop-DeviceFeed }
+}
+
 function Start-DeviceScan {
     param($Owner, [string[]]$Candidates = @(), [bool]$ConnectAlways = $false,
           [string]$Kind = 'status', [scriptblock]$OnDone, [scriptblock]$OnFinally)
@@ -766,10 +834,13 @@ function Start-UiTask {
     if ($state.Closing -or ($script:closeState.InProgress -and $Kind -ne 'shutdown')) { if ($OnFinally) { & $OnFinally }; return }
     # 保留一个待处理的刷新，避免激活窗口和轮询在同一个后台任务期间排出多份。
     if ($Kind -eq 'status' -and $state.Pending.Kind -contains 'status') { return }
-    [void]$state.Pending.Add(@{
+    $task = @{
         Owner = $Owner; Kind = $Kind; Work = $Work; Inputs = $Inputs; Functions = $Functions
         OnDone = $OnDone; OnFinally = $OnFinally
-    })
+    }
+    # 不打断正在执行的连接或文件操作，但停止、退出和用户发起的查询优先于排队的刷新。
+    if ($Kind -in @('shutdown','stop','ensure')) { $state.Pending.Insert(0,$task) }
+    else { [void]$state.Pending.Add($task) }
     Start-NextDeviceScan
 }
 function Start-NextDeviceScan {
@@ -781,6 +852,7 @@ function Start-NextDeviceScan {
         Start-NextDeviceScan
         return
     }
+    $job.Snapshot = $script:deviceFeed.Shared.Snapshot
     $job.Control = [hashtable]::Synchronized(@{ Cancelled = $false; Process = $null })
     $job.Ps = $null; $job.Rs = $null; $job.Timer = $null
     $state.Active = $job
@@ -823,7 +895,24 @@ function Receive-DeviceScan {
     }
     try {
         if (-not $state.Closing -and -not $job.Control.Cancelled -and (-not $job.Owner -or -not $job.Owner.IsDisposed)) {
-            foreach ($key in $result.Info.Keys) { $script:devInfo[$key] = $result.Info[$key] }
+            # 变化前发出的查询不能为新连接填入旧型号。只用同一帧内完成的真实查询确认快照。
+            $feed = $script:deviceFeed
+            if ([object]::ReferenceEquals($job.Snapshot,$feed.Shared.Snapshot)) {
+                foreach ($key in $result.Info.Keys) { $script:devInfo[$key] = $result.Info[$key] }
+                if ($feed -and !$job.Work) {
+                    $feed.Confirmed = $null
+                    if ($job.Snapshot -and $result.Success -and
+                        ($result.Devices -join "`n") -ceq ($job.Snapshot.Devices -join "`n")) {
+                        $feed.Verified = [Diagnostics.Stopwatch]::StartNew()
+                        $feed.Confirmed = $job.Snapshot
+                    }
+                }
+            }
+            elseif ($job.Kind -eq 'ensure' -and $job.Snapshot.Devices.Count -and $result.Success) {
+                # 不能把已失效的设备列表交给选择框。空列表触发的主动重连仍使用连接后的查询结果。
+                $result.Success = $false
+                $script:mainFlow.RefreshPending = $true
+            }
             foreach ($addr in $result.Connected) { Touch-KnownDevice $addr (Get-FriendlyName $addr -CachedOnly) }
             if ($job.OnDone) { & $job.OnDone $result }
         }
@@ -1580,7 +1669,7 @@ function Stop-DevicesUi {
     $stopText = if ($Disconnect) { '正在停止投屏并断开无线…' } elseif ($Items.Count -gt 0 -and @($Items | Where-Object { -not $_.Rec }).Count -eq 0) { '正在停止录制…' } else { '正在停止投屏和录制…' }
     try {
         do {
-            $result=Wait-UiTask -Owner $Owner -StatusText $stopText -Kind $(if ($ForExit) { 'shutdown' } else { 'operation' }) -Functions @(
+            $result=Wait-UiTask -Owner $Owner -StatusText $stopText -Kind $(if ($ForExit) { 'shutdown' } else { 'stop' }) -Functions @(
                 'Invoke-StopItems','Find-ScrcpyWindow','Stop-ScrcpyGraceful','Get-ParentProcessId','Test-ProcessDescendant','Wait-ScrcpyExit','Test-ProcessExited','Test-CommandSuccess','Get-CommandDetail'
             ) -Inputs @{ Items=$pending; Adb=$adb; Disconnect=$addresses; Force=$force } -Work {
                 Invoke-StopItems $Inputs.Items $Inputs.Adb $Inputs.Disconnect $Control -Force:$Inputs.Force
@@ -1678,7 +1767,7 @@ function Request-AppClose {
     $quiesced=$false
     try {
         Update-ProcessLifecycle
-        if ((Test-Recording) -and -not (Confirm-AppExit $Owner)) { return }
+        if ((Get-SessionView).Recordings.Count -and -not (Confirm-AppExit $Owner)) { return }
         $addresses=@(@($script:knownDevices.Keys) + @($scrcpyProcs | ForEach-Object { $_.Serial }) + @($script:closeState.DisconnectAddresses) |
             Where-Object { Test-Wireless $_ } | Select-Object -Unique)
         Stop-DeviceScans
@@ -2819,11 +2908,20 @@ function Remove-CamSession {
     }
 }
 
-function Test-Recording {
-    foreach ($it in @($scrcpyProcs)) {
-        if ($it.Rec -and $it.Proc -and -not $it.Proc.HasExited) { return $true }
+# 同一次刷新只检查一次进程。已关窗的残留进程仍可停止，后台录屏则始终由 RecBg 标识。
+function Get-SessionView {
+    $view = @{ Live=@(); Active=@(); Recordings=@(); Serials=@(); Mirroring=@(); Background=@() }
+    foreach ($item in $scrcpyProcs) {
+        if (!$item.Proc -or (Test-ProcessExited $item.Proc)) { continue }
+        $view.Live += $item
+        if ($item.Serial) { $view.Serials += $item.Serial }
+        if ($item.Rec) { $view.Recordings += $item }
+        if ($item.MirrorWindow.Closed) { continue }
+        $view.Active += $item
+        if ($item.RecBg) { $view.Background += $item.Serial }
+        elseif ($item.Serial) { $view.Mirroring += $item.Serial }
     }
-    return $false
+    return $view
 }
 function Get-ParentProcessId {
     param([uint32]$ProcessId)
@@ -2907,15 +3005,6 @@ function Stop-AllScrcpy {
     return (Stop-DevicesUi -Owner $Owner -All -ForExit)
 }
 # 后台录制可从「设备管理」停止，同时仍允许为同一台手机打开投屏窗口。
-function Get-ActiveSerials {
-    param([switch]$ExcludeBackgroundRecording)
-    $res = @()
-    foreach ($it in @($scrcpyProcs)) {
-        if ($ExcludeBackgroundRecording -and ($it.RecBg -or $it.MirrorWindow.Closed)) { continue }
-        if ($it.Serial -and $it.Proc -and -not $it.Proc.HasExited) { $res += $it.Serial }
-    }
-    return $res
-}
 # 读取单个地址的 adb 状态：device / offline / unauthorized / no permissions。查询本身失败返回 $null，地址不在列表返回空串。
 function Get-AdbDeviceState {
     param($addr, [string]$DeviceText, [switch]$FromText)
@@ -4981,7 +5070,7 @@ function New-SegSwitch {
 
 # ---------------- 独立窗口：选 App ----------------
 function Show-NewDisplay {
-    param($owner, $serial)
+    param($owner, $serial, $snapshot)
     $useCards = [bool](Get-Command Set-CardStyle -ErrorAction SilentlyContinue)
     $useSeg = [bool](Get-Command New-SegSwitch -ErrorAction SilentlyContinue)
     $dlg = New-Dialog '独立窗口' 340 $(if ($useCards -and $useSeg) { 460 } else { 412 }) $owner
@@ -5185,6 +5274,7 @@ function Show-NewDisplay {
             if ($settings.keyboard -eq 'uhid') { $inputArgs += '--keyboard=uhid' }
             if ($settings.mouse -eq 'uhid') { $inputArgs += '--mouse=uhid' }
         }
+        if (!(Test-LaunchTarget $snapshot $serial)) { return }
         Start-Scrcpy ($pre + @(Get-DisplayCompatibilityArgs) + @(Get-NewDisplayArgs $ndSz $ndDpi $chkFixed.Checked $settings.ndNoDecor -borderless $chkNdBorderless.Checked) + $inputArgs + $titleArg + "--start-app=$target") -AudioMode $effAudio
     }
 }
@@ -5420,7 +5510,8 @@ function Start-WirelessMirror {
     if ($settings.lastWirelessAddr -ne $Serial) { $settings.lastWirelessAddr = $Serial; Save-Settings }
     if ($OnConnected) { & $OnConnected $Serial }
     # 进程登记和设备管理共用 adb devices 中已确认的无线序列号。
-    Start-Scrcpy (@('-s', $Serial) + (Get-MirrorArgs -Wireless:$true))
+    $plan = New-ScreenLaunch $Serial
+    Start-Scrcpy @plan
 }
 
 # 启动和主功能共用排除名单。默认和上次设备只有在允许自动连接时才优先尝试。
@@ -5530,8 +5621,39 @@ function Ensure-Devices {
     Start-DeviceScan -Owner $owner -Candidates @(Get-AutoConnectCandidates) -Kind 'ensure' -OnDone $OnDone -OnFinally $OnFinally
 }
 
+function Get-LaunchSnapshot {
+    $feed = $script:deviceFeed
+    if (!$feed -or $feed.Path -ne $adb -or $feed.Async.IsCompleted -or $feed.Process.HasExited) { return }
+    $snapshot = $feed.Shared.Snapshot
+    if ($snapshot.Devices.Count -and [object]::ReferenceEquals($snapshot,$feed.Confirmed) -and
+        $feed.Verified.Elapsed.TotalSeconds -lt 75) { return $snapshot }
+}
+
+# 选择设备、保存文件或设置摄像头期间可能发生重连。同一地址换了连接也不能继续启动。
+function Test-LaunchTarget {
+    param($Snapshot, $Serial)
+    if (!$Snapshot) { return $true }
+    $current = $script:deviceFeed.Shared.Snapshot
+    if ($current -and $script:deviceFeed.Path -eq $adb -and !$script:deviceFeed.Async.IsCompleted -and
+        !$script:deviceFeed.Process.HasExited -and $current.Transports[$Serial] -and
+        [object]::ReferenceEquals($Snapshot,$current)) { return $true }
+    $script:mainFlow.RefreshPending = $true
+    & $script:showTempHint '设备连接已变化，请重新选择设备后再试。' $cRed 6000
+    $script:hintKeepAfterFlow = $true
+    return $false
+}
+
+function New-ScreenLaunch {
+    param($Serial, $Path)
+    $wireless = Test-Wireless $Serial
+    if ($Path) {
+        return @{ Options=@(Get-RecordingArgs -Serial $Serial -Path $Path -Wireless:$wireless); Recording=$true; PassThru=$true }
+    }
+    return @{ Options=@('-s',$Serial) + @(Get-MirrorArgs -Wireless:$wireless) }
+}
+
 function Resolve-Target {
-    param($owner, [string]$Prefer = '', [string[]]$Devices=@())
+    param($owner, [string]$Prefer = '', [string[]]$Devices=@(), [string]$Title='选择设备')
     $devs=@($Devices)
     if ($devs.Count -eq 0) { return @{ Ok = $false; Reason = 'none'; Serial = $null } }
     if ($devs.Count -eq 1) { return @{ Ok = $true; Serial = $devs[0] } }
@@ -5539,7 +5661,7 @@ function Resolve-Target {
     if ($settings.defaultDevice -and ($devs -contains $settings.defaultDevice)) { return @{ Ok = $true; Serial = $settings.defaultDevice } }
     if ($Prefer -eq 'usb')      { $m = @($devs | Where-Object { -not (Test-Wireless $_) }); if ($m.Count -eq 1) { return @{ Ok = $true; Serial = $m[0] } } }
     elseif ($Prefer -eq 'wireless') { $m = @($devs | Where-Object { Test-Wireless $_ });   if ($m.Count -eq 1) { return @{ Ok = $true; Serial = $m[0] } } }
-    $s = Select-Device $owner $devs
+    $s = Select-Device $owner $devs $Title
     if ($s) { return @{ Ok = $true; Serial = $s } } else { return @{ Ok = $false; Reason = 'cancel'; Serial = $null } }
 }
 
@@ -5694,7 +5816,7 @@ function Show-DeviceManager {
         $one = if ($items.Count -eq 1) { $items[0].Tag } else { $null }
         $ready = $state.SnapshotReady
         # ADB 读不到时仍可停止正在运行的本地进程。
-        $active = @(if ($ready) { $state.Active } else { Get-ActiveSerials })
+        $active = @(if ($ready) { $state.Active } else { (Get-SessionView).Serials })
         $btnConnect.Enabled = $ready -and @($items | Where-Object { -not $_.Tag.Connected }).Count -gt 0
         $btnCast.Enabled    = $ready -and @($items | Where-Object { $_.Tag.Connected -and ($state.Mirroring -notcontains $_.Tag.Serial) }).Count -gt 0
         $btnStop.Enabled    = @($items | Where-Object { $active -contains $_.Tag.Serial }).Count -gt 0
@@ -5716,9 +5838,10 @@ function Show-DeviceManager {
     }
     $renderDevices = {
         param([switch]$OnlyIfChanged)
-        $active = @(Get-ActiveSerials)
-        $mirroring = @(Get-ActiveSerials -ExcludeBackgroundRecording)
-        $backgroundRecordings = @($scrcpyProcs | Where-Object { $_.RecBg -and -not (Test-ProcessExited $_.Proc) } | ForEach-Object { $_.Serial })
+        $sessions = Get-SessionView
+        $active = $sessions.Serials
+        $mirroring = $sessions.Mirroring
+        $backgroundRecordings = $sessions.Background
         if ($OnlyIfChanged -and ($active -join "`n") -ceq ($state.Active -join "`n") -and
             ($mirroring -join "`n") -ceq ($state.Mirroring -join "`n") -and
             ($backgroundRecordings -join "`n") -ceq ($state.BackgroundRecordings -join "`n")) { return }
@@ -5865,7 +5988,8 @@ function Show-DeviceManager {
         foreach ($it in @($lv.SelectedItems | Where-Object { $_.Tag -and $_.Tag.Connected })) {
             $addr = $it.Tag.Serial
             if ($state.Mirroring -contains $addr) { continue }
-            Start-Scrcpy (@('-s', $addr) + (Get-MirrorArgs -Wireless:(Test-Wireless $addr)))
+            $plan = New-ScreenLaunch $addr
+            Start-Scrcpy @plan
         }
         & $refresh
     }
@@ -5873,7 +5997,8 @@ function Show-DeviceManager {
         & $refresh
         if (-not $state.SnapshotReady) { return }
         foreach ($s in @(Get-DeviceMirrorTargets $state.Groups $state.Mirroring)) {
-            Start-Scrcpy (@('-s', $s) + (Get-MirrorArgs -Wireless:(Test-Wireless $s)))
+            $plan = New-ScreenLaunch $s
+            Start-Scrcpy @plan
         }
         & $refresh
     }
@@ -8476,11 +8601,10 @@ try {
     $script:trayTextCache = ''
     $syncLiveSession = {
         Update-ProcessLifecycle
-        $liveProcs = @($scrcpyProcs | Where-Object { $_.Proc -and -not (Test-ProcessExited $_.Proc) })
-        $activeProcs = @($liveProcs | Where-Object { -not $_.MirrorWindow.Closed })
-        $activeRecProcs = @($activeProcs | Where-Object { $_.Rec })
-        $recCount = $activeRecProcs.Count
-        $hasBgRec = (@($activeRecProcs | Where-Object { $_.RecBg }).Count -gt 0)
+        $sessions = Get-SessionView
+        $activeProcs = $sessions.Active
+        $recCount = $sessions.Recordings.Count
+        $hasBgRec = $sessions.Background.Count -gt 0
         $ring = $script:phoneRing
         $ringActive = ($null -ne $ring -and -not $ring.Finished)
         $ringStopping = ($ringActive -and $ring.Phase -eq 'stopping')
@@ -8493,7 +8617,7 @@ try {
                 $firstName = if ($firstSerial) { Get-FriendlyName $firstSerial -CachedOnly } else { '设备' }
                 if ($activeProcs.Count -eq 1) {
                     if ($recCount -gt 0) {
-                        $sessText = $(if ($activeRecProcs[0].RecBg) { "后台录屏中 · $firstName" } else { "录屏中 · $firstName" })
+                        $sessText = $(if ($hasBgRec) { "后台录屏中 · $firstName" } else { "录屏中 · $firstName" })
                     } elseif ($camCount -gt 0) {
                         $sessText = "摄像头运行中 · $firstName"
                     } else {
@@ -8559,7 +8683,7 @@ try {
                 $tray.Text = $trayText
             }
             $miTrayStopRec.Visible = $recActive
-            $miTrayStopAll.Visible = ($liveProcs.Count -gt $recCount)
+            $miTrayStopAll.Visible = ($sessions.Live.Count -gt $recCount)
         }
         $changed = ($pnlSession.Visible -ne $showSess)
         $pnlSession.Visible = $showSess
@@ -8770,6 +8894,11 @@ try {
             return
         }
         $script:mainFlow.RefreshPending = $false
+        if ($onDeviceChange -and !$script:deviceScanState.Closing -and
+            (!$script:deviceFeed -or $script:deviceFeed.Path -ne $adb -or $script:deviceFeed.Async.IsCompleted)) {
+            $script:devInfo.Clear()
+            Start-DeviceFeed $form $onDeviceChange
+        }
         Start-DeviceScan -Owner $form -Kind 'status' -OnDone $renderStatus
     }
     $requestStopPhoneRing = {
@@ -8853,6 +8982,7 @@ try {
     $btnSettings.Add_Click({
         Invoke-MainFlow ({ Show-Settings $form })
         if ($syncCapsules) { & $syncCapsules }
+        if ($script:deviceFeed.Path -ne $adb) { & $updateStatus }
     })
     $btnFiles.Add_Click({ Invoke-MainFlow -WithDevices -Source $btnFiles ({
         param($devices)
@@ -8936,7 +9066,7 @@ try {
 
     $btnQuickStop.Add_Click({
         Update-ProcessLifecycle
-        $activeProcs = @($scrcpyProcs | Where-Object { $_.Proc -and -not $_.MirrorWindow.Closed -and -not (Test-ProcessExited $_.Proc) })
+        $activeProcs = (Get-SessionView).Active
         if ($activeProcs.Count -eq 0 -and $script:phoneRing -and -not $script:phoneRing.Finished) {
             & $requestStopPhoneRing
             return
@@ -9033,7 +9163,7 @@ try {
         }
     }
     function Invoke-MainFlow {
-        param([scriptblock]$Body, $Owner, $Flag, $Source, [switch]$WithDevices)
+        param([scriptblock]$Body, $Owner, $Flag, $Source, [switch]$WithDevices, [switch]$Launch)
         if (-not $Flag) { $Flag = $script:mainFlow }
         if ($Flag.Busy) {
             & $script:showTempHint '正在处理，请稍候…' $cMuted $null
@@ -9057,9 +9187,24 @@ try {
         }
         $flow=@{ Owner=$w; Flag=$Flag; IsMain=$isMain; Status=$statusSnap }
         if ($WithDevices) {
+            if ($Launch) {
+                $snapshot = Get-LaunchSnapshot
+                if ($snapshot -and ($Source -eq $btnCamera -or $Source -eq $btnNd)) {
+                    foreach ($serial in $snapshot.Devices) {
+                        if (!$script:devInfo[$serial].Ver) { $snapshot = $null; break }
+                    }
+                }
+                if ($snapshot) {
+                    try { & $Body $snapshot.Devices $snapshot } finally { Complete-MainFlow $flow }
+                    return
+                }
+            }
             $done={
                 param($result)
-                if ($result.Success) { & $Body @($result.Devices) }
+                if ($result.Success) {
+                    $verified = if ($Launch) { Get-LaunchSnapshot }
+                    & $Body @($result.Devices) $verified
+                }
                 else { Show-DeviceQueryFailure }
             }.GetNewClosure()
             $finished={ Complete-MainFlow $flow }.GetNewClosure()
@@ -9097,19 +9242,18 @@ try {
     }
 
     # 主按钮：开始投屏（按当前选中设备直连投屏，无设备时提示）
-    $btnCastHero.Add_Click({ Invoke-MainFlow -WithDevices -Source $btnCastHero ({
-        param($devices)
+    $btnCastHero.Add_Click({ Invoke-MainFlow -WithDevices -Launch -Source $btnCastHero ({
+        param($devices,$snapshot)
         $devs = @($devices)
         if ($devs.Count -eq 0) {
             [System.Windows.Forms.MessageBox]::Show("没检测到手机。请用数据线连接并点「允许 USB 调试」，或点右侧「无线连接…」。`n`n不会开 USB 调试？看同目录的「使用说明.txt」第一节。", '开始投屏') | Out-Null
             return
         }
-        $t = if ($script:uiState.SelectedSerial -and ($devs -contains $script:uiState.SelectedSerial)) { $script:uiState.SelectedSerial }
-             elseif ($devs.Count -eq 1) { $devs[0] }
-             elseif ($settings.defaultDevice -and ($devs -contains $settings.defaultDevice)) { $settings.defaultDevice }
-             else { Select-Device $form $devs '开始投屏 · 选择设备' }
-        if ($t) {
-            Start-Scrcpy (@('-s', $t) + (Get-MirrorArgs -Wireless:(Test-Wireless $t)))
+        $target = Resolve-Target $form -Devices $devs -Title '开始投屏 · 选择设备'
+        if ($target.Ok) {
+            $plan = New-ScreenLaunch $target.Serial
+            if (!(Test-LaunchTarget $snapshot $target.Serial)) { return }
+            Start-Scrcpy @plan
             & $syncLiveSession
         }
     }) })
@@ -9182,8 +9326,8 @@ try {
         }
     }) })
 
-    $btnCamera.Add_Click({ Invoke-MainFlow -WithDevices -Source $btnCamera ({
-        param($devices)
+    $btnCamera.Add_Click({ Invoke-MainFlow -WithDevices -Launch -Source $btnCamera ({
+        param($devices,$snapshot)
         $serial = Resolve-TargetForFeature $form 12 '手机当摄像头' -Devices $devices
         if (-not $serial) { return }
         $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
@@ -9334,6 +9478,7 @@ try {
             if ($chkTorch.Checked) { $a += '--camera-torch' }
             if ($chkMic.Checked) { $a += '--audio-source=mic' } else { $a += '--no-audio' }
             $a += @(Get-HwDecArgs)
+            if (!(Test-LaunchTarget $snapshot $serial)) { return }
             $previousSessions=@($script:camSessions | Where-Object { $_.Serial -eq $serial })
             if ($previousSessions.Count) {
                 foreach ($old in $previousSessions) { $old.SkipZoom=$true }
@@ -9350,6 +9495,7 @@ try {
             $tag = [guid]::NewGuid().ToString('N').Substring(0, 8)
             $errFile = Join-Path $env:TEMP ("scrcpy-helper-cam-{0}.log" -f $tag)
             $outFile = Join-Path $env:TEMP ("scrcpy-helper-cam-{0}.out.log" -f $tag)
+            if (!(Test-LaunchTarget $snapshot $serial)) { return }
             $p = Start-CamProc $a $errFile $outFile
             if ($p) {
                 [void]$script:camSessions.Add([pscustomobject]@{
@@ -9364,7 +9510,7 @@ try {
 
     $btnRecord.Add_Click({
         Update-ProcessLifecycle
-        $recItems = @($scrcpyProcs | Where-Object { $_.Rec -and $_.Proc -and -not (Test-ProcessExited $_.Proc) })
+        $recItems = (Get-SessionView).Recordings
         if ($recItems.Count -gt 0) {
             Invoke-MainFlow -Source $btnRecord ({
                 $res = Stop-DevicesUi $form -Items $recItems
@@ -9376,8 +9522,8 @@ try {
             })
             return
         }
-        Invoke-MainFlow -WithDevices -Source $btnRecord ({
-            param($devices)
+        Invoke-MainFlow -WithDevices -Launch -Source $btnRecord ({
+            param($devices,$snapshot)
             $tgt = Resolve-Target $form -Devices $devices
             if (-not $tgt.Ok) { if ($tgt.Reason -eq 'none') { [System.Windows.Forms.MessageBox]::Show('没检测到手机，请先连接手机再录制。', '录制屏幕') | Out-Null }; return }
             $recExt = Get-RecordingExtension
@@ -9413,8 +9559,9 @@ try {
                     Save-Settings
                 }
             }
-            $a = Get-RecordingArgs -Serial $tgt.Serial -Path $recPath -Wireless:(Test-Wireless $tgt.Serial)
-            $newRec=Start-Scrcpy $a -Recording -PassThru
+            $plan = New-ScreenLaunch $tgt.Serial $recPath
+            if (!(Test-LaunchTarget $snapshot $tgt.Serial)) { return }
+            $newRec=Start-Scrcpy @plan
             $recStarted=($newRec -and -not (Test-ProcessExited $newRec))
             if ($recStarted) {
                 $recName = [System.IO.Path]::GetFileName($recPath)
@@ -9434,11 +9581,11 @@ try {
             }) -Source $btnNd
             return
         }
-        Invoke-MainFlow -WithDevices -Source $btnNd ({
-            param($devices)
+        Invoke-MainFlow -WithDevices -Launch -Source $btnNd ({
+            param($devices,$snapshot)
             $serial = Resolve-TargetForFeature $form 11 '独立窗口' -Devices $devices   # 点击即定设备、查版本，不够直接弹提示并中止
             if (-not $serial) { return }
-            Show-NewDisplay $form $serial
+            Show-NewDisplay $form $serial $snapshot
             if ($syncLiveSession) { & $syncLiveSession }
         })
     })
@@ -9446,7 +9593,17 @@ try {
     # 设备状态轮询与运行中会话同步：仅在窗口处于前台时进行；最小化/失焦自动暂停，省电省资源
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 8000
-    $timer.Add_Tick($updateStatus)
+    $onDeviceChange = [Action]{
+        if (!$script:deviceFeed -or $script:deviceScanState.Closing -or $form.IsDisposed) { return }
+        $script:devInfo.Clear()
+        $script:camSizesCache.Clear()
+        $script:phoneAppListCache.Clear()
+        if ($timer.Enabled) { & $updateStatus }
+    }
+    $timer.Add_Tick({
+        # 定期核对，保留空列表时的自动重连。
+        if (!(Get-LaunchSnapshot) -or $script:deviceFeed.Verified.Elapsed.TotalSeconds -ge 60) { & $updateStatus }
+    })
 
     if ('Native.Win' -as [type]) {
         $script:textInputWatch = New-Object System.Windows.Forms.Timer
@@ -9527,7 +9684,7 @@ try {
     $form.Add_Shown({
         & $syncLiveSession
         & $layoutMainBody
-        & $updateStatus
+        if (!$script:deviceScanState.Active) { & $updateStatus }
         if ($settings.liveStatus -or $settings.autoConnect) { $timer.Start() }
         Connect-RememberedAsync $renderConnectedStatus
         Start-ActivationWaiter $form.Handle $script:actEvent   # 开始监听"再次启动时激活本窗口"的信号
@@ -9559,7 +9716,7 @@ try {
     $miTrayRestore.Add_Click($restoreFromTray)
     $miTrayStopRec.Add_Click({
         Update-ProcessLifecycle
-        $recItems = @($scrcpyProcs | Where-Object { $_.Rec -and $_.Proc -and -not (Test-ProcessExited $_.Proc) })
+        $recItems = (Get-SessionView).Recordings
         if ($recItems.Count -eq 0) { & $syncLiveSession; return }
         Invoke-MainFlow ({
             $res = Stop-DevicesUi $form -Items $recItems
@@ -9630,7 +9787,7 @@ try {
         if ($script:textInputWatch) { $script:textInputWatch.Stop(); $script:textInputWatch.Dispose(); $script:textInputWatch = $null }
         try { [Native.Win]::StopBorderlessMove() } catch {}
     })
-    $form.Add_FormClosed({ Stop-DeviceScans; Update-ProcessLifecycle; $timer.Stop(); $timer.Dispose(); $script:frameWatch.Stop(); $script:frameWatch.Dispose(); $script:camWatch.Stop(); $script:camWatch.Dispose(); $script:hintRestore.Stop(); $script:hintRestore.Dispose(); Stop-ActivationWaiter; $tray.Visible = $false; $tray.Dispose(); $trayMenu.Dispose() })   # 让激活等待线程退出，否则它阻塞 WaitOne 会钉住进程不退出；托盘图标先隐藏再释放，避免退出后残留幽灵图标
+    $form.Add_FormClosed({ Stop-DeviceFeed; Stop-DeviceScans; Update-ProcessLifecycle; $timer.Stop(); $timer.Dispose(); $script:frameWatch.Stop(); $script:frameWatch.Dispose(); $script:camWatch.Stop(); $script:camWatch.Dispose(); $script:hintRestore.Stop(); $script:hintRestore.Dispose(); Stop-ActivationWaiter; $tray.Visible = $false; $tray.Dispose(); $trayMenu.Dispose() })   # 让激活等待线程退出，否则它阻塞 WaitOne 会钉住进程不退出；托盘图标先隐藏再释放，避免退出后残留幽灵图标
 
     # 必须用非模态消息循环（Show + Application::Run），不能 ShowDialog()：「最小化到托盘」要在
     # 窗口隐藏（Hide）后进程继续存活；实测模态循环在窗口 Hide 的瞬间就直接返回，进程随即退出，

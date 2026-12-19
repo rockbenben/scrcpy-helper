@@ -38,7 +38,7 @@ function Reset-Fixture {
     $script:eventArgs = @{ Cancel=$false }
 }
 function Update-ProcessLifecycle {}
-function Test-Recording { return $false }
+function Get-SessionView { @{ Recordings=@() } }
 function Stop-DeviceScans { $script:deviceScanState.Closing=$true }
 function Stop-AllScrcpy {
     Check (-not $script:deviceScanState.Closing) 'Shutdown tasks were kept disabled'

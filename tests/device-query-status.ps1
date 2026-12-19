@@ -4,7 +4,7 @@ $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path $PSScriptRoot) 'scrcpy-helper.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors.Message -join "`n") }
-foreach ($name in @('Start-DeviceScan','Start-UiTask','Complete-MainFlow','Reconnect-LastAsync','Wait-DeviceScan','Invoke-DeviceScan',
+foreach ($name in @('Get-SessionView','New-ScreenLaunch','Test-LaunchTarget','Start-DeviceScan','Start-UiTask','Complete-MainFlow','Reconnect-LastAsync','Wait-DeviceScan','Invoke-DeviceScan',
         'Get-AdbDeviceState','Test-Wireless','Test-TcpAddress','Test-MdnsSerial','Get-DeviceConnectionGroups','Get-DeviceMirrorTargets',
         'Select-CurrentDeviceConnection','Remove-PreferredDeviceConnection','Update-FmDeviceList','Update-FmButtons',
         'Start-WirelessMirror','Resolve-Target','Get-RecordingExtension','Get-RecordingArgs','Get-MirrorArgs',
@@ -210,7 +210,7 @@ function Fm-ListDir {
     $renderDevices = Get-Action $deviceManager 'renderDevices'
     $updateButtons = Get-Action $deviceManager 'updateButtons'
     $rowDouble = Get-Action $deviceManager 'rowDouble'
-    function Get-ActiveSerials { $fixture.LocalProcesses }
+    function Get-SessionView { @{ Serials=@($fixture.LocalProcesses); Mirroring=@($fixture.LocalProcesses); Background=@() } }
     function Test-AutoConnectExcluded { return $false }
     $castSelected = { $fixture.Casts++ }
     $connectSelected = { $fixture.Connects++ }
@@ -302,7 +302,7 @@ function Fm-ListDir {
     }
 
     function Invoke-MainFlow {
-        param($Body, $Source, [switch]$WithDevices)
+        param($Body, $Source, [switch]$WithDevices, [switch]$Launch)
         $script:mainFlow.Busy = $true
         try { & $Body $devices }
         finally { Complete-MainFlow @{ Flag=$script:mainFlow; IsMain=$true; Owner=$form } }
@@ -323,7 +323,7 @@ function Fm-ListDir {
         return $fixture.Connection
     }
     function Start-Scrcpy {
-        param($Arguments, [switch]$Recording, [switch]$PassThru)
+        param([Alias('Options')]$Arguments, [switch]$Recording, [switch]$PassThru)
         if ($fixture.Connection -and -not $Recording) {
             Check $script:mainFlow.RefreshPending 'Wireless connection did not request a refresh before launch'
         }
@@ -460,9 +460,9 @@ foreach ($case in $results) {
         Set-Variable -Name $name -Value @{ Enabled=$false; Text='' }
     }
     function Get-FriendlyName { return 'Same model' }
-    function Get-ActiveSerials { $fixture.LocalProcesses }
+    function Get-SessionView { @{ Serials=@($fixture.LocalProcesses); Mirroring=@($fixture.LocalProcesses); Background=@() } }
     function Test-AutoConnectExcluded { return $false }
-    function Start-Scrcpy { param($Arguments) [void]$fixture.Casts.Add($Arguments) }
+    function Start-Scrcpy { param([Alias('Options')]$Arguments) [void]$fixture.Casts.Add($Arguments) }
 
     & $refresh
     Check ($lv.Items.Count -eq 1 -and $lv.Items[0].Tag.GroupKey -and $lv.Items[0].SubItems[2].Text -ceq 'USB / Wi-Fi') 'Verified connections were not collapsed under one phone'
@@ -569,7 +569,7 @@ foreach ($case in $results) {
     foreach ($name in @('btnConnect','btnCast','btnStop','btnAll','btnDisc','btnDefault','btnRename','btnForget','btnAuto')) {
         Set-Variable -Name $name -Value @{ Enabled=$false; Text='' }
     }
-    function Get-ActiveSerials { $fixture.LocalProcesses }
+    function Get-SessionView { @{ Serials=@($fixture.LocalProcesses); Mirroring=@($fixture.LocalProcesses); Background=@() } }
     function Test-AutoConnectExcluded { return $false }
     $settings = @{ defaultDevice=$wifi }
     $script:knownDevices = [ordered]@{}
