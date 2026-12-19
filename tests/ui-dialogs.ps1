@@ -252,16 +252,16 @@ try {
         $panels = @($dlg.Controls | Where-Object { $_ -is [Windows.Forms.Panel] -and $_.Width -gt 400 })
         Check ($panels.Count -eq 10) 'Settings did not create all 10 panels'
 
-        $chkAudio = $panels[0].Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -eq '把手机声音也传到电脑' } | Select-Object -First 1
+        Check (@($panels.Controls | Where-Object Text -eq '把手机声音也传到电脑').Count -eq 1) 'Duplicate audio toggle'
         $tabAudio = $panels[$nav.Items.IndexOf('声音')]
-        $chkAudio2 = $tabAudio.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -eq '把手机声音也传到电脑' } | Select-Object -First 1
+        $chkAudio = $tabAudio.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -eq '把手机声音也传到电脑' } | Select-Object -First 1
         $audioCombos = @($tabAudio.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] })
         Check ($audioCombos.Count -eq 2) 'Audio tab combos were missing'
-        Check ($audioCombos[0].Enabled -eq $chkAudio2.Checked -and $audioCombos[1].Enabled -eq $chkAudio2.Checked) 'Audio combos initial enabled state did not match checkbox'
-        $chkAudio2.Checked = $false
-        Check (-not $chkAudio.Checked -and -not $audioCombos[0].Enabled -and -not $audioCombos[1].Enabled) 'Unchecking audio did not disable audio combos or sync common tab'
+        Check ($audioCombos[0].Enabled -eq $chkAudio.Checked -and $audioCombos[1].Enabled -eq $chkAudio.Checked) 'Audio combos initial enabled state did not match checkbox'
+        $chkAudio.Checked = $false
+        Check (-not $audioCombos[0].Enabled -and -not $audioCombos[1].Enabled) 'Unchecking audio did not disable audio combos'
         $chkAudio.Checked = $true
-        Check ($chkAudio2.Checked -and $audioCombos[0].Enabled -and $audioCombos[1].Enabled) 'Re-checking audio in common tab did not re-enable audio combos'
+        Check ($audioCombos[0].Enabled -and $audioCombos[1].Enabled) 'Re-checking audio did not re-enable audio combos'
         foreach ($category in @('窗口','独立窗口')) {
             $borderlessHelp = $panels[$nav.Items.IndexOf($category)].Controls | Where-Object {
                 $_ -is [Windows.Forms.Label] -and $_.Text -match '拖动画面移动|当前环境仅隐藏标题栏'
@@ -438,15 +438,17 @@ try {
             Check ($nav.SelectedItem -eq '性能') 'Performance shortcut failed'
             $perf = $tabs[$nav.SelectedIndex]
             Check $perf.Visible 'Performance panel hidden'
+            $videoFields = @($perf.Controls | Where-Object { $_ -is [Windows.Forms.NumericUpDown] } | Sort-Object Top)
+            Check ($videoFields.Count -eq 3) 'Missing size, fps or bit rate in performance panel'
             foreach ($profile in @(@('高清',1920,60,12), @('流畅',1280,60,4))) {
                 ($perf.Controls | Where-Object Text -eq $profile[0]).PerformClick()
                 $summary = "$($profile[1]) px  ·  $($profile[2]) 帧/秒  ·  $($profile[3]) Mbps  ·  H.264"
-                Check ($perf.Controls.Text -contains $summary) "Wrong preset summary for $($profile[0])"
+                Check ($common.Controls.Text -contains $summary) "Wrong preset summary for $($profile[0])"
             }
             ($perf.Controls | Where-Object Text -eq '均衡').PerformClick()
-            Check ($perf.Controls.Text -contains '1496 px  ·  60 帧/秒  ·  默认码率  ·  H.264') 'Balanced preset did not restore default video settings'
-            $codec = $tabs[$nav.Items.IndexOf('画面')].Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.Items.Contains('H.265') }
-            $encoder = $perf.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] }
+            Check (($videoFields.Value -join ',') -eq '1496,60,0') 'Balanced preset did not restore default video settings'
+            $codec = $perf.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.Items.Contains('H.265') }
+            $encoder = $perf.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.Items.Contains('自动') }
             $codec.SelectedIndex = 1
             ($perf.Controls | Where-Object Text -eq '查询').PerformClick()
             $encoder.DroppedDown = $false
@@ -455,15 +457,19 @@ try {
             ($perf.Controls | Where-Object Text -eq '低功耗').PerformClick()
             Check ($codec.SelectedIndex -eq 0 -and $encoder.SelectedIndex -eq 0 -and $encoder.Items[1] -eq 'c2.fast (硬件)') 'Preset retained incompatible encoder'
             $encoder.SelectedIndex = 1
-            ($perf.Controls | Where-Object Text -eq '性能监控').Checked = $true
+            $nav.SelectedItem = '录制'
+            $rec = $tabs[$nav.SelectedIndex]
+            Check ($rec.Controls.Text -like '960 px*30 帧/秒*3 Mbps*') 'Recording summary did not follow performance'
+            ($rec.Controls | Where-Object Text -eq '调整画质').PerformClick()
+            Check ($nav.SelectedItem -eq '性能') 'Recording shortcut did not open performance'
+            $nav.SelectedItem = '常用'
+            ($common.Controls | Where-Object Text -eq '性能监控').Checked = $true
             $console = $common.Controls | Where-Object Text -eq '显示投屏日志窗口'
             $console.Checked = $true
-            Check ($perf.Controls.Text -like '*监控才能生效*') 'No warning about the log window'
-            $nav.SelectedItem = '常用'
-            $warning = $common.Controls | Where-Object Text -eq '性能监控将暂停'
+            $warning = $common.Controls | Where-Object Text -like '性能监控将暂停*'
             Check $warning.Visible 'Common settings hid a monitor conflict'
             $console.Checked = $false
-            Check (!$warning.Visible) 'Monitor warning did not clear'
+            Check ($warning.Text -notlike '性能监控将暂停*') 'Monitor warning did not clear'
             Check ($common.Controls.Text -contains '投屏画面 · 低功耗') 'Missing selected profile'
             ($common.Controls | Where-Object Text -eq '播放设置').PerformClick()
             Check ($nav.SelectedItem -eq '播放') 'Playback shortcut failed'
@@ -483,7 +489,7 @@ try {
             $renderer.SelectedItem = 'OpenGL'
             $nav.SelectedItem = '常用'
             Check ($common.Controls.Text -contains '电脑播放 · OpenGL' -and $common.Controls.Text -like '*80 毫秒*0 毫秒*') 'Playback summary stale'
-            $size = $common.Controls | Where-Object { $_ -is [Windows.Forms.NumericUpDown] }
+            $size = $videoFields[0]
             $size.Value = 1000
             Check ($common.Controls.Text -contains '投屏画面 · 自定义') 'Manual edit retained a stale preset'
             $size.Value = 960

@@ -3284,7 +3284,9 @@ function Start-Scrcpy {
     if ($Recording -and $prepareTimer -and $Options[2] -ceq '-r') {
         $entry | Add-Member RecordPath $Options[3]
         $entry | Add-Member RecordStatus '正在启动录屏'
-        $entry | Add-Member StartWatch ([Diagnostics.Stopwatch]::StartNew())
+        # 预备进程可能已等候数秒，从用户启动会话开始计时。启动探测结束后继续显示会话时间。
+        $entry | Add-Member RecordClock ([Diagnostics.Stopwatch]::StartNew())
+        $entry | Add-Member StartWatch $entry.RecordClock
         if (!$gate -and ('Native.PreparedCast' -as [type])) {
             $entry | Add-Member FileCheck ([Native.PreparedCast]::WatchFile($Options[3],$p))
         }
@@ -4589,7 +4591,7 @@ function Receive-ScrcpyTextInput {
 }
 
 function Show-Settings {
-    param($owner)
+    param($owner, $InitialPage = '常用')
     $dlg = New-Dialog '设置' 570 428 $owner
     $tt = New-Object System.Windows.Forms.ToolTip
     $tt.AutoPopDelay = 12000
@@ -4634,18 +4636,25 @@ function Show-Settings {
 
     # ===== 常用（把最常用 / 最重要的几项聚合在第一类） =====
     $tabCommon = New-Object System.Windows.Forms.Panel
-    # 顺序按使用度：人人都调的清晰度/声音在前，只无线用户才碰的两项次之，调试用的控制台沉到最后
-    $nudSize = New-Nud $settings.maxSize 0 4096 16 110 13
-    $chkAudio = New-Chk '把手机声音也传到电脑' $settings.audioOn 14 46
-    $chkStay = New-Chk '投屏时保持手机唤醒' $settings.stayAwake 14 74
-    $chkScreenOff = New-Chk '开始投屏时熄灭手机屏幕' $settings.screenOff 14 102
-    $chkReconnect = New-Chk '自动重连已记住的无线设备' $settings.autoConnect 14 130
-    $chkDisconnect = New-Chk '关闭助手时断开无线连接' $settings.disconnectOnClose 14 158
-    $chkShowConsole = New-Chk '显示投屏日志窗口' $settings.showConsole 14 186
-    $capLogConflict = New-Caption '性能监控将暂停' 209 189
-    $capLogConflict.ForeColor = $cRedDark
-    $tt.SetToolTip($nudSize, '按比例缩小投屏画面，最长的一边不超过这个像素数。0=不限制。投屏卡顿时可试 1280。')
-    $tt.SetToolTip($chkAudio, '适用于普通投屏和屏幕录制。需要 Android 11+。Android 11 请先解锁手机再开始。')
+    $chkStay = New-Chk '投屏时保持手机唤醒' $settings.stayAwake 14 12
+    $chkScreenOff = New-Chk '开始投屏时熄灭手机屏幕' $settings.screenOff 14 40
+    $chkReconnect = New-Chk '自动重连已记住的无线设备' $settings.autoConnect 14 68
+    $chkDisconnect = New-Chk '关闭助手时断开无线连接' $settings.disconnectOnClose 14 96
+    $chkShowConsole = New-Chk '显示投屏日志窗口' $settings.showConsole 14 124
+    $chkMonitor = New-Chk '性能监控' $settings.perfMonitor 14 152
+    $capMonitor = New-Caption '' 14 181
+    $syncMonitor = {
+        if ($chkShowConsole.Checked -and $chkMonitor.Checked) {
+            $capMonitor.Text = '性能监控将暂停。关闭「显示投屏日志窗口」后即可使用。'
+            $capMonitor.ForeColor = $cRedDark
+        } else {
+            $capMonitor.Text = '监控投屏和独立窗口的帧率、解码方式。录屏单独显示计时。'
+            $capMonitor.ForeColor = $cMuted
+        }
+    }
+    $chkMonitor.Add_CheckedChanged($syncMonitor)
+    $chkShowConsole.Add_CheckedChanged($syncMonitor)
+    & $syncMonitor
     $tt.SetToolTip($chkStay, '投屏时防止手机因长时间没操作而休眠。手机仍可手动锁屏。')
     $tt.SetToolTip($chkScreenOff, '开始投屏时熄灭手机屏幕，电脑画面继续显示。按手机电源键或在投屏窗口按左 Alt+Shift+O 点亮。')
     $tt.SetToolTip($chkReconnect, '打开助手时尝试连接已记住的无线设备；使用中若无设备在线，会尝试重连上次的无线设备（跳过标记「不自动连」的设备）。只恢复连接，连上后再点「开始投屏」。')
@@ -4664,24 +4673,20 @@ function Show-Settings {
     $lblPlayback = New-Lbl '' 14 289
     $capPlayback = New-Caption '' 14 313
     $tabCommon.Controls.AddRange(@(
-        (New-Lbl '清晰度：' 14 16), $nudSize, (New-Caption '最长边像素，0=不限制' 210 19),
-        $chkAudio, $chkStay, $chkScreenOff, $chkReconnect, $chkDisconnect, $chkShowConsole,
-        $capLogConflict, $commonLine, $lblProfile, $capProfile, $btnPerf, $lblPlayback, $capPlayback, $btnPlayback))
+        $chkStay, $chkScreenOff, $chkReconnect, $chkDisconnect, $chkShowConsole, $chkMonitor, $capMonitor,
+        $commonLine, $lblProfile, $capProfile, $btnPerf, $lblPlayback, $capPlayback, $btnPlayback))
 
     # ===== 画面 =====
     $tabVideo = New-Object System.Windows.Forms.Panel
-    $nudFps  = New-Nud $settings.maxFps  0 240 5  110 16
-    $nudBit  = New-Nud $settings.bitRate 0 50  1  110 52
-    $cbVCodec = New-Combo @('默认（H.264，兼容最好）', 'H.265', 'AV1', 'VP8', 'VP9') @('', 'h265', 'av1', 'vp8', 'vp9') $settings.videoCodec 110 88 230
-    $txtCrop = New-Txt 110 124 230
+    $txtCrop = New-Txt 110 96 230
     $txtCrop.Text = $settings.crop
-    $chkIgnoreEnc = New-Chk '忽略画面尺寸限制（高级）' $settings.ignoreEncoderConstraints 14 184
+    $chkIgnoreEnc = New-Chk '忽略画面尺寸限制（高级）' $settings.ignoreEncoderConstraints 14 164
     $tt.SetToolTip($chkIgnoreEnc, '画面比设定的尺寸小很多时可以试试。若开启后投屏打不开，关掉再试。')
-    $cbHwDec = New-Combo @('自动（推荐）', '软件解码') @('', 'disabled') $settings.hwDec 110 217 230
+    $cbHwDec = New-Combo @('自动（推荐）', '软件解码') @('', 'disabled') $settings.hwDec 110 234 230
     $tt.SetToolTip($cbHwDec, '平时选「自动」即可。遇到花屏、偏色或黑屏时，可换「软件解码」再试。')
     $cbDisplayId = New-Object System.Windows.Forms.ComboBox
     $cbDisplayId.DropDownStyle = 'DropDown'
-    $cbDisplayId.Location = New-Object System.Drawing.Point(110, 276)
+    $cbDisplayId.Location = New-Object System.Drawing.Point(110, 16)
     $cbDisplayId.Size = New-Object System.Drawing.Size(214, 26)
     [void]$cbDisplayId.Items.Add('默认（主屏幕）')
     $cbDisplayId.Text = if ($null -ne $settings.displayId -and "$($settings.displayId)" -ne '') { [string]$settings.displayId } else { '默认（主屏幕）' }
@@ -4696,8 +4701,8 @@ function Show-Settings {
         }
         $cbDisplayId.DropDownWidth = [Math]::Min($maxW, $limit)
     })
-    $btnQueryDisplays = New-SecondaryBtn '查询' 330 275 68 26
-    $capDisplayId = New-Caption '不选=主屏幕；点「查询」可查看外接屏或虚拟屏' 110 307
+    $btnQueryDisplays = New-SecondaryBtn '查询' 330 15 68 26
+    $capDisplayId = New-Caption '不选=主屏幕。点「查询」可查看外接屏或虚拟屏。' 110 47
     $capDisplayId.MaximumSize = New-Object System.Drawing.Size(294, 0)
     $tt.SetToolTip($cbDisplayId, '指定普通投屏和录屏使用的设备屏幕编号（--display-id）。选「默认（主屏幕）」或留空时投主屏幕；也可直接填编号如 2。')
     $tt.SetToolTip($btnQueryDisplays, '向已连接的手机查询当前所有屏幕（含分辨率、DPI、类型与名称）。需要已连接手机。')
@@ -4750,47 +4755,33 @@ function Show-Settings {
             if ($cbDisplayId.IsHandleCreated) { $cbDisplayId.DroppedDown = $true }
         } finally { $displayQueryState.Busy = $false }
     })
-    $tt.SetToolTip($nudFps, '每秒最多更新多少次画面。0=不限制。正看静止画面时，实际更新次数会更少。')
-    $tt.SetToolTip($nudBit, '数字越高，画面通常越清楚，也更占网速。0=用默认（8 Mbps）。无线投屏卡顿时可试 4 Mbps。')
-    $tt.SetToolTip($cbVCodec, '平时用默认的 H.264。改过后如果投屏打不开或变卡，可以先换回默认。')
     $tt.SetToolTip($txtCrop, '按设备的自然方向填写宽:高:左:上（像素）。手机通常以竖屏为准，例如 1080:1080:0:300。不填=投整屏。')
     $tabVideo.Controls.AddRange(@(
-        (New-Lbl '帧率：' 14 19), $nudFps, (New-Caption '帧/秒，0=不限制' 210 21),
-        (New-Lbl '视频码率：' 14 55), $nudBit, (New-Caption 'Mbps，0=默认 8' 210 57),
-        (New-Lbl '视频编码：' 14 91), $cbVCodec,
-        (New-Lbl '裁剪画面：' 14 127), $txtCrop,
-        (New-Caption '宽:高:左:上，不填=投整屏。例 1080:1080:0:300' 110 156),
-        $chkIgnoreEnc,
-        (New-Lbl '解码方式：' 14 220), $cbHwDec,
-        (New-Caption '花屏或偏色时，可换软件解码再试' 110 249),
-        (New-Lbl '投屏屏幕：' 14 279), $cbDisplayId, $btnQueryDisplays, $capDisplayId))
+        (New-Lbl '投屏屏幕：' 14 19), $cbDisplayId, $btnQueryDisplays, $capDisplayId,
+        (New-Lbl '裁剪画面：' 14 99), $txtCrop,
+        (New-Caption '宽:高:左:上，不填=投整屏。例 1080:1080:0:300' 110 128),
+        $chkIgnoreEnc, (New-Caption '仅在手机错误限制画面尺寸时尝试。' 32 190),
+        (New-Lbl '解码方式：' 14 237), $cbHwDec,
+        (New-Caption '花屏或偏色时，可换软件解码再试。' 110 266)))
 
     # ===== 声音 =====
     $tabAudio = New-Object System.Windows.Forms.Panel
     $cbASrc = New-Combo @('手机正在播放的声音', '手机麦克风') @('', 'mic') $settings.audioSource 110 73 230
     $cbACodec = New-Combo @('默认（Opus）', 'AAC（兼容）', 'FLAC（无损）', '原始 PCM') @('', 'aac', 'flac', 'raw') $settings.audioCodec 110 111 230
-    # 主开关在「常用」类里也有一个：两处勾选框同时存在，状态必须互相同步，否则保存时后读的会把先改的抹掉
-    $chkAudio2 = New-Chk '把手机声音也传到电脑' $settings.audioOn 14 18
+    $chkAudio = New-Chk '把手机声音也传到电脑' $settings.audioOn 14 18
     $syncAudioEnabled = {
-        $enabled = $chkAudio2.Checked
+        $enabled = $chkAudio.Checked
         $cbASrc.Enabled = $enabled
         $cbACodec.Enabled = $enabled
     }.GetNewClosure()
-    $chkAudio2.Add_CheckedChanged({
-        if ($chkAudio.Checked -ne $chkAudio2.Checked) { $chkAudio.Checked = $chkAudio2.Checked }
-        & $syncAudioEnabled
-    }.GetNewClosure())
-    $chkAudio.Add_CheckedChanged({
-        if ($chkAudio2.Checked -ne $chkAudio.Checked) { $chkAudio2.Checked = $chkAudio.Checked }
-        & $syncAudioEnabled
-    }.GetNewClosure())
+    $chkAudio.Add_CheckedChanged($syncAudioEnabled)
     & $syncAudioEnabled
     $lblAudioTip = New-Caption '需 Android 11+。Android 11 请先解锁手机再开始。' 14 46
     $tt.SetToolTip($cbASrc, '想听手机里正在播放的内容，选第一项，声音会改从电脑播放。想收周围的声音，选「手机麦克风」。')
     $tt.SetToolTip($cbACodec, '默认使用 Opus。若录屏文件在播放器里没有声音，可选 AAC 后重新录制。选原始 PCM 时录屏使用 mkv。')
     $tabAudio.Controls.AddRange(@(
         $lblAudioTip,
-        $chkAudio2,
+        $chkAudio,
         (New-Lbl '声音来源：' 14 76), $cbASrc,
         (New-Lbl '音频编码：' 14 114), $cbACodec))
 
@@ -4925,7 +4916,9 @@ function Show-Settings {
     }.GetNewClosure())
     $capRecDir = New-Caption '填好后点「录制屏幕」直接保存到这里；不填=每次弹窗选择。' 110 202
     $capRecDir.MaximumSize = New-Object System.Drawing.Size(294, 0)
-    $capRecVideo = New-Caption '录制沿用普通投屏的画面设置（清晰度、帧率、视频码率、编码）。' 14 248
+    $capRecVideo = New-Caption '' 14 278
+    $btnRecVideo = New-SecondaryBtn '调整画质' 298 238 100 30
+    $btnRecVideo.Add_Click({ $nav.SelectedItem = '性能' })
     $capRecVideo.MaximumSize = New-Object System.Drawing.Size(384, 0)
     $tt.SetToolTip($nudTime, '到达指定秒数自动停止录制。0=不限时。后台录制可在主界面点「停止录制」或上方「■ 停止」结束。')
     $tt.SetToolTip($cbRecFmt, 'mp4 通用好打开；mkv 更稳——录制中途若被强退，mp4 可能整段丢失，mkv 一般能保住已录部分。')
@@ -4936,7 +4929,8 @@ function Show-Settings {
         (New-Caption 'mp4 好打开；担心中途被强退丢整段，选 mkv 更稳' 110 46),
         (New-Lbl '录制时长：' 14 80), $nudTime, (New-Caption '秒，0=不限时长' 210 82),
         $chkRecBg, $capRecBg,
-        (New-Lbl '保存目录：' 14 176), $txtRecDir, $btnRecDirBrowse, $capRecDir, $capRecVideo))
+        (New-Lbl '保存目录：' 14 176), $txtRecDir, $btnRecDirBrowse, $capRecDir,
+        (New-Lbl '录制画质与普通投屏共用' 14 243), $btnRecVideo, $capRecVideo))
 
     # ===== 通用 =====
     $tabGen = New-Object System.Windows.Forms.Panel
@@ -4983,16 +4977,24 @@ function Show-Settings {
 
     $tabPerf = New-Object System.Windows.Forms.Panel
     $presetButtons = @()
-    $capPreset = New-Caption '' 14 82
+    $nudSize = New-Nud $settings.maxSize 0 4096 16 110 85
+    $nudFps  = New-Nud $settings.maxFps 0 240 5 110 121
+    $nudBit  = New-Nud $settings.bitRate 0 50 1 110 157
+    $cbVCodec = New-Combo @('默认（H.264，兼容最好）', 'H.265', 'AV1', 'VP8', 'VP9') @('', 'h265', 'av1', 'vp8', 'vp9') $settings.videoCodec 110 193 288
+    $tt.SetToolTip($nudSize, '按比例缩小投屏画面，最长的一边不超过这个像素数。0=不限制。投屏卡顿时可试 1280。')
+    $tt.SetToolTip($nudFps, '每秒最多更新多少次画面。0=不限制。静止画面的实际更新次数会更少。')
+    $tt.SetToolTip($nudBit, '数字越高，画面通常越清楚，也更占网速。0=用默认（8 Mbps）。无线投屏卡顿时可试 4 Mbps。')
+    $tt.SetToolTip($cbVCodec, '平时用默认的 H.264。改过后如果投屏打不开或变卡，可以先换回默认。')
+    $capPreset = New-Lbl '' 14 10
     $syncPreset = {
         $size = if ($nudSize.Value) { "$($nudSize.Value) px" } else { '原画' }
         $fps = if ($nudFps.Value) { "$($nudFps.Value) 帧/秒" } else { '帧率不限' }
         $rate = if ($nudBit.Value) { "$($nudBit.Value) Mbps" } else { '默认码率' }
         $format = if ($cbVCodec.SelectedIndex) { $cbVCodec.Text } else { 'H.264' }
-        $capPreset.Text = "$size  ·  $fps  ·  $rate  ·  $format"
-        $capProfile.Text = $capPreset.Text
+        $capRecVideo.Text = $capProfile.Text = "$size  ·  $fps  ·  $rate  ·  $format"
         $currentPreset = Get-PerformancePresetName $nudSize.Value $nudFps.Value $nudBit.Value $cbVCodec.Vals[$cbVCodec.SelectedIndex]
         $lblProfile.Text = "投屏画面 · $currentPreset"
+        $capPreset.Text = "性能预设 · $currentPreset"
         foreach ($button in $presetButtons) {
             $selected = $button.Tag.Name -eq $currentPreset
             $button.BackColor = if ($selected) { $cRedBg } else { $cWhite }
@@ -5018,25 +5020,10 @@ function Show-Settings {
         $tabPerf.Controls.Add($btnPreset)
         $x += 98
     }
-    $chkMonitor = New-Chk '性能监控' $settings.perfMonitor 14 143
-    $capMonitor = New-Caption '' 14 188
-    $syncMonitor = {
-        $capLogConflict.Visible = $chkShowConsole.Checked -and $chkMonitor.Checked
-        if ($chkShowConsole.Checked -and $chkMonitor.Checked) {
-            $capMonitor.Text = '请先在「常用」关闭「显示投屏日志窗口」，监控才能生效。'
-            $capMonitor.ForeColor = $cRedDark
-        } else {
-            $capMonitor.Text = '录屏、摄像头或显示投屏日志窗口时不监控。'
-            $capMonitor.ForeColor = $cMuted
-        }
-    }
-    $chkMonitor.Add_CheckedChanged($syncMonitor)
-    $chkShowConsole.Add_CheckedChanged($syncMonitor)
-    & $syncMonitor
-    $cbEncoder = New-Combo @('自动') @('') '' 14 245 306
+    $cbEncoder = New-Combo @('自动') @('') '' 110 229 212
     $cbEncoder.Add_DropDown({ $cbEncoder.DropDownWidth = $tabPerf.Width })
-    $btnEncoders = New-SecondaryBtn '查询' 328 244 70 28
-    $capEncoder = New-Caption '' 14 280
+    $btnEncoders = New-SecondaryBtn '查询' 328 228 70 28
+    $capEncoder = New-Caption '' 14 267
     $capEncoder.MaximumSize = New-Object System.Drawing.Size(384, 0)
     $encoderList = @{ Serial=$settings.encoderSerial; Text='' }
     $syncEncoders = {
@@ -5046,7 +5033,7 @@ function Show-Settings {
         if (-not $codec) { $codec = 'h264' }
         $cbEncoder.Items.Clear()
         [void]$cbEncoder.Items.Add('自动')
-        $capEncoder.Text = "点「查询」读取手机的 $format 编码器。在「画面」切换视频编码。"
+        $capEncoder.Text = "点「查询」读取手机支持的 $format 编码器，一般选「自动」。"
         if ($encoderList.Text) {
             foreach ($name in @(Get-VideoEncoders $encoderList.Text $codec -WithType)) {
                 [void]$cbEncoder.Items.Add(($name.Replace('(hw)', '(硬件)').Replace('(sw)', '(软件)').Replace('(hybrid)', '(混合)')))
@@ -5063,7 +5050,7 @@ function Show-Settings {
                 }
             }
         } elseif ($encoderList.Text) {
-            $capEncoder.Text = "未找到 $format 编码器。请在「画面」切换视频编码，或重新查询。"
+            $capEncoder.Text = "未找到 $format 编码器。请切换视频编码，或重新查询。"
         }
     }
     & $syncEncoders
@@ -5089,11 +5076,13 @@ function Show-Settings {
         if ($cbEncoder.Items.Count -gt 1 -and $cbEncoder.IsHandleCreated) { $cbEncoder.DroppedDown = $true }
     })
     $tabPerf.Controls.AddRange(@(
-        (New-Lbl '性能预设' 14 10), $capPreset,
-        (New-Caption '选用预设后，可在「常用」和「画面」微调。保存后下次启动生效。' 14 106),
-        $chkMonitor, (New-Caption '查看帧率和解码方式，悬停在会话栏可看纹理尺寸和渲染后端。' 14 169),
-        $capMonitor,
-        (New-Lbl '手机视频编码器' 14 213), $cbEncoder, $btnEncoders, $capEncoder))
+        $capPreset,
+        (New-Lbl '清晰度：' 14 88), $nudSize, (New-Caption '最长边像素，0=不限制' 210 90),
+        (New-Lbl '帧率：' 14 124), $nudFps, (New-Caption '帧/秒，0=不限制' 210 126),
+        (New-Lbl '视频码率：' 14 160), $nudBit, (New-Caption 'Mbps，0=用默认（8 Mbps）' 210 162),
+        (New-Lbl '视频编码：' 14 196), $cbVCodec,
+        (New-Lbl '手机编码器：' 14 232), $cbEncoder, $btnEncoders, $capEncoder,
+        (New-Caption '选预设后可直接微调。保存后，下次普通投屏和录屏生效。' 14 316)))
 
     $tabPlayback = New-Object System.Windows.Forms.Panel
     $nudVideoBuffer = New-Nud $settings.videoBuffer 0 2000 10 110 48
@@ -5144,7 +5133,7 @@ function Show-Settings {
         $nav.Invalidate()   # 强制整条导轨重绘，否则上一个选中项的朱砂高亮可能不刷新、看起来两个都选中
     })
     $dlg.Controls.Add($nav); $dlg.Controls.Add($navDivider)
-    $nav.SelectedIndex = 0
+    $nav.SelectedItem = $InitialPage
 
     $btnSave = New-PrimaryBtn '保存' 354 380 96 34 10
     $btnCancel = New-SecondaryBtn '取消' 458 380 96 34
@@ -9331,7 +9320,7 @@ try {
     $tt.SetToolTip($btnRecord, '把手机屏幕录制成视频文件（可边投边录或后台静默录）。录制沿用普通投屏的画面设置（清晰度、帧率、视频码率、编码）。带预览的录制支持「显示触摸点」、默认或模拟实体键鼠模式，以及手柄。')
     $tt.SetToolTip($btnNd, '在电脑上单开一块屏运行某个 App，不影响手机（需 Android 11+）。')
     $tt.SetToolTip($btnShortcuts, 'scrcpy 常用快捷键速查（全屏、息屏、旋转、复制粘贴、拖文件装 APK 等）。')
-    $tt.SetToolTip($btnSettings, '在「性能」中选择预设、查询编码器和开启监控，在「播放」中调整缓冲与渲染后端。')
+    $tt.SetToolTip($btnSettings, '在「常用」开启性能监控，在「性能」选择预设或自定义画质，在「播放」调整缓冲与渲染后端。')
     $tt.SetToolTip($btnFiles, '浏览手机上的文件：上传、下载、新建文件夹、重命名、删除（直接走 ADB，不用装 App）。')
     $tt.SetToolTip($btnDevices, '管理多台设备：切换、断开、设默认、忘记，或输入 IP 直连。')
     $tt.SetToolTip($btnCapAudio, '开关「把手机声音也传到电脑」（需要 Android 11+）。点一下自动保存，新投屏生效。')
@@ -9339,7 +9328,7 @@ try {
     $tt.SetToolTip($btnCapOnTop, '开关「投屏窗口总在最前」。点一下自动保存，新投屏生效。')
     $borderlessHelp = Get-BorderlessWindowHelp
     $tt.SetToolTip($btnCapBorderless, "开关普通投屏与带预览录制的「无边框窗口」。$($borderlessHelp.Tip)点一下自动保存，新投屏生效。")
-    $tt.SetToolTip($btnCapRes, '同时调整清晰度、帧率和码率，视频编码切回 H.264。自动保存，下次投屏或录屏生效。只调清晰度请到「设置 > 常用」。')
+    $tt.SetToolTip($btnCapRes, '选择预设会自动保存，下次投屏或录屏生效。点「自定义画质…」可单独调节清晰度、帧率、码率和编码。')
 
     # ---------------- 状态与交互同步 ----------------
     $syncCapsules = {
@@ -9398,7 +9387,9 @@ try {
         $sessions = Get-SessionView
         $activeProcs = $sessions.Active
         $recCount = $sessions.Recordings.Count
-        $recStatus = if ($recCount -eq 1) { $sessions.Recordings[0].RecordStatus }
+        $recStatus = if ($recCount -eq 1) {
+            if ($sessions.Recordings[0].StopInProgress) { '正在停止录制' } else { $sessions.Recordings[0].RecordStatus }
+        }
         $hasBgRec = $sessions.Background.Count -gt 0
         $ring = $script:phoneRing
         $ringActive = ($null -ne $ring -and -not $ring.Finished)
@@ -9416,19 +9407,35 @@ try {
                 $details = @(foreach ($item in $activeProcs) {
                     $device = if ($item.Serial) { Get-FriendlyName $item.Serial -CachedOnly } else { '设备' }
                     if ($activeProcs.Count -eq 1) { $firstName = $device }
+                    $kind = if ($item.RecBg) { '后台录屏' } elseif ($item.Rec) { '录屏预览' } elseif ($item.MirrorWindow) { '投屏' } else { '摄像头' }
+                    $time = if ($item.RecordClock) {
+                        $elapsed = $item.RecordClock.Elapsed
+                        '{0:00}:{1:00}:{2:00}' -f [Math]::Floor($elapsed.TotalHours), $elapsed.Minutes, $elapsed.Seconds
+                    }
+                    $state = if ($item.Rec) {
+                        if ($item.StopInProgress) { '正在停止录制' }
+                        elseif ($item.RecordStatus) { $item.RecordStatus }
+                        else { '录屏中' }
+                    }
                     if ($brief.Count -lt 2) {
-                        $rate = if ($item.Metrics) { " $($item.Metrics.FrameRate)" }
+                        $rate = if ($item.Rec) { " $kind $time" } elseif ($item.Metrics) { " $($item.Metrics.FrameRate)" }
                         $brief += "$device$rate"
                     }
                     $identity = if ($device -ne $item.Serial -and $item.Serial) { "$device（$($item.Serial)）" } else { $device }
-                    $kind = if ($item.RecBg) { '后台录屏' } elseif ($item.Rec) { '录屏' } elseif ($item.MirrorWindow) { '投屏' } else { '摄像头' }
-                    $instance = if ($activeProcs.Count -gt 1) { " · $kind · 进程 $($item.Proc.Id)" }
-                    $metricsText = if ($item.Metrics) { " · $($item.Metrics.Details)" }
+                    $instance = if ($activeProcs.Count -gt 1) { " · $kind · 进程 $($item.Proc.Id)" } elseif ($item.Rec) { " · $kind" }
+                    $metricsText = if ($item.Rec) {
+                        $clock = if ($time) { " · 会话用时 $time" }
+                        $recordLabel = if ($item.StopInProgress -or ($item.RecordStatus -and $item.RecordStatus -ne '录屏文件已有写入')) {
+                            "$state · $device"
+                        } else { "$kind · $device$clock" }
+                        $pathLine = if ($item.RecordPath) { "`r`n保存到 $($item.RecordPath)" }
+                        " · $state$clock$pathLine"
+                    } elseif ($item.Metrics) { " · $($item.Metrics.Details)" }
                     "$identity$instance$metricsText"
                 })
                 if ($activeProcs.Count -eq 1) {
                     if ($recCount -gt 0) {
-                        $sessText = $(if ($recStatus) { "$recStatus · $firstName" } elseif ($hasBgRec) { "后台录屏中 · $firstName" } else { "录屏中 · $firstName" })
+                        $sessText = $recordLabel
                     } elseif ($camCount -gt 0) {
                         $sessText = "摄像头运行中 · $firstName"
                     } else {
@@ -9440,7 +9447,7 @@ try {
                         } else { "投屏中 · $firstName" }
                     }
                 } else {
-                    $recHint = if ($recCount -gt 0) { '（含录屏）' }
+                    $recHint = if ($recCount -gt 0) { "（录屏 $recCount）" }
                     $sessText = "$($activeProcs.Count) 个会话$recHint · $($brief -join ' / ')"
                     if ($activeProcs.Count -gt 2) { $sessText += ' …' }
                 }
@@ -9476,11 +9483,13 @@ try {
             $script:recCardState.Bg = $hasBgRec
             if ($recActive) {
                 $btnRecord.CardData.Title = '停止录制'
-                $btnRecord.CardData.Sub = if ($recStatus) { $recStatus } elseif ($hasBgRec) { '后台录屏中 · 仅停录屏' } else { '正在录屏 · 仅停录屏' }
+                $btnRecord.CardData.Sub = if ($recCount -gt 1) { "仅停止 $recCount 路录屏" }
+                    elseif ($sessions.Recordings[0].RecordPath) { [IO.Path]::GetFileName($sessions.Recordings[0].RecordPath) }
+                    else { '仅停止录屏，不影响其他投屏' }
                 $btnRecord.CardData.Glyph = 'stop'
                 $btnRecord.CardData.Accent = $true
                 $btnRecord.Text = '停止录制'
-                $tt.SetToolTip($btnRecord, '仅停止当前录制并保存视频，不影响正在运行的投屏窗口。')
+                $tt.SetToolTip($btnRecord, '仅停止录屏，不影响其他投屏。悬停在会话栏可查看写入状态与保存路径。')
             } else {
                 $btnRecord.CardData.Title = '录制屏幕'
                 $btnRecord.CardData.Sub = '边投边录或后台静默录'
@@ -9800,13 +9809,15 @@ try {
         }
     })
     $btnShortcuts.Add_Click({ Invoke-MainFlow ({ Show-Shortcuts $form }) })
-    $btnSettings.Add_Click({
-        Invoke-MainFlow ({ Show-Settings $form })
+    $openSettings = {
+        param($pageName)
+        Invoke-MainFlow ({ Show-Settings $form $pageName })
         if ($syncCapsules) { & $syncCapsules }
         $script:prepareOnce = !$script:prepared -and $settings.quickStart -ne 'off'
         if ($script:prepareOnce) { $prepareTimer.Start() }
         if ($script:deviceFeed.Path -ne $adb) { & $updateStatus }
-    })
+    }
+    $btnSettings.Add_Click({ & $openSettings '常用' })
     $btnFiles.Add_Click({ Invoke-MainFlow -WithDevices -Source $btnFiles ({
         param($devices)
         Show-FileManager $form $devices
@@ -9954,9 +9965,9 @@ try {
             [void]$resMenu.Items.Add($mi)
         }
         [void]$resMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-        $custom = New-Object System.Windows.Forms.ToolStripMenuItem('自定义清晰度与画面…')
+        $custom = New-Object System.Windows.Forms.ToolStripMenuItem('自定义画质…')
         $custom.Checked = $current -eq '自定义'
-        $custom.Add_Click({ $btnSettings.PerformClick() })
+        $custom.Add_Click({ & $openSettings '性能' })
         [void]$resMenu.Items.Add($custom)
         $resMenu.Show($btnCapRes, 0, $btnCapRes.Height)
     })

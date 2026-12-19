@@ -416,6 +416,28 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
             & $syncLiveSession
             Check ($lblSession.Text -like '3 个会话*Phone A 30 FPS*Phone B 30 FPS*') 'Multiple mirrors lost device names or per-device rates'
             Check ($fixture.SessionTip -like '*Phone A*Phone B*usb-b*Phone B*usb-c*') 'Missing details for same-name devices'
+            $btnRecord = [pscustomobject]@{ CardData=@{}; Text='' }
+            $btnRecord | Add-Member ScriptMethod Invalidate {}
+            $rec = @{ Serial=$address; Proc=@{ Id=456; HasExited=$false }; Rec=$true; RecBg=$true
+                RecordPath='C:\clips\demo.mp4'; RecordStatus='正在启动录屏'; RecordClock=@{ Elapsed=[TimeSpan]::FromSeconds(3723) } }
+            $scrcpyProcs.Clear()
+            [void]$scrcpyProcs.Add($rec)
+            & $syncLiveSession
+            Check ($lblSession.Text -eq '正在启动录屏 · Phone A' -and $btnRecord.CardData.Sub -eq 'demo.mp4') 'Recording startup or name missing'
+            $rec.RecordStatus = '录屏文件已有写入'
+            & $syncLiveSession
+            Check ($lblSession.Text -eq '后台录屏 · Phone A · 会话用时 01:02:03') 'Background session lost identity or time'
+            Check ($fixture.SessionTip -like '*录屏文件已有写入*C:\clips\demo.mp4*') 'Recording details did not include file status and path'
+            $rec.RecBg = $false
+            $rec.RecordStatus = ''
+            & $syncLiveSession
+            Check ($lblSession.Text -like '录屏预览 · Phone A*01:02:03') 'Recording preview mislabeled'
+            $rec.StopInProgress = $true
+            & $syncLiveSession
+            Check ($lblSession.Text -eq '正在停止录制 · Phone A') 'Stop status missing'
+            $scrcpyProcs.Clear()
+            & $syncLiveSession
+            Check (!$pnlSession.Visible -and $btnRecord.Text -eq '录制屏幕') 'Recording state left after exit'
         }
         $visibleId = 0
         & $syncLiveSession
