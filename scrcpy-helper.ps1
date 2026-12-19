@@ -1864,6 +1864,7 @@ $apps = [ordered]@{
 $defaults = [ordered]@{
     # 画面
     maxSize = 1496; maxFps = 0; bitRate = 0; videoCodec = ''; crop = ''; hwDec = ''; ignoreEncoderConstraints = $false; displayId = ''
+    perfMonitor = $false; videoEncoder = ''; encoderSerial = ''; encoderCodec = ''
     # 声音
     audioOn = $true; audioSource = ''; audioCodec = ''
     # 控制
@@ -1951,6 +1952,8 @@ function Convert-SettingsValue {
         }
         'vdName' { return ($Value -replace '[\r\n\x00-\x1F]', '').Trim() }
         'quickStart' { if ($Value -cnotin @('off','cast','record')) { return $Default } }
+        'videoEncoder' { if ($Value -notmatch '^[a-z0-9_.:+-]*\z') { return $Default } }
+        'encoderCodec' { if ($Value -cnotin @('','h264','h265','av1','vp8','vp9')) { return $Default } }
         'recFormat' { if ($Value -cnotin @('mp4','mkv')) { return $Default } }
         'ndAudio' { if ($Value -cnotin @('auto','on','off')) { return $Default } }
     }
@@ -2170,12 +2173,29 @@ function Get-DisplayCompatibilityArgs {
     if ($settings.vdName) { $a += "--vd-name=$($settings.vdName)" }
     return @($a)
 }
+function Get-VideoEncoders {
+    param([string]$Text, [string]$Codec, [switch]$WithType)
+    if (!$Codec) { $Codec = 'h264' }
+    $seen = @{}
+    foreach ($line in $Text -split '\r?\n') {
+        if ($line -notmatch '^\s*--video-codec=(\w+)\s+--video-encoder=([a-z0-9_.:+-]+)(?=\s|$)(?:\s+\((hw|sw|hybrid)\))?') { continue }
+        $name = $Matches[2]
+        if ($Matches[1] -ne $Codec -or $seen[$name]) { continue }
+        $seen[$name] = $true
+        if ($WithType -and $Matches[3]) { "$name ($($Matches[3]))" } else { $name }
+    }
+}
 function Get-VideoArgs {
+    param([string]$Serial)
     $a = @()
     if ([int]$settings.maxSize -gt 0) { $a += @('-m', "$($settings.maxSize)") }
     if ([int]$settings.maxFps  -gt 0) { $a += "--max-fps=$($settings.maxFps)" }
     if ([int]$settings.bitRate -gt 0) { $a += "--video-bit-rate=$($settings.bitRate)M" }
     if ($settings.videoCodec)         { $a += "--video-codec=$($settings.videoCodec)" }
+    $codec = if ($settings.videoCodec) { $settings.videoCodec } else { 'h264' }
+    if ($Serial -and $Serial -ceq $settings.encoderSerial -and $codec -ceq $settings.encoderCodec -and $settings.videoEncoder) {
+        $a += "--video-encoder=$($settings.videoEncoder)"
+    }
     if ($settings.crop)               { $a += "--crop=$($settings.crop)" }
     if ($null -ne $settings.displayId -and "$($settings.displayId)" -ne '') { $a += "--display-id=$($settings.displayId)" }
     $a += @(Get-DisplayCompatibilityArgs)
@@ -2197,7 +2217,7 @@ function Get-RecordingArgs {
     param([string]$Serial, [string]$Path, [bool]$Wireless)
     # 保存框接受大小写混合的后缀，但 scrcpy 自动识别格式时只认小写。
     $format = [IO.Path]::GetExtension($Path).TrimStart('.').ToLowerInvariant()
-    $a = @('-s', $Serial, '-r', $Path, "--record-format=$format") + @(Get-VideoArgs) + @(Get-AudioArgs)
+    $a = @('-s', $Serial, '-r', $Path, "--record-format=$format") + @(Get-VideoArgs $Serial) + @(Get-AudioArgs)
     $a += @(Get-ControlArgs -Wireless:$Wireless -Recording -Serial $Serial)
     if ([int]$settings.recTimeLimit -gt 0) { $a += "--time-limit=$($settings.recTimeLimit)" }
     if ($settings.recBackground) { $a += @('--no-window', '--no-playback') }
@@ -2252,12 +2272,12 @@ function Get-WindowArgs {
     return $a
 }
 function Get-MirrorArgs {
-    param([bool]$Wireless)
+    param([bool]$Wireless, [string]$Serial)
     # 每段都必须 @() 包一层：PowerShell 的 return 会把「只剩一个元素的数组」拆成字符串，
     # 而「字符串 + 数组」是字符串拼接（数组按空格连成一串接在后面），不是数组相加。
     # 于是清晰度/帧率/画质都关掉、视频段只剩一个参数时，会拼出
     # 「--video-codec=av1--gamepad=uhid --turn-screen-off --keep-active」这种粘连的单个参数，scrcpy 报「不支持的编码」。
-    return @(Get-VideoArgs) + @(Get-AudioArgs) + @(Get-ControlArgs -Wireless:$Wireless) + @(Get-WindowArgs)
+    return @(Get-VideoArgs $Serial) + @(Get-AudioArgs) + @(Get-ControlArgs -Wireless:$Wireless) + @(Get-WindowArgs)
 }
 function Get-NewDisplayArgs {
     param($sz = $settings.ndSize, $dpi = $settings.ndDpi, [bool]$fixed = $settings.ndFixed, [bool]$noDecor = $settings.ndNoDecor,
@@ -2587,7 +2607,63 @@ using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 
 namespace Native {
+// 只保留每路最后一次采样。实际纹理反映硬解回退后的结果，不能从启动选项推断。
+public sealed class CastMetrics {
+    readonly object sync = new object();
+    readonly Stopwatch age = new Stopwatch();
+    string fps, texture = "分辨率未知 · 解码未知";
+
+    public void ReadLine(string line) {
+        if (line == null || !line.StartsWith("INFO: ")) return;
+        lock (sync) {
+            var rate = Regex.Match(line, @"^INFO: (\d+) fps(?: |$)");
+            if (rate.Success) {
+                fps = rate.Groups[1].Value;
+                age.Restart();
+            } else if (line == "INFO: FPS counter stopped") {
+                age.Reset();
+            } else {
+                var size = Regex.Match(line, @"^INFO: Texture(?: \((D3D11VA)\))?: (\d+x\d+)$");
+                if (size.Success)
+                    texture = size.Groups[2].Value + (size.Groups[1].Success ? " · D3D11VA 硬解" : " · 软解");
+            }
+        }
+    }
+
+    public string Summary {
+        get {
+            lock (sync) {
+                return (age.IsRunning && age.ElapsedMilliseconds < 4000 ? fps : "--") + " FPS · " + texture;
+            }
+        }
+    }
+
+    public Process Start(string exe, string dir, string args, DataReceivedEventHandler log) {
+        var client = new Process();
+        client.StartInfo = new ProcessStartInfo(exe,args) {
+            WorkingDirectory=dir, UseShellExecute=false, CreateNoWindow=true,
+            RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true
+        };
+        client.OutputDataReceived += (sender,e) => ReadLine(e.Data);
+        if (log != null) {
+            client.OutputDataReceived += log;
+            client.ErrorDataReceived += log;
+        }
+        try {
+            client.Start();
+            client.StandardInput.Close();
+            client.BeginOutputReadLine(); client.BeginErrorReadLine();
+            return client;
+        } catch {
+            try { if (!client.HasExited) client.Kill(); } catch {}
+            client.Dispose();
+            throw;
+        }
+    }
+}
+
 public sealed class PreparedCast {
+    public readonly CastMetrics Metrics = new CastMetrics();
     public Process Client;
     public volatile bool Ready, Failed, CleanupFailed;
     public volatile bool DeviceLog, Texture, RecordingOpen, Frame;
@@ -2667,16 +2743,7 @@ public sealed class PreparedCast {
             port = ((IPEndPoint)spare.LocalEndpoint).Port;
             spare.Stop();
             var args = command+" --port="+port+" --tunnel-port="+((IPEndPoint)listener.LocalEndpoint).Port;
-            Client = new Process();
-            Client.StartInfo = new ProcessStartInfo(exe,args) {
-                WorkingDirectory=dir, UseShellExecute=false, CreateNoWindow=true,
-                RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true
-            };
-            Client.OutputDataReceived += Log;
-            Client.ErrorDataReceived += Log;
-            Client.Start();
-            Client.StandardInput.Close();
-            Client.BeginOutputReadLine(); Client.BeginErrorReadLine();
+            Client = Metrics.Start(exe, dir, args, Log);
             worker = Task.Run((Action)Run);
         } catch {
             listener.Stop();
@@ -2997,6 +3064,7 @@ function Start-Scrcpy {
     }
     $hasWindow = $true
     $playsAudio = $true
+    $playsVideo = $true
     $isCamera = $false
     $keyboardDisabled = $false
     $canPaste = $true
@@ -3006,6 +3074,7 @@ function Start-Scrcpy {
     $turnsScreenOff = $false
     for ($i = 0; $i -lt $clean.Count; $i++) {
         $arg = $clean[$i]
+        if ($arg -cin @('-N','--no-playback','--no-video-playback','--no-video','--otg')) { $playsVideo = $false }
         # 标题、录制路径等参数值由下面的分支跳过，即使它们恰好与开关同名。
         if ($arg -cin @('-n','-N','--no-control','--no-window','--no-playback','--no-video-playback','--no-video','--no-clipboard-autosync','--legacy-paste','--otg')) {
             $canPaste = $false
@@ -3078,6 +3147,10 @@ function Start-Scrcpy {
             }
         }
     }
+    # 录屏需要独立控制台接收停止信号，摄像头有自己的日志管道。
+    $monitor = $settings.perfMonitor -and $hasWindow -and $playsVideo -and !$Recording -and
+        !$isCamera -and !$StderrFile -and !$settings.showConsole -and ('Native.CastMetrics' -as [type])
+    if ($monitor -and $clean -cnotcontains '--print-fps') { $clean += '--print-fps' }
     # Start-Process 数组传参不会给「含空格的参数」加引号——会把录屏路径 C:\My Videos\x.mp4 拆成多段、
     # 让 scrcpy 收到的 -r 路径残缺、录屏失败。这里自己给含空格/引号的参数补引号，整体作为命令行串传。
     $cmd = (@($clean | ForEach-Object { if ($_ -eq '' -or $_ -match '[\s"]') { Fm-WinArg $_ } else { $_ } }) -join ' ')
@@ -3118,7 +3191,13 @@ function Start-Scrcpy {
             $launch.RedirectStandardInput = Get-NulStdin
             if ($StdoutFile) { $launch.RedirectStandardOutput = $StdoutFile }
         }
-        $p = if ($gate) { $gate.Client } else { Start-Process @launch }
+        $p = if ($gate) {
+            $metrics = $gate.Metrics
+            $gate.Client
+        } elseif ($monitor) {
+            $metrics = [Native.CastMetrics]::new()
+            $metrics.Start($exe,$PSScriptRoot,$cmd,$null)
+        } else { Start-Process @launch }
         if ($p -and $StderrFile -and $StdoutFile) {
             # Windows PowerShell 5.1 的重定向启动可能不保留进程句柄，进程退出后看门狗就读不到退出码。
             try { $null = $p.Handle } catch {}
@@ -3140,6 +3219,7 @@ function Start-Scrcpy {
     if (-not $p) { return }
     $entry=[pscustomobject]@{ Proc=$p; Rec=[bool]$Recording; RecBg=[bool]($Recording -and -not $hasWindow); Serial=$serial; Audio=[bool]$playsAudio; TurnsScreenOff=$turnsScreenOff; Starting=$true; StopInProgress=$false; StopSignalSent=$false; Forced=$false; ExitReported=$false }
     if ($gate) { $entry | Add-Member Gate $gate }
+    if ($monitor) { $entry | Add-Member Metrics $metrics }
     if ($Recording -and $prepareTimer -and $Options[2] -ceq '-r') {
         $entry | Add-Member RecordPath $Options[3]
         $entry | Add-Member RecordStatus '正在启动录屏'
@@ -4822,13 +4902,105 @@ function Show-Settings {
         (New-Lbl '其它命令行参数（可选，一般不用填；多个用空格隔开）：' 14 52), $txtExtra, $lblExHint,
         $lblPathHdr, $lblAdbCap, $txtAdbPath, $btnAdbBrowse, $lblScrcpyCap, $txtScrcpyPath, $btnScrcpyBrowse))
 
-    # 把 8 个面板叠放到右侧内容区，只显示选中的那个；导轨切换驱动显示
-    $panels = @($tabCommon, $tabVideo, $tabAudio, $tabCtrl, $tabWin, $tabNd, $tabRec, $tabGen)
+    $tabPerf = New-Object System.Windows.Forms.Panel
+    $capPreset = New-Caption '' 14 82
+    $syncPreset = {
+        $size = if ($nudSize.Value) { "$($nudSize.Value) px" } else { '原画' }
+        $fps = if ($nudFps.Value) { "$($nudFps.Value) 帧/秒" } else { '帧率不限' }
+        $rate = if ($nudBit.Value) { "$($nudBit.Value) Mbps" } else { '默认码率' }
+        $format = if ($cbVCodec.SelectedIndex) { $cbVCodec.Text } else { 'H.264' }
+        $capPreset.Text = "$size  ·  $fps  ·  $rate  ·  $format"
+    }
+    foreach ($nud in @($nudSize, $nudFps, $nudBit)) { $nud.Add_ValueChanged($syncPreset) }
+    $x = 14
+    foreach ($preset in @(
+        @{ Name='低延迟'; Size=1280; Fps=60; Rate=6 },
+        @{ Name='高清'; Size=1920; Fps=60; Rate=12 },
+        @{ Name='流畅'; Size=1280; Fps=60; Rate=4 },
+        @{ Name='低功耗'; Size=960; Fps=30; Rate=3 }
+    )) {
+        $btnPreset = New-SecondaryBtn $preset.Name $x 40 90 32
+        $btnPreset.Tag = $preset
+        $tt.SetToolTip($btnPreset, "$($preset.Size) px · $($preset.Fps) 帧/秒 · $($preset.Rate) Mbps · H.264")
+        $btnPreset.Add_Click({
+            $p = $this.Tag
+            $nudSize.Value = $p.Size
+            $nudFps.Value = $p.Fps
+            $nudBit.Value = $p.Rate
+            $cbVCodec.SelectedIndex = 0
+        })
+        $tabPerf.Controls.Add($btnPreset)
+        $x += 98
+    }
+    $chkMonitor = New-Chk '性能监控' $settings.perfMonitor 14 143
+    $cbEncoder = New-Combo @('自动') @('') '' 14 245 306
+    $cbEncoder.Add_DropDown({ $cbEncoder.DropDownWidth = $tabPerf.Width })
+    $btnEncoders = New-SecondaryBtn '查询' 328 244 70 28
+    $capEncoder = New-Caption '' 14 280
+    $capEncoder.MaximumSize = New-Object System.Drawing.Size(384, 0)
+    $encoderList = @{ Serial=$settings.encoderSerial; Text='' }
+    $syncEncoders = {
+        $format = if ($cbVCodec.SelectedIndex) { $cbVCodec.Text } else { 'H.264' }
+        & $syncPreset
+        $codec = $cbVCodec.Vals[$cbVCodec.SelectedIndex]
+        if (-not $codec) { $codec = 'h264' }
+        $cbEncoder.Items.Clear()
+        [void]$cbEncoder.Items.Add('自动')
+        $capEncoder.Text = "点「查询」读取手机的 $format 编码器。在「画面」切换视频编码。"
+        if ($encoderList.Text) {
+            foreach ($name in @(Get-VideoEncoders $encoderList.Text $codec -WithType)) {
+                [void]$cbEncoder.Items.Add(($name.Replace('(hw)', '(硬件)').Replace('(sw)', '(软件)').Replace('(hybrid)', '(混合)')))
+            }
+        } elseif ($settings.videoEncoder -and $settings.encoderCodec -eq $codec) {
+            [void]$cbEncoder.Items.Add($settings.videoEncoder)
+        }
+        $cbEncoder.SelectedIndex = 0
+        if ($cbEncoder.Items.Count -gt 1) {
+            $capEncoder.Text = "仅用于 $($encoderList.Serial) 的 $format 投屏和录屏。其他设备自动选择。"
+            if ($encoderList.Serial -ceq $settings.encoderSerial -and $settings.encoderCodec -eq $codec) {
+                foreach ($item in $cbEncoder.Items) {
+                    if ($item.Split(' ')[0] -ceq $settings.videoEncoder) { $cbEncoder.SelectedItem = $item; break }
+                }
+            }
+        } elseif ($encoderList.Text) {
+            $capEncoder.Text = "未找到 $format 编码器。请在「画面」切换视频编码，或重新查询。"
+        }
+    }
+    & $syncEncoders
+    $cbVCodec.Add_SelectedIndexChanged($syncEncoders)
+    $btnEncoders.Add_Click({
+        $scan = Wait-DeviceScan $dlg
+        if ($scan.Cancelled) { return }
+        if (-not $scan.Success -or -not $scan.Devices.Count) {
+            [void](Show-ResultDialog $dlg '查询编码器' '未找到在线手机' '请连接手机并允许 USB 调试后重试。' $scan.Error @('ok'))
+            return
+        }
+        $target = Resolve-Target $dlg -Devices $scan.Devices
+        if (-not $target.Ok) { return }
+        $result = Invoke-UiCommand $dlg $exe @('-s', $target.Serial, '--list-encoders') -StatusText '正在读取手机编码器…'
+        if ($result.Cancelled) { return }
+        if (-not (Test-CommandSuccess $result)) {
+            [void](Show-ResultDialog $dlg '查询编码器' '无法读取手机编码器' '请检查手机连接后重试。' (Get-CommandDetail $result) @('ok'))
+            return
+        }
+        $encoderList.Serial = $target.Serial
+        $encoderList.Text = $result.Stdout + "`n" + $result.Stderr
+        & $syncEncoders
+        if ($cbEncoder.Items.Count -gt 1 -and $cbEncoder.IsHandleCreated) { $cbEncoder.DroppedDown = $true }
+    })
+    $tabPerf.Controls.AddRange(@(
+        (New-Lbl '性能预设' 14 10), $capPreset,
+        (New-Caption '选用预设后，可在「常用」和「画面」微调。保存后下次启动生效。' 14 106),
+        $chkMonitor, (New-Caption '查看投屏和独立窗口的帧率、分辨率与解码方式。' 14 169),
+        (New-Caption '录屏、摄像头或显示投屏日志窗口时不监控。' 14 188),
+        (New-Lbl '手机视频编码器' 14 213), $cbEncoder, $btnEncoders, $capEncoder))
+
+    $panels = @($tabCommon, $tabVideo, $tabAudio, $tabCtrl, $tabWin, $tabNd, $tabRec, $tabGen, $tabPerf)
     foreach ($p in $panels) {
         $p.Location = New-Object System.Drawing.Point(142, 14); $p.Size = New-Object System.Drawing.Size(412, 352)
         $p.BackColor = $cPaper; $p.Visible = $false; $dlg.Controls.Add($p)
     }
-    @('常用', '画面', '声音', '控制', '窗口', '独立窗口', '录制', '通用') | ForEach-Object { [void]$nav.Items.Add($_) }
+    @('常用', '画面', '声音', '控制', '窗口', '独立窗口', '录制', '通用', '性能') | ForEach-Object { [void]$nav.Items.Add($_) }
     $nav.Add_SelectedIndexChanged({
         for ($i = 0; $i -lt $panels.Count; $i++) { $panels[$i].Visible = ($i -eq $nav.SelectedIndex) }
         $nav.Invalidate()   # 强制整条导轨重绘，否则上一个选中项的朱砂高亮可能不刷新、看起来两个都选中
@@ -4861,6 +5033,10 @@ function Show-Settings {
         $settings.maxFps     = [int]$nudFps.Value
         $settings.bitRate    = [int]$nudBit.Value
         $settings.videoCodec = $cbVCodec.Vals[$cbVCodec.SelectedIndex]
+        $settings.perfMonitor = $chkMonitor.Checked
+        $settings.videoEncoder = if ($cbEncoder.SelectedIndex -gt 0) { $cbEncoder.SelectedItem.Split(' ')[0] } else { '' }
+        $settings.encoderSerial = if ($settings.videoEncoder) { $encoderList.Serial } else { '' }
+        $settings.encoderCodec = if ($settings.videoEncoder) { if ($settings.videoCodec) { $settings.videoCodec } else { 'h264' } } else { '' }
         $settings.crop       = $cropText
         $settings.hwDec      = $cbHwDec.Vals[$cbHwDec.SelectedIndex]
         $settings.ignoreEncoderConstraints = $chkIgnoreEnc.Checked
@@ -6114,7 +6290,7 @@ function New-ScreenLaunch {
     if ($Path) {
         return @{ Options=@(Get-RecordingArgs -Serial $Serial -Path $Path -Wireless:$wireless); Recording=$true; PassThru=$true }
     }
-    return @{ Options=@('-s',$Serial) + @(Get-MirrorArgs -Wireless:$wireless) }
+    return @{ Options=@('-s',$Serial) + @(Get-MirrorArgs -Wireless:$wireless -Serial $Serial) }
 }
 
 function Resolve-Target {
@@ -9012,7 +9188,7 @@ try {
     $tt.SetToolTip($btnRecord, '把手机屏幕录制成视频文件（可边投边录或后台静默录）。录制沿用普通投屏的画面设置（清晰度、帧率、视频码率、编码）。带预览的录制支持「显示触摸点」、默认或模拟实体键鼠模式，以及手柄。')
     $tt.SetToolTip($btnNd, '在电脑上单开一块屏运行某个 App，不影响手机（需 Android 11+）。')
     $tt.SetToolTip($btnShortcuts, 'scrcpy 常用快捷键速查（全屏、息屏、旋转、复制粘贴、拖文件装 APK 等）。')
-    $tt.SetToolTip($btnSettings, '画面、声音、控制、窗口、独立窗口、录制等都可在这里自定义。')
+    $tt.SetToolTip($btnSettings, '调整画面、声音、控制和窗口，或在「性能」中选择预设、查询编码器和开启监控。')
     $tt.SetToolTip($btnFiles, '浏览手机上的文件：上传、下载、新建文件夹、重命名、删除（直接走 ADB，不用装 App）。')
     $tt.SetToolTip($btnDevices, '管理多台设备：切换、断开、设默认、忘记，或输入 IP 直连。')
     $tt.SetToolTip($btnCapAudio, '开关「把手机声音也传到电脑」（需要 Android 11+）。点一下自动保存，新投屏生效。')
@@ -9097,6 +9273,7 @@ try {
                     } elseif ($camCount -gt 0) {
                         $sessText = "摄像头运行中 · $firstName"
                     } else {
+                        if ($activeProcs[0].Metrics) { $firstName = "$($activeProcs[0].Metrics.Summary) · $firstName" }
                         $sessText = if ($activeProcs[0].MirrorWindow -and (!$activeProcs[0].MirrorWindow.Seen -or
                             ($activeProcs[0].Gate -and !($activeProcs[0].Gate.Frame -and $activeProcs[0].Gate.Texture)))) {
                             "等待投屏画面 · $firstName"
@@ -9108,10 +9285,16 @@ try {
                 if ($ringActive) {
                     $sessText += $(if ($ringStopping) { ' · 正在停止响铃' } else { ' · 正在响铃' })
                 }
+                $details = @(foreach ($item in $activeProcs) {
+                    if ($item.Metrics) { "$($item.Serial)（进程 $($item.Proc.Id)） · $($item.Metrics.Summary)" }
+                })
+                if ($details.Count -and $activeProcs.Count -gt 1) { $sessText += ' · 悬停查看性能' }
+                $tt.SetToolTip($lblSession, ($details -join "`r`n"))
                 $lblSession.Text = $sessText
                 $btnQuickStop.Text = '■ 停止'
                 $btnQuickStop.Enabled = $true
             } else {
+                $tt.SetToolTip($lblSession, '')
                 $lblSession.Text = if ($ringStopping) { "正在停止响铃 · $ringName" } else { "正在响铃 · $ringName" }
                 $btnQuickStop.Text = if ($ringStopping) { '停止中…' } else { '■ 停止' }
                 $btnQuickStop.Enabled = (-not $ringStopping)

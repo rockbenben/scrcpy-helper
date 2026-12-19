@@ -25,7 +25,7 @@ foreach ($name in @(
     'New-Combo','New-Nud','New-Txt','New-Chk','Add-RoundedButtonPaint','New-PrimaryBtn','New-SecondaryBtn','New-LinkBtn',
     'New-SegSwitch','New-EscCancel','Get-AppFavorites','Show-Shortcuts','Show-Settings','Show-NewDisplay','Show-ScrcpyTextInput','Get-BorderlessWindowHelp',
     'Show-CustomDisplaySize','Convert-SettingsValue','Resolve-DisplayIdInput','Parse-DisplayList','Start-Scrcpy','Split-WindowsArguments','Fm-WinArg',
-    'Parse-ScrcpyVersion','Get-ScrcpyVersion','Format-VersionSummary'
+    'Parse-ScrcpyVersion','Get-ScrcpyVersion','Format-VersionSummary','Get-VideoEncoders','Test-CommandSuccess'
 )) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
@@ -250,7 +250,7 @@ try {
 
         $nav = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.ListBox] } | Select-Object -First 1
         $panels = @($dlg.Controls | Where-Object { $_ -is [Windows.Forms.Panel] -and $_.Width -gt 400 })
-        Check ($panels.Count -eq 8) 'Settings did not create all 8 panels'
+        Check ($panels.Count -eq 9) 'Settings did not create all 9 panels'
 
         $chkAudio = $panels[0].Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -eq '把手机声音也传到电脑' } | Select-Object -First 1
         $tabAudio = $panels[2]
@@ -417,6 +417,58 @@ try {
     Check ($fixture.SettingsSaved -eq 1 -and $settings.displayId -ceq '2' -and $settings.vdName -ceq 'WorkDisplay') '5.1 settings did not save displayId or vdName'
     $settings.displayId = $defaults.displayId
     $settings.vdName = $defaults.vdName
+
+    & {
+        $settings = @{}
+        foreach ($key in $defaults.Keys) { $settings[$key] = $defaults[$key] }
+        function Invoke-UiCommand {
+            param($Owner, $FilePath, $ArgumentList, $StatusText)
+            Check (($ArgumentList -join ' ') -eq '-s usb-1 --list-encoders') 'Queried wrong device or option'
+            return @{ Started=$true; ExitCode=0; Stdout=@'
+--video-codec=h264 --video-encoder=c2.fast (hw)
+--video-codec=h265 --video-encoder=c2.soft (sw)
+'@ }
+        }
+        $fixture.OnShowDialog = {
+            param($dlg)
+            $nav = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.ListBox] }
+            $nav.SelectedItem = '性能'
+            $tabs = @($dlg.Controls | Where-Object { $_ -is [Windows.Forms.Panel] -and $_.Width -gt 400 })
+            $perf = $tabs[$nav.SelectedIndex]
+            Check $perf.Visible 'Performance panel hidden'
+            foreach ($profile in @(@('低延迟',1280,60,6), @('高清',1920,60,12), @('流畅',1280,60,4))) {
+                ($perf.Controls | Where-Object Text -eq $profile[0]).PerformClick()
+                $summary = "$($profile[1]) px  ·  $($profile[2]) 帧/秒  ·  $($profile[3]) Mbps  ·  H.264"
+                Check ($perf.Controls.Text -contains $summary) "Wrong preset summary for $($profile[0])"
+            }
+            $codec = $tabs[1].Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.Items.Contains('H.265') }
+            $encoder = $perf.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] }
+            $codec.SelectedIndex = 1
+            ($perf.Controls | Where-Object Text -eq '查询').PerformClick()
+            $encoder.DroppedDown = $false
+            Check ($encoder.Items.Count -eq 2 -and $encoder.Items[1] -eq 'c2.soft (软件)') 'Wrong H.265 choices'
+            $encoder.SelectedIndex = 1
+            ($perf.Controls | Where-Object Text -eq '低功耗').PerformClick()
+            Check ($codec.SelectedIndex -eq 0 -and $encoder.SelectedIndex -eq 0 -and $encoder.Items[1] -eq 'c2.fast (硬件)') 'Preset retained incompatible encoder'
+            $encoder.SelectedIndex = 1
+            ($perf.Controls | Where-Object Text -eq '性能监控').Checked = $true
+            foreach ($scale in @(1, 1.5)) {
+                $perf.Scale([Drawing.SizeF]::new($scale, $scale))
+                foreach ($ctrl in $perf.Controls) {
+                    Check ($ctrl.Right -le $perf.Width -and $ctrl.Bottom -le $perf.Height) "Performance item '$($ctrl.Text)' clipped at $scale"
+                }
+            }
+            ($dlg.Controls | Where-Object Text -eq $action).PerformClick()
+        }
+        foreach ($action in @('取消','保存')) {
+            try { [void](Show-Settings $owner) } finally { Dispose-ControlTree $fixture.Dialog }
+            if ($action -eq '取消') {
+                Check ($settings.maxSize -eq $defaults.maxSize -and !$settings.perfMonitor -and !$settings.videoEncoder) 'Cancel changed performance settings'
+            }
+        }
+        Check ($settings.maxSize -eq 960 -and $settings.maxFps -eq 30 -and $settings.bitRate -eq 3 -and $settings.perfMonitor) 'Preset or monitor not saved'
+        Check ($settings.videoEncoder -eq 'c2.fast' -and $settings.encoderSerial -eq 'usb-1' -and $settings.encoderCodec -eq 'h264') 'Encoder not bound to device and codec'
+    }
 
     # 3. Show-NewDisplay card mode: borderless hint wraps inside card bounds
     $fixture.OnShowDialog = {

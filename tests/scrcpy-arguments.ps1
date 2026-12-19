@@ -6,7 +6,8 @@ if ($errors.Count) { throw ($errors.Message -join [Environment]::NewLine) }
 foreach ($name in @('Start-Scrcpy','Split-WindowsArguments','Fm-WinArg','Test-ProcessExited',
     'Test-ResizableBorderlessSupported','Sync-ResizableFrameWatch','Update-ProcessLifecycle','Get-SessionView',
     'Get-HwDecArgs','Get-DisplayCompatibilityArgs','Get-VideoArgs','Get-AudioArgs','Get-ControlArgs','Get-WindowArgs',
-    'Get-MirrorArgs','Get-RecordingArgs','Resolve-RecordingPath','Convert-SettingsValue','Resolve-DisplayIdInput','Parse-DisplayList')) {
+    'Get-MirrorArgs','Get-RecordingArgs','Resolve-RecordingPath','Convert-SettingsValue','Resolve-DisplayIdInput','Parse-DisplayList',
+    'Get-VideoEncoders','New-ScreenLaunch','Test-Wireless','Test-TcpAddress','Test-MdnsSerial')) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
     }, $true)
@@ -176,6 +177,27 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
         fullscreen=$false; onTop=$true; borderless=$true
         recTimeLimit=120; recBackground=$false; recDir=''; extraArgs=''; showConsole=$false
     }
+    $listing = @'
+    --video-codec=h264 --video-encoder=c2.qti.avc.encoder             (hw) [vendor]
+    --video-codec=h264 --video-encoder=c2.qti.avc.encoder             (hw)
+    --video-codec=h264 --video-encoder=OMX.google.h264.encoder (sw) (alias for c2.android.avc.encoder)
+    --video-codec=h265 --video-encoder=c2.qti.hevc.encoder
+    --audio-codec=opus --audio-encoder=c2.android.opus.encoder (sw)
+'@
+    Assert-Arguments @(Get-VideoEncoders $listing '' -WithType) @('c2.qti.avc.encoder (hw)','OMX.google.h264.encoder (sw)') 'Default codec'
+    Assert-Arguments @(Get-VideoEncoders $listing h265) @('c2.qti.hevc.encoder') 'Explicit codec'
+    Check ((Convert-SettingsValue videoEncoder 'bad --option' '') -ceq '') 'Malformed encoder setting accepted'
+    $settings.videoEncoder = 'c2.qti.avc.encoder'
+    $settings.encoderSerial = 'usb-1'
+    $settings.encoderCodec = 'h264'
+    $encoderArg = '--video-encoder=c2.qti.avc.encoder'
+    Check ((New-ScreenLaunch 'usb-1').Options -ccontains $encoderArg) 'Mirror lost matching encoder'
+    Check ((New-ScreenLaunch 'usb-1' 'C:\rec\a.mp4').Options -ccontains $encoderArg) 'Recording lost matching encoder'
+    Check ((New-ScreenLaunch 'usb-2').Options -cnotcontains $encoderArg) 'Encoder leaked to another device'
+    $settings.videoCodec = 'h265'
+    Check ((New-ScreenLaunch 'usb-1').Options -cnotcontains $encoderArg) 'Encoder leaked to another codec'
+    $settings.videoCodec = ''
+    $settings.videoEncoder = ''
     if (-not ('Native.Win' -as [type])) {
         Check (-not (Test-ResizableBorderlessSupported)) 'Resizable borderless unexpectedly reported supported before Native.Win was loaded'
         $fixture.Clear()

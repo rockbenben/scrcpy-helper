@@ -6,6 +6,15 @@ if ($errors.Count) { throw $errors[0] }
 $source=$ast.Find({ param($n) $n -is [Management.Automation.Language.StringConstantExpressionAst] -and
     $n.Value.Contains('public sealed class PreparedCast') },$true)
 Add-Type -TypeDefinition $source.Value
+$metrics = [Native.CastMetrics]::new()
+$metrics.ReadLine('INFO: Texture (D3D11VA): 1080x2400')
+$metrics.ReadLine('INFO: 42 fps (+1 frames skipped)')
+if ($metrics.Summary -notlike '42 FPS *1080x2400*D3D11VA*') { throw $metrics.Summary }
+$metrics.ReadLine('INFO: Texture: 2400x1080')
+$metrics.ReadLine('INFO: 0 fps')
+if ($metrics.Summary -notlike '0 FPS *2400x1080*' -or $metrics.Summary.Contains('D3D11VA')) { throw $metrics.Summary }
+$metrics.ReadLine('INFO: FPS counter stopped')
+if ($metrics.Summary -notlike '-- FPS *') { throw $metrics.Summary }
 foreach ($name in 'Update-PreparedCast','Cancel-PreparedCast','Get-RecordingStatus','Update-StartupStatus') {
     $fn=$ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name },$true)
     . ([scriptblock]::Create($fn.Extent.Text))
