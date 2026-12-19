@@ -7,6 +7,8 @@ $source=$ast.Find({ param($n) $n -is [Management.Automation.Language.StringConst
     $n.Value.Contains('public sealed class PreparedCast') },$true)
 Add-Type -TypeDefinition $source.Value
 $metrics = [Native.CastMetrics]::new()
+$metrics.ReadLine('INFO: Renderer: direct3d11')
+if ($metrics.Renderer -cne 'direct3d11') { throw 'Actual renderer missing' }
 $metrics.ReadLine('INFO: Texture (D3D11VA): 1080x2400')
 $metrics.ReadLine('INFO: 42 fps (+1 frames skipped)')
 if ($metrics.Summary -notlike '42 FPS *1080x2400*D3D11VA*') { throw $metrics.Summary }

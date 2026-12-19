@@ -346,16 +346,35 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
     Check ($null -eq (Resolve-DisplayIdInput 'abc') -and $null -eq (Resolve-DisplayIdInput '-1') -and $null -eq (Resolve-DisplayIdInput '999999999999')) 'Invalid displayId was accepted'
 
     $scrcpyProcs = [Collections.ArrayList]::new()
+    $settings.videoBuffer = 80
+    $settings.customAudioBuffer = $true
+    $settings.audioBuffer = 0
+    $settings.renderDriver = 'direct3d11'
     Start-Scrcpy @('-s','usb-1','--no-audio-playback')
+    Check ($fixture.Actual -contains '--video-buffer=80' -and $fixture.Actual -contains '--render-driver=direct3d11' -and !($fixture.Actual -match '^--audio-buffer')) 'Muted video playback options'
     Start-Scrcpy @('-s','usb-1')
+    Check ($fixture.Actual -contains '--audio-buffer=0') 'Explicit zero audio buffer missing'
     Check (-not $fixture.LaunchError -and -not $scrcpyProcs[0].Audio -and $scrcpyProcs[1].Audio) 'A silent first session muted the next mirror'
     Start-Scrcpy @('-s','usb-2','-r','other.mp4') -Recording
     Check ($scrcpyProcs[2].Audio -and $fixture.Actual -cnotcontains '--no-audio-playback') 'A mirror on a different device muted the recording preview'
     Start-Scrcpy @('-s','usb-1') -AudioMode On
     Check ($scrcpyProcs[3].Audio) 'Forced playback was muted by another session'
     Start-Scrcpy @('-s','usb-2','--record=quiet.mp4') -AudioMode Off
+    Check (!($fixture.Actual -match '^--audio-buffer') -and $fixture.Actual -contains '--video-buffer=80') 'Muted preview options'
     Check ($scrcpyProcs[4].Rec -and -not $scrcpyProcs[4].Audio -and $fixture.Actual -ccontains '--no-audio-playback' -and
         $fixture.Actual -cnotcontains '--no-audio') 'Explicitly muting the recording preview disabled capture or left playback on'
+    & {
+        $scrcpyProcs = [Collections.ArrayList]::new()
+        Start-Scrcpy @('-s','usb-3','--record=bg.mp4','--no-window','--no-playback')
+        Check (!($fixture.Actual -match '^--(audio-buffer|video-buffer|render-driver)')) 'Playback options leaked to silent recording'
+        $settings.extraArgs = '--render-driver opengl --audio-buffer=60 --video-buffer=20'
+        Start-Scrcpy @('-s','usb-4')
+        Assert-Arguments @($fixture.Actual -match '^--(audio-buffer|video-buffer|render-driver)') @('--render-driver','--audio-buffer=60','--video-buffer=20') 'Manual playback overrides'
+        $settings.extraArgs = ''
+    }
+    $settings.videoBuffer = 0
+    $settings.customAudioBuffer = $false
+    $settings.renderDriver = ''
 
     & {
         $sync = $ast.Find({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and

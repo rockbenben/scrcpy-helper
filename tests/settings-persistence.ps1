@@ -67,6 +67,10 @@ try {
     [IO.File]::WriteAllText($cfgPath, '{"ndSize":"720X1280","ndDpi":"0240"}')
     Load-Settings
     Check ($settings.ndSize -ceq '720x1280' -and $settings.ndDpi -ceq '240') 'Legacy display settings did not load as valid scrcpy arguments'
+    Check (!$settings.videoBuffer -and !$settings.customAudioBuffer -and !$settings.renderDriver) 'Legacy playback defaults changed'
+    [IO.File]::WriteAllText($cfgPath, '{"videoBuffer":-1,"audioBuffer":2001,"renderDriver":"invalid"}')
+    Load-Settings
+    Check ($settings.videoBuffer -eq 0 -and $settings.audioBuffer -eq 50 -and !$settings.renderDriver) 'Invalid playback settings accepted'
     [IO.File]::WriteAllText($cfgPath, '{"ndSize":"1080x000","ndDpi":"0"}')
     Load-Settings
     Check ($settings.ndSize -ceq $defaults.ndSize -and $settings.ndDpi -ceq $defaults.ndDpi) 'Invalid saved display values did not fall back to automatic'

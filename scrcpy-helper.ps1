@@ -1865,6 +1865,7 @@ $defaults = [ordered]@{
     # 画面
     maxSize = 1496; maxFps = 0; bitRate = 0; videoCodec = ''; crop = ''; hwDec = ''; ignoreEncoderConstraints = $false; displayId = ''
     perfMonitor = $false; videoEncoder = ''; encoderSerial = ''; encoderCodec = ''
+    videoBuffer = 0; audioBuffer = 50; customAudioBuffer = $false; renderDriver = ''
     # 声音
     audioOn = $true; audioSource = ''; audioCodec = ''
     # 控制
@@ -1915,6 +1916,7 @@ function Convert-SettingsValue {
         $number = 0
         if (($Value -is [int] -or $Value -is [long] -or $Value -is [string]) -and
             [int]::TryParse([string]$Value, [ref]$number) -and ($number -ge 0 -or $Name -in @('winX','winY'))) {
+            if ($Name -in @('videoBuffer','audioBuffer') -and $number -gt 2000) { return $Default }
             return $number
         }
         return $Default
@@ -1954,6 +1956,7 @@ function Convert-SettingsValue {
         'quickStart' { if ($Value -cnotin @('off','cast','record')) { return $Default } }
         'videoEncoder' { if ($Value -notmatch '^[a-z0-9_.:+-]*\z') { return $Default } }
         'encoderCodec' { if ($Value -cnotin @('','h264','h265','av1','vp8','vp9')) { return $Default } }
+        'renderDriver' { if ($Value -cnotin @('','direct3d11','direct3d12','direct3d','opengl','software')) { return $Default } }
         'recFormat' { if ($Value -cnotin @('mp4','mkv')) { return $Default } }
         'ndAudio' { if ($Value -cnotin @('auto','on','off')) { return $Default } }
     }
@@ -2612,10 +2615,15 @@ public sealed class CastMetrics {
     readonly object sync = new object();
     readonly Stopwatch age = new Stopwatch();
     string fps, texture = "分辨率未知 · 解码未知";
+    public volatile string Renderer;
 
     public void ReadLine(string line) {
         if (line == null || !line.StartsWith("INFO: ")) return;
         lock (sync) {
+            if (line.StartsWith("INFO: Renderer: ")) {
+                Renderer = line.Substring("INFO: Renderer: ".Length);
+                return;
+            }
             var rate = Regex.Match(line, @"^INFO: (\d+) fps(?: |$)");
             if (rate.Success) {
                 fps = rate.Groups[1].Value;
@@ -3065,6 +3073,7 @@ function Start-Scrcpy {
     $hasWindow = $true
     $playsAudio = $true
     $playsVideo = $true
+    $playbackOverrides = @{}
     $isCamera = $false
     $keyboardDisabled = $false
     $canPaste = $true
@@ -3074,6 +3083,7 @@ function Start-Scrcpy {
     $turnsScreenOff = $false
     for ($i = 0; $i -lt $clean.Count; $i++) {
         $arg = $clean[$i]
+        if ($arg -cmatch '^--(audio-buffer|video-buffer|render-driver)(?:=|$)') { $playbackOverrides[$Matches[1]] = $true }
         if ($arg -cin @('-N','--no-playback','--no-video-playback','--no-video','--otg')) { $playsVideo = $false }
         # 标题、录制路径等参数值由下面的分支跳过，即使它们恰好与开关同名。
         if ($arg -cin @('-n','-N','--no-control','--no-window','--no-playback','--no-video-playback','--no-video','--no-clipboard-autosync','--legacy-paste','--otg')) {
@@ -3146,6 +3156,18 @@ function Start-Scrcpy {
                 if ($script:showTempHint) { & $script:showTempHint $onHint $cMuted 8000 }
             }
         }
+    }
+    # 先确定哪些流在电脑播放，再追加参数。通用页已有的命令行参数优先。
+    if ($hasWindow -and $playsVideo) {
+        if ($settings.videoBuffer -gt 0 -and !$playbackOverrides['video-buffer']) {
+            $clean += "--video-buffer=$($settings.videoBuffer)"
+        }
+        if ($settings.renderDriver -and !$playbackOverrides['render-driver']) {
+            $clean += "--render-driver=$($settings.renderDriver)"
+        }
+    }
+    if ($playsAudio -and $settings.customAudioBuffer -and !$playbackOverrides['audio-buffer']) {
+        $clean += "--audio-buffer=$($settings.audioBuffer)"
     }
     # 录屏需要独立控制台接收停止信号，摄像头有自己的日志管道。
     $monitor = $settings.perfMonitor -and $hasWindow -and $playsVideo -and !$Recording -and
@@ -4995,12 +5017,40 @@ function Show-Settings {
         (New-Caption '录屏、摄像头或显示投屏日志窗口时不监控。' 14 188),
         (New-Lbl '手机视频编码器' 14 213), $cbEncoder, $btnEncoders, $capEncoder))
 
-    $panels = @($tabCommon, $tabVideo, $tabAudio, $tabCtrl, $tabWin, $tabNd, $tabRec, $tabGen, $tabPerf)
+    $tabPlayback = New-Object System.Windows.Forms.Panel
+    $nudVideoBuffer = New-Nud $settings.videoBuffer 0 2000 10 110 48
+    $nudAudioBuffer = New-Nud $settings.audioBuffer 0 2000 10 110 91
+    $chkAutoBuffer = New-Chk '自动' (!$settings.customAudioBuffer) 266 91
+    $nudAudioBuffer.Tag = $nudAudioBuffer.Value
+    $syncBuffer = {
+        if ($chkAutoBuffer.Checked) {
+            if ($nudAudioBuffer.Enabled) { $nudAudioBuffer.Tag = $nudAudioBuffer.Value }
+            $nudAudioBuffer.Value = if ($cbACodec.Vals[$cbACodec.SelectedIndex] -eq 'flac') { 120 } else { 50 }
+        } elseif (!$nudAudioBuffer.Enabled) { $nudAudioBuffer.Value = $nudAudioBuffer.Tag }
+        $nudAudioBuffer.Enabled = !$chkAutoBuffer.Checked
+    }
+    $chkAutoBuffer.Add_CheckedChanged($syncBuffer)
+    $cbACodec.Add_SelectedIndexChanged($syncBuffer)
+    & $syncBuffer
+    $cbRenderer = New-Combo @('自动（推荐）','Direct3D 11','Direct3D 12','Direct3D 9','OpenGL','软件渲染') @('','direct3d11','direct3d12','direct3d','opengl','software') $settings.renderDriver 110 222 275
+    $tabPlayback.Controls.AddRange(@(
+        (New-Lbl '播放缓冲' 14 10),
+        (New-Lbl '视频缓冲：' 14 51), $nudVideoBuffer, (New-Caption '毫秒，0=不额外缓冲' 210 53),
+        (New-Lbl '音频缓冲：' 14 94), $nudAudioBuffer, (New-Caption '毫秒' 210 96), $chkAutoBuffer,
+        (New-Caption '音频自动时一般为 50 毫秒，FLAC 为 120 毫秒。手动 0=不缓冲。' 14 128),
+        (New-Caption '无线画面抖动或声音断续时可增加对应缓冲，延迟也会增加。' 14 152),
+        (New-Caption '缓冲只影响电脑播放，不改变录制文件。' 14 176),
+        (New-Lbl '渲染后端：' 14 225), $cbRenderer,
+        (New-Caption '优先使用所选后端，无法使用时可能回退。' 14 264),
+        (New-Caption '需要硬件解码时，建议选「自动」或 Direct3D 11。' 14 288),
+        (New-Caption '开启「性能监控」后，悬停在会话栏可查看实际后端。' 14 312)))
+
+    $panels = @($tabCommon, $tabVideo, $tabAudio, $tabCtrl, $tabWin, $tabNd, $tabRec, $tabGen, $tabPerf, $tabPlayback)
     foreach ($p in $panels) {
         $p.Location = New-Object System.Drawing.Point(142, 14); $p.Size = New-Object System.Drawing.Size(412, 352)
         $p.BackColor = $cPaper; $p.Visible = $false; $dlg.Controls.Add($p)
     }
-    @('常用', '画面', '声音', '控制', '窗口', '独立窗口', '录制', '通用', '性能') | ForEach-Object { [void]$nav.Items.Add($_) }
+    @('常用', '画面', '声音', '控制', '窗口', '独立窗口', '录制', '通用', '性能', '播放') | ForEach-Object { [void]$nav.Items.Add($_) }
     $nav.Add_SelectedIndexChanged({
         for ($i = 0; $i -lt $panels.Count; $i++) { $panels[$i].Visible = ($i -eq $nav.SelectedIndex) }
         $nav.Invalidate()   # 强制整条导轨重绘，否则上一个选中项的朱砂高亮可能不刷新、看起来两个都选中
@@ -5034,6 +5084,10 @@ function Show-Settings {
         $settings.bitRate    = [int]$nudBit.Value
         $settings.videoCodec = $cbVCodec.Vals[$cbVCodec.SelectedIndex]
         $settings.perfMonitor = $chkMonitor.Checked
+        $settings.videoBuffer = [int]$nudVideoBuffer.Value
+        $settings.customAudioBuffer = !$chkAutoBuffer.Checked
+        $settings.audioBuffer = if ($chkAutoBuffer.Checked) { [int]$nudAudioBuffer.Tag } else { [int]$nudAudioBuffer.Value }
+        $settings.renderDriver = $cbRenderer.Vals[$cbRenderer.SelectedIndex]
         $settings.videoEncoder = if ($cbEncoder.SelectedIndex -gt 0) { $cbEncoder.SelectedItem.Split(' ')[0] } else { '' }
         $settings.encoderSerial = if ($settings.videoEncoder) { $encoderList.Serial } else { '' }
         $settings.encoderCodec = if ($settings.videoEncoder) { if ($settings.videoCodec) { $settings.videoCodec } else { 'h264' } } else { '' }
@@ -9188,7 +9242,7 @@ try {
     $tt.SetToolTip($btnRecord, '把手机屏幕录制成视频文件（可边投边录或后台静默录）。录制沿用普通投屏的画面设置（清晰度、帧率、视频码率、编码）。带预览的录制支持「显示触摸点」、默认或模拟实体键鼠模式，以及手柄。')
     $tt.SetToolTip($btnNd, '在电脑上单开一块屏运行某个 App，不影响手机（需 Android 11+）。')
     $tt.SetToolTip($btnShortcuts, 'scrcpy 常用快捷键速查（全屏、息屏、旋转、复制粘贴、拖文件装 APK 等）。')
-    $tt.SetToolTip($btnSettings, '调整画面、声音、控制和窗口，或在「性能」中选择预设、查询编码器和开启监控。')
+    $tt.SetToolTip($btnSettings, '在「性能」中选择预设、查询编码器和开启监控，在「播放」中调整缓冲与渲染后端。')
     $tt.SetToolTip($btnFiles, '浏览手机上的文件：上传、下载、新建文件夹、重命名、删除（直接走 ADB，不用装 App）。')
     $tt.SetToolTip($btnDevices, '管理多台设备：切换、断开、设默认、忘记，或输入 IP 直连。')
     $tt.SetToolTip($btnCapAudio, '开关「把手机声音也传到电脑」（需要 Android 11+）。点一下自动保存，新投屏生效。')
@@ -9286,7 +9340,10 @@ try {
                     $sessText += $(if ($ringStopping) { ' · 正在停止响铃' } else { ' · 正在响铃' })
                 }
                 $details = @(foreach ($item in $activeProcs) {
-                    if ($item.Metrics) { "$($item.Serial)（进程 $($item.Proc.Id)） · $($item.Metrics.Summary)" }
+                    if ($item.Metrics) {
+                        $backend = if ($item.Metrics.Renderer) { " · 渲染后端 $($item.Metrics.Renderer)" }
+                        "$($item.Serial)（进程 $($item.Proc.Id)） · $($item.Metrics.Summary)$backend"
+                    }
                 })
                 if ($details.Count -and $activeProcs.Count -gt 1) { $sessText += ' · 悬停查看性能' }
                 $tt.SetToolTip($lblSession, ($details -join "`r`n"))

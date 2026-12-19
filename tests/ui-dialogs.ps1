@@ -250,7 +250,7 @@ try {
 
         $nav = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.ListBox] } | Select-Object -First 1
         $panels = @($dlg.Controls | Where-Object { $_ -is [Windows.Forms.Panel] -and $_.Width -gt 400 })
-        Check ($panels.Count -eq 9) 'Settings did not create all 9 panels'
+        Check ($panels.Count -eq 10) 'Settings did not create all 10 panels'
 
         $chkAudio = $panels[0].Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -eq '把手机声音也传到电脑' } | Select-Object -First 1
         $tabAudio = $panels[2]
@@ -452,7 +452,26 @@ try {
             Check ($codec.SelectedIndex -eq 0 -and $encoder.SelectedIndex -eq 0 -and $encoder.Items[1] -eq 'c2.fast (硬件)') 'Preset retained incompatible encoder'
             $encoder.SelectedIndex = 1
             ($perf.Controls | Where-Object Text -eq '性能监控').Checked = $true
+            $nav.SelectedItem = '播放'
+            $play = $tabs[$nav.SelectedIndex]
+            $buffers = @($play.Controls | Where-Object { $_ -is [Windows.Forms.NumericUpDown] } | Sort-Object Top)
+            $auto = $play.Controls | Where-Object Text -eq '自动'
+            $renderer = $play.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] }
+            Check ($play.Visible -and $auto.Checked -and !$buffers[1].Enabled -and $buffers[1].Value -eq 50) 'Expected automatic audio buffer'
+            ($tabs[2].Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.Items.Contains('FLAC（无损）') }).SelectedIndex = 2
+            Check ($buffers[1].Value -eq 120) 'FLAC buffer default missing'
+            $buffers[0].Value = 80
+            $auto.Checked = $false
+            $buffers[1].Value = 0
+            $auto.Checked = $true
+            $auto.Checked = $false
+            Check ($buffers[1].Enabled -and $buffers[1].Value -eq 0) 'Manual zero was lost'
+            $renderer.SelectedItem = 'OpenGL'
             foreach ($scale in @(1, 1.5)) {
+                $play.Scale([Drawing.SizeF]::new($scale, $scale))
+                foreach ($ctrl in $play.Controls) {
+                    Check ($ctrl.Right -le $play.Width -and $ctrl.Bottom -le $play.Height) "Playback item '$($ctrl.Text)' clipped at $scale"
+                }
                 $perf.Scale([Drawing.SizeF]::new($scale, $scale))
                 foreach ($ctrl in $perf.Controls) {
                     Check ($ctrl.Right -le $perf.Width -and $ctrl.Bottom -le $perf.Height) "Performance item '$($ctrl.Text)' clipped at $scale"
@@ -464,10 +483,12 @@ try {
             try { [void](Show-Settings $owner) } finally { Dispose-ControlTree $fixture.Dialog }
             if ($action -eq '取消') {
                 Check ($settings.maxSize -eq $defaults.maxSize -and !$settings.perfMonitor -and !$settings.videoEncoder) 'Cancel changed performance settings'
+                Check (!$settings.videoBuffer -and !$settings.customAudioBuffer -and !$settings.renderDriver) 'Cancel changed playback'
             }
         }
         Check ($settings.maxSize -eq 960 -and $settings.maxFps -eq 30 -and $settings.bitRate -eq 3 -and $settings.perfMonitor) 'Preset or monitor not saved'
         Check ($settings.videoEncoder -eq 'c2.fast' -and $settings.encoderSerial -eq 'usb-1' -and $settings.encoderCodec -eq 'h264') 'Encoder not bound to device and codec'
+        Check ($settings.videoBuffer -eq 80 -and $settings.customAudioBuffer -and $settings.audioBuffer -eq 0 -and $settings.renderDriver -eq 'opengl') 'Playback not saved'
     }
 
     # 3. Show-NewDisplay card mode: borderless hint wraps inside card bounds
