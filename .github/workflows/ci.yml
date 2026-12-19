@@ -154,11 +154,15 @@ jobs:
 
       - name: Device feed and session regression with Windows PowerShell 5.1
         shell: powershell
-        run: ./tests/device-feed.ps1
+        run: |
+          ./tests/device-feed.ps1
+          ./tests/prepared-cast.ps1
 
       - name: Device feed and session regression with PowerShell 7
         shell: pwsh
-        run: ./tests/device-feed.ps1
+        run: |
+          ./tests/device-feed.ps1
+          ./tests/prepared-cast.ps1
 
       - name: Device query status regression with Windows PowerShell 5.1
         shell: powershell

@@ -1583,6 +1583,10 @@ function Invoke-StopItems {
                     if (-not $item.RecBg -and -not $sent) {
                         try { $closed = [bool]$item.Proc.CloseMainWindow() } catch {}
                     }
+                    if (!$closed -and !$sent -and $item.PSObject.Properties['Gate']) {
+                        $item.Gate.StopStream()
+                        $closed = $true
+                    }
                     if ($closed) {
                         $sent = $true
                         $item.StopSignalSent = $true
@@ -1676,6 +1680,11 @@ function Stop-DevicesUi {
             }
             foreach ($stopped in $result.Results) {
                 $stopped.Item.StopSignalSent=$stopped.SignalSent
+                if ($stopped.Item.Rec -and $stopped.Item.PSObject.Properties['Gate'] -and $stopped.Outcome -in @('Stopped','Exited')) {
+                    if ($stopped.Item.Gate.Saved -and $stopped.Item.Gate.Frame) {
+                        if ($stopped.SignalSent) { continue }
+                    } else { $recordingError=$true }
+                }
                 if ($stopped.Item.Rec -and $stopped.Outcome -ne 'Killed' -and $null -ne $stopped.ExitCode -and $stopped.ExitCode -ne 0) { $recordingError=$true }
                 if ($stopped.Outcome -eq 'Killed') {
                     $stopped.Item.Forced=$true
@@ -1714,7 +1723,10 @@ function Stop-DevicesUi {
         if ($recordingError -and -not $forcedRecording) {
             [void](Show-ResultDialog $Owner '录制屏幕' '录屏异常结束，请检查视频文件。' '请确认录屏文件能正常播放。' '' @('ok'))
         }
-        if ($recordingError -or $forcedRecording) { foreach ($item in $Items) { $item.ExitReported=$true } }
+        if ($recordingError -or $forcedRecording) {
+            foreach ($item in $Items) { $item.ExitReported=$true }
+            if ($recordingError) { $result.Success=$false }
+        }
         return $result
     } finally {
         foreach ($item in $Items) { $item.StopInProgress=$false }
@@ -1779,6 +1791,14 @@ function Request-AppClose {
         if ($settings.disconnectOnClose) { $script:closeState.DisconnectAddresses = $addresses }
         $stopped=Stop-AllScrcpy $Owner
         if (-not $stopped.Success) { return }
+        # 先回收本会话等待连接的服务，断开无线后原 transport 将不可用。
+        if ($script:retiring.Count) {
+            $cleanup = Wait-UiTask -Owner $Owner -Kind 'shutdown' -StatusText '正在取消预备…' -Inputs @{ Pending=@($script:retiring) } -Work {
+                foreach ($pending in $Inputs.Pending) { $pending.WaitCleanup() }
+                [pscustomobject]@{ Success=$true }
+            }
+            if (!$cleanup.Success) { return }
+        }
         if ($settings.disconnectOnClose -and $addresses.Count) {
             $disconnected=Wait-UiTask -Owner $Owner -StatusText '正在断开无线设备…' -Kind 'shutdown' -Functions @(
                 'Invoke-ExitDisconnect','Test-CommandSuccess','Get-CommandDetail'
@@ -1863,7 +1883,7 @@ $defaults = [ordered]@{
     # 录制
     recFormat = 'mp4'; recTimeLimit = 0; recBackground = $false; recDir = ''; lastRecDir = ''
     # 通用
-    liveStatus = $true; autoConnect = $true; disconnectOnClose = $false; extraArgs = ''; lastWirelessAddr = ''; defaultDevice = ''; lastDownloadDir = ''
+    quickStart = 'off'; liveStatus = $true; autoConnect = $true; disconnectOnClose = $false; extraArgs = ''; lastWirelessAddr = ''; defaultDevice = ''; lastDownloadDir = ''
     # 自定义 adb / scrcpy 可执行文件路径（留空=用本助手同目录自带的）；在「设置 > 通用」里改，随设置存进 JSON
     scrcpyPath = ''; adbPath = ''
     # 记住主窗口位置（-1 = 还没记，居中显示）
@@ -1930,6 +1950,7 @@ function Convert-SettingsValue {
             return [string]$id
         }
         'vdName' { return ($Value -replace '[\r\n\x00-\x1F]', '').Trim() }
+        'quickStart' { if ($Value -cnotin @('off','cast','record')) { return $Default } }
         'recFormat' { if ($Value -cnotin @('mp4','mkv')) { return $Default } }
         'ndAudio' { if ($Value -cnotin @('auto','on','off')) { return $Default } }
     }
@@ -2551,6 +2572,406 @@ function Sync-ResizableFrameWatch {
         $script:frameWatch.Stop()
     }
 }
+# 原版客户端先连接本机端口。准备时撤下 adb 转发，只有主按钮确认后才允许接通手机。
+# 线程只处理进程、套接字和事件，不进入 PowerShell 或访问控件。编译受限时仍走普通启动。
+try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Diagnostics;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Runtime.InteropServices;
+
+namespace Native {
+public sealed class PreparedCast {
+    public Process Client;
+    public volatile bool Ready, Failed, CleanupFailed;
+    public volatile bool DeviceLog, Texture, RecordingOpen, Frame;
+    public string Serial, Command, Path;
+    readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+    readonly ManualResetEventSlim decision = new ManualResetEventSlim(false);
+    readonly string adb, transport;
+    readonly int channels;
+    int port, state; // 0 等待点击，1 已确认，2 已取消
+    string scid;
+    Task worker;
+    volatile TcpClient video;
+    public volatile bool Saved;
+
+    // 隐藏进程没有独立控制台，不能广播 Ctrl+C。让客户端读到 EOF，走原生录制收尾。
+    public void StopStream() {
+        Interlocked.Exchange(ref state,2);
+        var stream=video;
+        if (stream!=null) stream.Close();
+    }
+
+    [DllImport("iphlpapi.dll")]
+    static extern uint GetExtendedTcpTable(IntPtr data, ref int size, bool sort, int family, int table, int reserved);
+
+    // 精确检查回环连接两端的端口和客户端 PID，不能把控制通道交给别的本机程序。
+    static bool Owned(TcpClient peer, int pid) {
+        int source = ((IPEndPoint)peer.Client.RemoteEndPoint).Port;
+        int dest = ((IPEndPoint)peer.Client.LocalEndPoint).Port;
+        int size = 0;
+        GetExtendedTcpTable(IntPtr.Zero,ref size,false,2,5,0);
+        IntPtr data = Marshal.AllocHGlobal(size);
+        try {
+            if (GetExtendedTcpTable(data,ref size,false,2,5,0)!=0) return false;
+            int count = Marshal.ReadInt32(data);
+            for (int i=0; i<count; i++) {
+                int row = 4+24*i;
+                if (Marshal.ReadInt32(data,row+20)==pid &&
+                    Marshal.ReadInt32(data,row+4)==0x0100007f && Marshal.ReadInt32(data,row+12)==0x0100007f &&
+                    (ushort)IPAddress.NetworkToHostOrder(Marshal.ReadInt16(data,row+8))==source &&
+                    (ushort)IPAddress.NetworkToHostOrder(Marshal.ReadInt16(data,row+16))==dest) return true;
+            }
+            return false;
+        } finally { Marshal.FreeHGlobal(data); }
+    }
+
+    string Adb(string args) {
+        var info = new ProcessStartInfo(adb,"-t "+transport+" "+args) {
+            UseShellExecute=false, CreateNoWindow=true, RedirectStandardOutput=true, RedirectStandardError=true
+        };
+        using (var p = Process.Start(info)) {
+            var output = p.StandardOutput.ReadToEndAsync();
+            p.BeginErrorReadLine();
+            if (!p.WaitForExit(3000)) { p.Kill(); throw new TimeoutException(); }
+            if (p.ExitCode!=0 || !output.Wait(500)) throw new IOException("adb");
+            return output.Result;
+        }
+    }
+
+    string Mapping() {
+        foreach (string line in Adb("forward --list").Split('\n')) {
+            string[] parts = line.Trim().Split(' ');
+            if (parts.Length==3 && parts[0]==Serial && parts[1]=="tcp:"+port &&
+                Regex.IsMatch(parts[2],@"^localabstract:scrcpy_[0-9a-f]{8}$"))
+                return parts[2].Substring(parts[2].Length-8);
+        }
+        return null;
+    }
+
+    public PreparedCast(string exe, string dir, string tool, string id, string serial, string command, string path, int streams) {
+        if (!Regex.IsMatch(id,@"^[0-9]+$")) throw new ArgumentException();
+        adb=tool; transport=id; Serial=serial; Command=command; Path=path; channels=streams;
+        listener.ExclusiveAddressUse=true;
+        listener.Start();
+        try {
+            var spare = new TcpListener(IPAddress.Loopback,0);
+            spare.Start();
+            port = ((IPEndPoint)spare.LocalEndpoint).Port;
+            spare.Stop();
+            var args = command+" --port="+port+" --tunnel-port="+((IPEndPoint)listener.LocalEndpoint).Port;
+            Client = new Process();
+            Client.StartInfo = new ProcessStartInfo(exe,args) {
+                WorkingDirectory=dir, UseShellExecute=false, CreateNoWindow=true,
+                RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true
+            };
+            Client.OutputDataReceived += Log;
+            Client.ErrorDataReceived += Log;
+            Client.Start();
+            Client.StandardInput.Close();
+            Client.BeginOutputReadLine(); Client.BeginErrorReadLine();
+            worker = Task.Run((Action)Run);
+        } catch {
+            listener.Stop();
+            if (Client!=null) {
+                try { if (!Client.HasExited) Client.Kill(); } catch {}
+                Client.Dispose();
+            }
+            throw;
+        }
+    }
+
+    void Log(object sender, DataReceivedEventArgs e) {
+        var line = e.Data;
+        if (line==null) return;
+        if (line.StartsWith("[server] INFO: Device:")) DeviceLog=true;
+        if (line.StartsWith("INFO: Texture")) Texture=true;
+        if (line.StartsWith("INFO: Recording started")) RecordingOpen=true;
+        if (line.StartsWith("INFO: Recording complete")) Saved=true;
+    }
+
+    // 普通录制可能写入网络目录，只在后台观察新文件，避免在 UI 线程轮询磁盘。
+    public static Task<bool> WatchFile(string path, Process proc) {
+        return Task.Run(async delegate {
+            try {
+                for (int i=0;i<120 && !proc.HasExited;i++) {
+                    var file=new FileInfo(path);
+                    if (file.Exists && file.Length>0 && file.LastWriteTimeUtc>=proc.StartTime.ToUniversalTime().AddSeconds(-1)) return true;
+                    await Task.Delay(250).ConfigureAwait(false);
+                }
+            } catch {}
+            return false;
+        });
+    }
+
+    public bool Activate() {
+        if (!Ready || Failed || Client.HasExited || Interlocked.CompareExchange(ref state,1,0)!=0) return false;
+        decision.Set();
+        return true;
+    }
+    public void Cancel() {
+        if (Interlocked.CompareExchange(ref state,2,0)==0) decision.Set();
+    }
+    public void WaitCleanup() { worker.Wait(15000); }
+    public bool Finished { get { return worker.IsCompleted; } }
+
+    TcpClient Accept() {
+        var task=listener.AcceptTcpClientAsync(); int ticks=0;
+        while (!task.Wait(100)) {
+            if (Client.HasExited || state==2 && scid!=null) throw new IOException("closed");
+            if (++ticks>=80) throw new TimeoutException();
+        }
+        var peer=task.Result;
+        if (!Owned(peer,Client.Id)) { peer.Close(); throw new IOException("pid"); }
+        peer.NoDelay=true;
+        return peer;
+    }
+
+    // 手机报告型号后还要绑定本地 socket，立即点击时 adb 可能暂时返回 EOF。
+    TcpClient Connect(bool first) {
+        var elapsed=Stopwatch.StartNew();
+        while (state==1 && !Client.HasExited) {
+            var phone=new TcpClient();
+            try {
+                phone.NoDelay=true;
+                phone.Connect(IPAddress.Loopback,port);
+                if (!first) return phone;
+                phone.ReceiveTimeout=4000;
+                if (phone.GetStream().ReadByte()==0) {
+                    phone.ReceiveTimeout=0;
+                    return phone;
+                }
+            } catch { phone.Close(); throw; }
+            phone.Close();
+            if (elapsed.ElapsedMilliseconds>2000) break;
+            Thread.Sleep(50);
+        }
+        throw new IOException("handshake");
+    }
+
+    void Run() {
+        var peers=new TcpClient[channels];
+        var phones=new TcpClient[channels];
+        bool linked=false;
+        try {
+            peers[0]=Accept();
+            scid=Mapping();
+            if (scid==null) throw new IOException("forward");
+            Adb("forward --remove tcp:"+port);
+            // 即使取消发生在 push 期间，也等本次服务出现后再精确清理。
+            for (int i=0; i<500 && !DeviceLog && !Client.HasExited; i++) Thread.Sleep(10);
+            if (!DeviceLog || Client.HasExited) throw new IOException("server");
+            Ready=true;
+            if (!decision.Wait(20000)) Interlocked.CompareExchange(ref state,2,0);
+            if (state!=1) return;
+            Adb("forward --no-rebind tcp:"+port+" localabstract:scrcpy_"+scid);
+            for (int i=0; i<channels; i++) {
+                if (i>0) peers[i]=Accept();
+                var phone=phones[i]=Connect(i==0);
+                var src=phone.GetStream();
+                var dst=peers[i].GetStream();
+                if (i==0) {
+                    video=phone;
+                    if (state!=1) return;
+                    dst.WriteByte(0);
+                }
+                Relay(src,dst,peers[i],i==0);
+                Relay(dst,src,phone);
+            }
+            listener.Stop();
+            linked=true;
+            Client.WaitForExit();
+        } catch { Failed=true; }
+        finally {
+            Ready=false;
+            Interlocked.CompareExchange(ref state,2,0);
+            listener.Stop();
+            for (int i=0;i<channels;i++) {
+                if (phones[i]!=null) phones[i].Close();
+                if (peers[i]!=null) peers[i].Close();
+            }
+            if (!linked) {
+                Failed=true;
+                try { Cleanup(); } catch { CleanupFailed=true; }
+                try { if (!Client.HasExited && !Client.WaitForExit(1200)) Client.Kill(); } catch {}
+            }
+        }
+    }
+
+    // scrcpy 5.1：握手字节已单独处理。旁路读取头部，绝不按远端声明的长度分配内存。
+    // 整个关键帧已交给原版客户端才算收到，跳过会话尺寸、编码配置和不完整的包。
+    public sealed class FirstFrame {
+        readonly byte[] header=new byte[12];
+        int skip=64+4, used;
+        bool key;
+        public bool Observe(byte[] data, int length) {
+            int pos=0;
+            while (pos<length) {
+                if (skip>0) {
+                    int step=Math.Min(skip,length-pos);
+                    pos+=step; skip-=step;
+                    if (skip==0 && key) return true;
+                    continue;
+                }
+                int n=Math.Min(12-used,length-pos);
+                Buffer.BlockCopy(data,pos,header,used,n);
+                used+=n; pos+=n;
+                if (used!=12) continue;
+                used=0;
+                if ((header[0]&128)!=0) continue;
+                key=(header[0]&224)==32;
+                skip=IPAddress.NetworkToHostOrder(BitConverter.ToInt32(header,8));
+                if (skip<=0) { key=false; skip=int.MaxValue; }
+            }
+            return false;
+        }
+    }
+
+    async void Relay(NetworkStream from, NetworkStream to, TcpClient output, bool observe=false) {
+        try {
+            if (observe) {
+                var first=new FirstFrame();
+                var data=new byte[65536];
+                while (!Frame) {
+                    int n=await from.ReadAsync(data,0,data.Length).ConfigureAwait(false);
+                    if (n==0) return;
+                    await to.WriteAsync(data,0,n).ConfigureAwait(false);
+                    Frame=first.Observe(data,n);
+                }
+            }
+            await from.CopyToAsync(to,65536).ConfigureAwait(false);
+        }
+        catch (Exception) {}
+        finally { try { output.Client.Shutdown(SocketShutdown.Send); } catch {} }
+    }
+
+    // 直接结束客户端会留下阻塞在 accept 的手机进程。只匹配原 transport 和本次随机 scid。
+    void Cleanup() {
+        var current=Mapping();
+        if (scid==null) return;
+        if (current==scid) Adb("forward --remove tcp:"+port);
+        string pattern="^app_process / com[.]genymobile[.]scrcpy[.]Server [^ ]+ scid="+scid+" ";
+        Adb("shell \"for pid in $(ps -A -o PID,ARGS | grep -E '^[ ]*[0-9]+ "+pattern.Substring(1)+"' | awk '{print $1}'); do "+
+            "ps -p $pid -o ARGS | grep -Eq '"+pattern+"' && kill $pid; done\"");
+    }
+}
+}
+'@ -ErrorAction Stop
+} catch {}
+
+$script:prepared = $null
+$script:retiring = [Collections.ArrayList]::new()
+
+function Cancel-PreparedCast {
+    if (!$script:prepared) { return }
+    $cast = $script:prepared.Cast
+    $script:prepared = $null
+    $cast.Cancel()
+    [void]$script:retiring.Add($cast)
+}
+
+function Update-PreparedCast {
+    foreach ($old in @($script:retiring)) {
+        if (!$old.Finished) { continue }
+        if ($old.CleanupFailed) { [void](Add-ErrorLog '快速启动' '连接已失效，未能确认手机端准备任务已清理。') }
+        $old.Client.Dispose()
+        [void]$script:retiring.Remove($old)
+    }
+    $state = $script:prepared
+    if (!$state -and !$script:prepareOnce) { return }
+    if ($script:mainFlow.Busy -or $script:closeState.InProgress) { return }
+    $snap = Get-LaunchSnapshot
+    $serial = $script:uiState.SelectedSerial
+    if ($state) {
+        if ($state.Cast.Failed -or $state.Cast.Finished -or $state.Cast.Client.HasExited -or
+            ![object]::ReferenceEquals($state.Snapshot,$snap) -or $state.Cast.Serial -cne $serial -or
+            $state.Settings -cne ($settings.Values -join [char]0)) {
+            Cancel-PreparedCast
+            return
+        }
+        return
+    }
+    if (!$snap -or !$serial -or !$snap.Transports[$serial] -or !$script:devInfo[$serial] -or $script:retiring.Count) { return }
+    $script:prepareOnce = $false
+    if ($settings.quickStart -notin @('cast','record') -or $scrcpyProcs.Count -or
+        $settings.showConsole -or $settings.extraArgs -or $settings.adbPath -or $settings.scrcpyPath -or
+        $env:ADB_SERVER_SOCKET -or $env:SCRCPY_SERVER_PATH -or !('Native.PreparedCast' -as [type])) { return }
+    $path = ''
+    if ($settings.quickStart -eq 'record') {
+        $target = Resolve-RecordingPath (Get-RecordingExtension)
+        if ($target.Mode -ne 'fixed') { return }
+        $path = $target.Path
+    }
+    $plan = New-ScreenLaunch $serial $path
+    # 这些选项可能在视频通道连接前改变手机设置或占用 USB，保留原启动流程。
+    if ($plan.Options -cmatch '^(-w|--show-touches|--power-off-on-close|--(keyboard|mouse)=aoa)$') { return }
+    Start-Scrcpy @plan -Prepare $snap -PreparedPath $path
+}
+
+# 后台录屏没有 SDL 窗口。只有收到完整关键帧且客户端已打开录制器才报告录屏中。
+# 普通启动不接管数据流，仅报告可核实的文件变化，不能把容器头当成视频帧。
+function Get-RecordingStatus {
+    param($Entry)
+    if ($Entry.StopInProgress) { return '正在停止录制' }
+    if (!$Entry.StartWatch) { return '' }
+    if ($Entry.Gate) {
+        if ($Entry.Gate.Failed) { return '录屏连接失败' }
+        if ($Entry.Gate.Frame -and $Entry.Gate.RecordingOpen) { return '' }
+        if ($Entry.StartWatch.Elapsed.TotalSeconds -ge 8) { return '尚未确认录屏，请检查手机' }
+        if ($Entry.Gate.RecordingOpen) { return '等待视频首帧' }
+    } elseif ($Entry.FileCheck.IsCompleted -and $Entry.FileCheck.Result) {
+        return '录屏文件已有写入'
+    } elseif ($Entry.StartWatch.Elapsed.TotalSeconds -ge 8) { return '尚未确认写入，请检查文件' }
+    return '正在启动录屏'
+}
+
+function Update-StartupStatus {
+    $pending = $false
+    foreach ($entry in @($scrcpyProcs)) {
+        if (!$entry.StartWatch -or $entry.StopInProgress -or (Test-ProcessExited $entry.Proc)) { continue }
+        $status = Get-RecordingStatus $entry
+        if ($entry.RecordStatus -cne $status) {
+            $entry.RecordStatus = $status
+            & $syncLiveSession
+            if (!$script:mainFlow.Busy -and !$script:closeState.InProgress) {
+                $name = [IO.Path]::GetFileName($entry.RecordPath)
+                if (!$status) { & $script:showTempHint "已收到视频，正在录制（$name）" $cGreen 5000 }
+                else { & $script:showTempHint "$status（$name）" $cMuted 5000 }
+            }
+        }
+        if (!$status -or $status -eq '录屏文件已有写入' -or (!$entry.Gate -and $entry.StartWatch.Elapsed.TotalSeconds -ge 32)) {
+            $entry.StartWatch = $null
+        } else { $pending = $true }
+    }
+    $state = $script:prepared
+    if ($script:prepareCard -and $script:prepareCard.State -ne $state) {
+        $card = $script:prepareCard.Button
+        if ($card.CardData.Sub -eq $script:prepareCard.Label) {
+            $card.CardData.Sub = $script:prepareCard.Original
+            $card.Invalidate()
+        }
+        $script:prepareCard = $null
+    }
+    if ($state) {
+        $card = if ($state.Cast.Path) { $btnRecord } else { $btnCastHero }
+        if (!$script:prepareCard) { $script:prepareCard = @{ State=$state; Button=$card; Original=$card.CardData.Sub } }
+        $label = if ($state.Cast.Ready) { '已预备 · 点击后才采集' } else { '预备中 · 可直接点击' }
+        if ($card.CardData.Sub -ne $label) {
+            $script:prepareCard.Label = $label
+            $card.CardData.Sub = $label
+            $card.Invalidate()
+        }
+    }
+    if (!$pending -and !$state -and !$script:prepareOnce -and !$script:retiring.Count) { $prepareTimer.Stop() }
+}
+
 function Start-Scrcpy {
     param(
         [string[]]$Options,
@@ -2560,7 +2981,8 @@ function Start-Scrcpy {
         [string]$StdoutFile,
         # 本窗口声音：Auto=同设备已有出声窗口时自动静音（默认）；On=强制出声；Off=强制静音
         [ValidateSet('Auto', 'On', 'Off')][string]$AudioMode = 'Auto',
-        [string]$ReconnectCameraZoom
+        [string]$ReconnectCameraZoom,
+        $Prepare, [string]$PreparedPath, $UsePrepared
     )
     $resizableBorderless = ($Options -ccontains '--window-borderless') -and (Test-ResizableBorderlessSupported)
     # 启动器生成的空占位参数应过滤，用户显式输入的 "" 则需要原样传下去。
@@ -2659,6 +3081,25 @@ function Start-Scrcpy {
     # Start-Process 数组传参不会给「含空格的参数」加引号——会把录屏路径 C:\My Videos\x.mp4 拆成多段、
     # 让 scrcpy 收到的 -r 路径残缺、录屏失败。这里自己给含空格/引号的参数补引号，整体作为命令行串传。
     $cmd = (@($clean | ForEach-Object { if ($_ -eq '' -or $_ -match '[\s"]') { Fm-WinArg $_ } else { $_ } }) -join ' ')
+    if ($Prepare) {
+        $channels = 1 + [int]($clean -cnotcontains '--no-audio') + [int]($clean -cnotcontains '--no-control')
+        try {
+            $cast = [Native.PreparedCast]::new($exe,$PSScriptRoot,$adb,$Prepare.Transports[$serial],$serial,$cmd,$PreparedPath,$channels)
+            $script:prepared = @{ Cast=$cast; Snapshot=$Prepare; Settings=($settings.Values -join [char]0) }
+        } catch { [void](Add-ErrorLog '快速启动' $_.Exception.Message) }
+        return
+    }
+    $gate = $null
+    if ($script:prepared) {
+        $state = $script:prepared
+        if ($UsePrepared -and [object]::ReferenceEquals($UsePrepared,$state.Snapshot) -and
+            [object]::ReferenceEquals($UsePrepared,(Get-LaunchSnapshot)) -and
+            $state.Settings -ceq ($settings.Values -join [char]0) -and $state.Cast.Command -ceq $cmd -and
+            $state.Cast.Ready -and $state.Cast.Activate()) {
+            $gate = $state.Cast
+            $script:prepared = $null
+        } else { Cancel-PreparedCast }
+    }
     # StderrFile：摄像头看门狗要靠 stderr 里的报错分类「被抢 / 带不动 / 不明原因」，只对摄像头会话把 stderr 落到文件。
     # scrcpy 是控制台程序：一旦 -RedirectStandardError（=UseShellExecute 关）就会继承本助手的控制台，退出时触发它
     # Windows 版自带的「Press Enter to continue…」暂停——进程卡着不退、还冒出黑窗，看门狗误判成异常又反复重开。
@@ -2677,7 +3118,7 @@ function Start-Scrcpy {
             $launch.RedirectStandardInput = Get-NulStdin
             if ($StdoutFile) { $launch.RedirectStandardOutput = $StdoutFile }
         }
-        $p = Start-Process @launch
+        $p = if ($gate) { $gate.Client } else { Start-Process @launch }
         if ($p -and $StderrFile -and $StdoutFile) {
             # Windows PowerShell 5.1 的重定向启动可能不保留进程句柄，进程退出后看门狗就读不到退出码。
             try { $null = $p.Handle } catch {}
@@ -2698,6 +3139,16 @@ function Start-Scrcpy {
     # Audio=本会话是否在电脑上出声（被自动静音的新会话记 false，供后续同设备会话判定「是否已有出声窗口」）
     if (-not $p) { return }
     $entry=[pscustomobject]@{ Proc=$p; Rec=[bool]$Recording; RecBg=[bool]($Recording -and -not $hasWindow); Serial=$serial; Audio=[bool]$playsAudio; TurnsScreenOff=$turnsScreenOff; Starting=$true; StopInProgress=$false; StopSignalSent=$false; Forced=$false; ExitReported=$false }
+    if ($gate) { $entry | Add-Member Gate $gate }
+    if ($Recording -and $prepareTimer -and $Options[2] -ceq '-r') {
+        $entry | Add-Member RecordPath $Options[3]
+        $entry | Add-Member RecordStatus '正在启动录屏'
+        $entry | Add-Member StartWatch ([Diagnostics.Stopwatch]::StartNew())
+        if (!$gate -and ('Native.PreparedCast' -as [type])) {
+            $entry | Add-Member FileCheck ([Native.PreparedCast]::WatchFile($Options[3],$p))
+        }
+        $prepareTimer.Start()
+    }
     if ($hasWindow -and -not $Recording -and -not $isCamera) {
         $entry | Add-Member MirrorWindow @{ Seen=$false; Closed=$false }
     }
@@ -2721,6 +3172,10 @@ function Start-Scrcpy {
         if ($settings.showConsole) { return }
         if ($script:showTempHint) { & $script:showTempHint '正在打开投屏窗口…' $cMuted $null; $script:hintHeld = $true }
         $windowResult = Wait-ScrcpyWindow $p $winTitle
+        if ($windowResult -eq 'timeout' -and $script:showTempHint) {
+            & $script:showTempHint '还没检测到投屏窗口，请检查手机或连接。' $cMuted 8000
+            $script:hintKeepAfterFlow=$true
+        }
         if ($entry.MirrorWindow -and $windowResult -eq 'shown') { $entry.MirrorWindow.Seen=$true }
         if ($windowResult -ne 'exited') { return }
         $code = try { $p.ExitCode } catch { '未知' }
@@ -2834,7 +3289,12 @@ function Release-ExitedProcess {
     if (-not $entries.Count -or @($entries | Where-Object { $_.Starting -or $_.StopInProgress }).Count) { return }
     $exitCode=$null; try { $exitCode=$Process.ExitCode } catch {}
     foreach ($entry in $entries) {
-        if ($entry.Rec -and -not $entry.Forced -and -not $entry.ExitReported -and $null -ne $exitCode -and $exitCode -ne 0) {
+        $failed = $null -ne $exitCode -and $exitCode -ne 0
+        if ($entry.Rec -and $entry.PSObject.Properties['Gate']) {
+            if (!$entry.Gate.Saved -or !$entry.Gate.Frame) { $failed=$true }
+            elseif ($entry.StopSignalSent) { $failed=$false }
+        }
+        if ($entry.Rec -and -not $entry.Forced -and -not $entry.ExitReported -and $failed) {
             [void](Add-ErrorLog '录屏异常结束' ("设备：{0}；退出码：{1}" -f $entry.Serial,$exitCode))
             if ($script:showTempHint -and -not $script:closeState.InProgress) {
                 & $script:showTempHint '录屏异常结束，请检查视频文件。' $cRed 12000
@@ -4353,7 +4813,11 @@ function Show-Settings {
     $tt.SetToolTip($txtAdbPath, 'adb.exe 路径。不填=优先用所选 scrcpy 旁边的 adb、没有再用自带的；填了也让 scrcpy 用同一个 adb。保存即时生效。')
     $tt.SetToolTip($txtScrcpyPath, 'scrcpy.exe 路径。不填=用自带的；想用电脑里别处 / 更新版的 scrcpy 时填。保存即时生效。')
 
+    $cbQuick = New-Combo @('关闭','预备投屏','预备录屏') @('off','cast','record') $settings.quickStart 110 262 150
+    $tt.SetToolTip($cbQuick, '回到主界面后预备 20 秒。点击前不采集画面和声音。录屏需设置保存目录。')
     $tabGen.Controls.AddRange(@(
+        (New-Lbl '快速启动：' 14 265), $cbQuick,
+        (New-Caption '预备 20 秒，点击后才采集。录屏需先设置保存目录。' 14 296),
         $chkLive,
         (New-Lbl '其它命令行参数（可选，一般不用填；多个用空格隔开）：' 14 52), $txtExtra, $lblExHint,
         $lblPathHdr, $lblAdbCap, $txtAdbPath, $btnAdbBrowse, $lblScrcpyCap, $txtScrcpyPath, $btnScrcpyBrowse))
@@ -4425,6 +4889,7 @@ function Show-Settings {
         $settings.recTimeLimit = [int]$nudTime.Value
         $settings.recBackground = $chkRecBg.Checked
         $settings.recDir     = $txtRecDir.Text.Trim()
+        $settings.quickStart = $cbQuick.Vals[$cbQuick.SelectedIndex]
         $settings.liveStatus = $chkLive.Checked
         $settings.autoConnect = $chkReconnect.Checked
         $settings.disconnectOnClose = $chkDisconnect.Checked
@@ -5842,12 +6307,18 @@ function Show-DeviceManager {
         $active = $sessions.Serials
         $mirroring = $sessions.Mirroring
         $backgroundRecordings = $sessions.Background
-        if ($OnlyIfChanged -and ($active -join "`n") -ceq ($state.Active -join "`n") -and
+        $bgStatus = @{}
+        foreach ($rec in $sessions.Recordings) {
+            if ($rec.RecBg -and $rec.RecordStatus) { $bgStatus[$rec.Serial] = $rec.RecordStatus }
+        }
+        $statusKey = $bgStatus.Values -join [char]0
+        if ($OnlyIfChanged -and $statusKey -ceq $state.BgStatusKey -and ($active -join "`n") -ceq ($state.Active -join "`n") -and
             ($mirroring -join "`n") -ceq ($state.Mirroring -join "`n") -and
             ($backgroundRecordings -join "`n") -ceq ($state.BackgroundRecordings -join "`n")) { return }
         $state.Active = $active
         $state.Mirroring = $mirroring
         $state.BackgroundRecordings = $backgroundRecordings
+        $state.BgStatusKey = $statusKey
         $focusedTag = $lv.FocusedItem.Tag
         $selectedSerials = @($lv.SelectedItems | ForEach-Object { $_.Tag.Serial } | Where-Object { $_ })
         $selectedGroups = @($lv.SelectedItems | ForEach-Object { $_.Tag.GroupKey } | Where-Object { $_ })
@@ -5878,7 +6349,10 @@ function Show-DeviceManager {
                         if (-not $members.Count) { continue }
                         $type = if ($wireless) { 'Wi-Fi' } else { 'USB' }
                         if (@($members | Where-Object { $state.Mirroring -contains $_ }).Count) { $type += ' ▶ 投屏中' }
-                        elseif (@($members | Where-Object { $backgroundRecordings -contains $_ }).Count) { $type += ' 后台录屏中' }
+                        elseif (@($members | Where-Object { $backgroundRecordings -contains $_ }).Count) {
+                            $bg = $members | Where-Object { $bgStatus[$_] } | Select-Object -First 1
+                            $type += $(if ($bg) { " $($bgStatus[$bg])" } else { ' 后台录屏中' })
+                        }
                         $type
                     }
                     [void]$parent.SubItems.Add($connectionStatus -join ' / ')
@@ -5899,6 +6373,7 @@ function Show-DeviceManager {
                     $sys = if ($info.Ver -gt 0) { "Android $($info.Ver)" } else { '' }
                     $typ = $(if ($wl) { '无线' } else { 'USB' }) + $(if ($sys) { " · $sys" } else { '' })
                     if ($state.Mirroring -contains $s) { $typ += '  ▶ 投屏中' }
+                    elseif ($bgStatus[$s]) { $typ += "  $($bgStatus[$s])" }
                     elseif ($backgroundRecordings -contains $s) { $typ += '  后台录屏中' }
                     if (Test-AutoConnectExcluded $s) { $typ += '  ⊘ 不自动连' }
                     [void]$it.SubItems.Add($typ)
@@ -8604,6 +9079,7 @@ try {
         $sessions = Get-SessionView
         $activeProcs = $sessions.Active
         $recCount = $sessions.Recordings.Count
+        $recStatus = if ($recCount -eq 1) { $sessions.Recordings[0].RecordStatus }
         $hasBgRec = $sessions.Background.Count -gt 0
         $ring = $script:phoneRing
         $ringActive = ($null -ne $ring -and -not $ring.Finished)
@@ -8617,11 +9093,14 @@ try {
                 $firstName = if ($firstSerial) { Get-FriendlyName $firstSerial -CachedOnly } else { '设备' }
                 if ($activeProcs.Count -eq 1) {
                     if ($recCount -gt 0) {
-                        $sessText = $(if ($hasBgRec) { "后台录屏中 · $firstName" } else { "录屏中 · $firstName" })
+                        $sessText = $(if ($recStatus) { "$recStatus · $firstName" } elseif ($hasBgRec) { "后台录屏中 · $firstName" } else { "录屏中 · $firstName" })
                     } elseif ($camCount -gt 0) {
                         $sessText = "摄像头运行中 · $firstName"
                     } else {
-                        $sessText = "投屏中 · $firstName"
+                        $sessText = if ($activeProcs[0].MirrorWindow -and (!$activeProcs[0].MirrorWindow.Seen -or
+                            ($activeProcs[0].Gate -and !($activeProcs[0].Gate.Frame -and $activeProcs[0].Gate.Texture)))) {
+                            "等待投屏画面 · $firstName"
+                        } else { "投屏中 · $firstName" }
                     }
                 } else {
                     $sessText = $(if ($recCount -gt 0) { "运行中 · 共 $($activeProcs.Count) 个会话（含录屏）" } else { "运行中 · 共 $($activeProcs.Count) 个会话" })
@@ -8650,12 +9129,13 @@ try {
             $tt.SetToolTip($btnQuickStop, '停止当前全部投屏、录制和摄像头会话。')
         }
         $recActive = ($recCount -gt 0)
-        if ($recActive -ne $script:recCardState.Active -or $hasBgRec -ne $script:recCardState.Bg) {
+        if ($recActive -ne $script:recCardState.Active -or $hasBgRec -ne $script:recCardState.Bg -or $recStatus -ne $script:recCardState.Status) {
+            $script:recCardState.Status = $recStatus
             $script:recCardState.Active = $recActive
             $script:recCardState.Bg = $hasBgRec
             if ($recActive) {
                 $btnRecord.CardData.Title = '停止录制'
-                $btnRecord.CardData.Sub = if ($hasBgRec) { '后台录屏中 · 仅停录屏' } else { '正在录屏 · 仅停录屏' }
+                $btnRecord.CardData.Sub = if ($recStatus) { $recStatus } elseif ($hasBgRec) { '后台录屏中 · 仅停录屏' } else { '正在录屏 · 仅停录屏' }
                 $btnRecord.CardData.Glyph = 'stop'
                 $btnRecord.CardData.Accent = $true
                 $btnRecord.Text = '停止录制'
@@ -8672,7 +9152,7 @@ try {
         }
         if ($tray) {
             $trayText = if ($recActive) {
-                if ($hasBgRec) { 'scrcpy 投屏助手 · 后台录屏中' } else { 'scrcpy 投屏助手 · 录屏中' }
+                if ($recStatus) { "scrcpy 投屏助手 · $recStatus" } elseif ($hasBgRec) { 'scrcpy 投屏助手 · 后台录屏中' } else { 'scrcpy 投屏助手 · 录屏中' }
             } elseif ($activeProcs.Count -gt 0) {
                 'scrcpy 投屏助手 · 投屏运行中'
             } else {
@@ -8982,6 +9462,8 @@ try {
     $btnSettings.Add_Click({
         Invoke-MainFlow ({ Show-Settings $form })
         if ($syncCapsules) { & $syncCapsules }
+        $script:prepareOnce = !$script:prepared -and $settings.quickStart -ne 'off'
+        if ($script:prepareOnce) { $prepareTimer.Start() }
         if ($script:deviceFeed.Path -ne $adb) { & $updateStatus }
     })
     $btnFiles.Add_Click({ Invoke-MainFlow -WithDevices -Source $btnFiles ({
@@ -9253,6 +9735,7 @@ try {
         if ($target.Ok) {
             $plan = New-ScreenLaunch $target.Serial
             if (!(Test-LaunchTarget $snapshot $target.Serial)) { return }
+            if ($script:prepared) { $plan.UsePrepared = $snapshot }
             Start-Scrcpy @plan
             & $syncLiveSession
         }
@@ -9531,6 +10014,11 @@ try {
             $recPath = ''
             if ($recTarget.Mode -eq 'fixed') {
                 $recPath = $recTarget.Path
+                $reserved = $script:prepared.Cast.Path
+                if ($reserved -and $script:prepared.Cast.Ready -and $script:prepared.Cast.Serial -ceq $tgt.Serial -and
+                    $script:prepared.Settings -ceq ($settings.Values -join [char]0) -and !(Test-Path -LiteralPath $reserved)) {
+                    $recPath = $reserved
+                }
             } else {
                 if ($recTarget.Mode -eq 'missing') {
                     [System.Windows.Forms.MessageBox]::Show("设置的录制保存目录不存在：`n$($recTarget.Dir)`n`n请在接下来的窗口中手动选择保存位置。", '录制屏幕', 'OK', 'Warning') | Out-Null
@@ -9561,12 +10049,14 @@ try {
             }
             $plan = New-ScreenLaunch $tgt.Serial $recPath
             if (!(Test-LaunchTarget $snapshot $tgt.Serial)) { return }
+            if ($script:prepared) { $plan.UsePrepared = $snapshot }
             $newRec=Start-Scrcpy @plan
             $recStarted=($newRec -and -not (Test-ProcessExited $newRec))
             if ($recStarted) {
                 $recName = [System.IO.Path]::GetFileName($recPath)
-                $recTip = if ($settings.recBackground) { "● 后台录制中（$recName）· 点「停止录制」可结束" } else { "● 录制中（$recName）· 关窗或点「停止录制」可结束" }
-                & $script:showTempHint $recTip $cGreen
+                $current = @($scrcpyProcs | Where-Object { $_.Proc -eq $newRec }) | Select-Object -First 1
+                $recTip = if ($current.RecordStatus) { $current.RecordStatus } else { '录屏会话已启动' }
+                & $script:showTempHint "$recTip（$recName）· 点「停止录制」可结束" $cMuted
                 $script:hintKeepAfterFlow = $true
                 & $syncLiveSession
             }
@@ -9593,7 +10083,16 @@ try {
     # 设备状态轮询与运行中会话同步：仅在窗口处于前台时进行；最小化/失焦自动暂停，省电省资源
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 8000
+    $prepareTimer = New-Object System.Windows.Forms.Timer
+    $prepareTimer.Interval = 150
+    $prepareTimer.Add_Tick({
+        Update-PreparedCast
+        Update-StartupStatus
+    })
     $onDeviceChange = [Action]{
+        Cancel-PreparedCast
+        $script:prepareOnce = $settings.quickStart -ne 'off' -and $form.ContainsFocus
+        if ($script:prepareOnce) { $prepareTimer.Start() }
         if (!$script:deviceFeed -or $script:deviceScanState.Closing -or $form.IsDisposed) { return }
         $script:devInfo.Clear()
         $script:camSizesCache.Clear()
@@ -9775,15 +10274,20 @@ try {
 
     # 激活事件仅排队查询，资源管理器可以立即处理还原窗口的消息。
     $form.Add_Activated({
+        $script:prepareOnce = !$script:prepared -and $settings.quickStart -ne 'off'
+        if ($script:prepareOnce) { $prepareTimer.Start() }
         & $updateStatus
         if ($settings.liveStatus -or $settings.autoConnect) { $timer.Start() } else { $timer.Stop() }
     })
-    $form.Add_Deactivate({ $timer.Stop() })
+    $form.Add_Deactivate({ $timer.Stop(); $script:prepareOnce=$false; Cancel-PreparedCast })
     $form.Add_FormClosing({
         param($sender,$eventArgs)
+        Cancel-PreparedCast
         Request-AppClose $sender $eventArgs $updateStatus
     })
     $form.Add_FormClosed({
+        $prepareTimer.Stop(); $prepareTimer.Dispose()
+        foreach ($pending in $script:retiring) { if ($pending.Finished) { $pending.Client.Dispose() } }
         if ($script:textInputWatch) { $script:textInputWatch.Stop(); $script:textInputWatch.Dispose(); $script:textInputWatch = $null }
         try { [Native.Win]::StopBorderlessMove() } catch {}
     })
