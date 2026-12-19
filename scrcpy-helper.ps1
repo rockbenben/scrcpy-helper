@@ -917,6 +917,12 @@ try {
             [Reflection.MethodAttributes]'Public, Static, PinvokeImpl', [Reflection.CallingConventions]::Standard,
             [int], @([string]),
             [Runtime.InteropServices.CallingConvention]::Winapi, [Runtime.InteropServices.CharSet]::Unicode)
+        $_allow = $_tb.DefinePInvokeMethod(
+            'AllowSetForegroundWindow', 'user32.dll',
+            [Reflection.MethodAttributes]'Public, Static, PinvokeImpl', [Reflection.CallingConventions]::Standard,
+            [bool], @([uint32]),
+            [Runtime.InteropServices.CallingConvention]::Winapi, [Runtime.InteropServices.CharSet]::Auto)
+        $_allow.SetImplementationFlags([Reflection.MethodImplAttributes]::PreserveSig)
         [void]$_tb.CreateType()
     }
     [Native.ShellEmit]::SetCurrentProcessExplicitAppUserModelID($appId) | Out-Null
@@ -929,16 +935,20 @@ $script:actEventName = 'rockbenben.scrcpyHelper.activate'   # 命名事件：后
 $script:isFirstInstance = $true
 try { $script:appMutex = New-Object System.Threading.Mutex($true, 'rockbenben.scrcpyHelper.singleton', [ref]$script:isFirstInstance) } catch { $script:isFirstInstance = $true }
 if (-not $script:isFirstInstance) {
-    Initialize-NativeTypes
     # 已有实例：核心思路——让"已在运行的那个实例激活它自己的窗口"（进程激活自己的窗口远比外部进程抢前台可靠）。
     # 本次(后启动的)实例先 AllowSetForegroundWindow(ASFW_ANY) 把抢前台权限授权出去，再 Set 命名事件通知对方，然后退出。
-    try { [void][Native.Win]::AllowSetForegroundWindow([uint32]::MaxValue) } catch {}   # ASFW_ANY = -1：允许任意进程设置前台（授权给第一实例）
+    try { [void][Native.ShellEmit]::AllowSetForegroundWindow([uint32]::MaxValue) }
+    catch {
+        Initialize-NativeTypes
+        try { [void][Native.Win]::AllowSetForegroundWindow([uint32]::MaxValue) } catch {}
+    }
     $signaled = $false
     try {
         $evt = [System.Threading.EventWaitHandle]::OpenExisting($script:actEventName)
         [void]$evt.Set(); $evt.Dispose(); $signaled = $true
     } catch {}
     if (-not $signaled) {
+        if (-not ('Native.Win' -as [type])) { Initialize-NativeTypes }
         # 事件还没建好（第一实例刚启动中）→ 退回自己找窗口：先试抢前台，不成再用"最小化+还原"兜底（还原自最小化是被允许的前台切换，必成）。
         try {
             $h = [Native.Win]::FindWindow($null, 'scrcpy 投屏助手')
@@ -2554,25 +2564,36 @@ function Format-VersionSummary {
     return ''
 }
 
-Load-Settings
-Resolve-Tools
-
-# 找不到 scrcpy.exe 时不直接退出——否则若有人删了自带的、又从没设过自定义路径，就永远够不到「设置」去指定它。
-# 改为当场让用户选一次 scrcpy.exe 的位置：选了有效的就存进设置、重解析后继续进入助手；没选/取消才退出。
-if (-not (Test-Path -LiteralPath $exe)) {
-    $msg = "没找到 scrcpy.exe。`n`n正常情况下它应和本程序放在同一个文件夹里。`n如果你想用电脑里别处的 scrcpy，可点「是」选择它的位置。`n（选好后会记住，下次直接用；也可随时在「设置 > 通用」里改。）"
-    if ([System.Windows.Forms.MessageBox]::Show($msg, 'scrcpy 投屏助手', 'YesNo', 'Warning') -eq 'Yes') {
-        $ofd = New-Object System.Windows.Forms.OpenFileDialog
-        $ofd.Filter = 'scrcpy.exe|scrcpy.exe|可执行文件 (*.exe)|*.exe|所有文件 (*.*)|*.*'
-        $ofd.Title = '选择 scrcpy.exe'
-        if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-            $settings.scrcpyPath = $ofd.FileName; Save-Settings; Resolve-Tools
+function Start-SettingsLoad {
+    if (-not (Test-Path -LiteralPath $cfgPath)) { return }
+    $worker = [powershell]::Create()
+    try {
+        $fields = 'cfgPath','defaults','settings','customApps','knownDevices','deviceNames',
+                  'camResByDevice','hiddenBuiltInApps','appFavoriteOrder','autoConnectExclude'
+        $code = 'param($' + ($fields -join ',$') + ')'
+        foreach ($name in 'Test-SettingsZoom','Convert-SettingsValue','Load-Settings') {
+            $code += "`nfunction $name { $((Get-Item "function:$name").Definition) }"
         }
+        [void]$worker.AddScript($code + "`nLoad-Settings`n[bool]`$script:preserveUnreadableSettings")
+        foreach ($field in $fields) { [void]$worker.AddArgument((Get-Variable -Name $field -ValueOnly)) }
+        return @{ Worker=$worker; Async=$worker.BeginInvoke() }
+    } catch {
+        $worker.Dispose()
+        throw
     }
-    if (-not (Test-Path -LiteralPath $exe)) {   # 仍然没有（没选/取消）→ 才退出
-        [System.Windows.Forms.MessageBox]::Show("仍未找到 scrcpy.exe，助手退出。`n可把 scrcpy.exe 放到本程序同一文件夹，或重开后按提示选择它的位置。", 'scrcpy 投屏助手') | Out-Null
-        return
-    }
+}
+
+function Complete-SettingsLoad {
+    param($Job)
+    if (!$Job) { return }
+    try {
+        $loaded = $Job.Worker.EndInvoke($Job.Async)
+        if ($Job.Worker.HadErrors -or $loaded.Count -ne 1) { throw '设置加载失败' }
+        $script:preserveUnreadableSettings = [bool]$loaded[0]
+    } catch {
+        $script:autoConnectExclude.Clear()
+        Load-Settings
+    } finally { $Job.Worker.Dispose(); $Job.Worker = $null }
 }
 
 # ---------------- 参数拼接 ----------------
@@ -9051,21 +9072,13 @@ function Start-NativeInit {
 
 try {
     try { $nativeInit = Start-NativeInit } catch { Initialize-NativeTypes }
+    try { $settingsJob = Start-SettingsLoad } catch { Load-Settings }
     # ---------------- 主窗口（方案 A：设备中心 · 卡片工作台 + 宣纸墨印 2.0） ----------------
     $form = New-Object System.Windows.Forms.Form
     Set-DpiScale $form   # 高 DPI 清晰化：Load 时按真实 DPI 等比放大
     Enable-DoubleBuffer $form
     $form.Text = 'scrcpy 投屏助手'
     $form.ClientSize = New-Object System.Drawing.Size(540, 428)
-    # 记住上次的位置：存过且仍落在可见屏幕范围内就沿用，否则居中（换了显示器/分辨率也不会跑到屏幕外）
-    $savedX = [int]$settings.winX; $savedY = [int]$settings.winY
-    $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
-    if (-not ($savedX -eq -1 -and $savedY -eq -1) -and $savedX -ge $vs.Left -and $savedX -le ($vs.Right - 120) -and $savedY -ge $vs.Top -and $savedY -le ($vs.Bottom - 60)) {
-        $form.StartPosition = 'Manual'
-        $form.Location = New-Object System.Drawing.Point($savedX, $savedY)
-    } else {
-        $form.StartPosition = 'CenterScreen'
-    }
     $form.FormBorderStyle = 'FixedSingle'
     $form.MaximizeBox = $false
     $form.BackColor = $cPaper
@@ -9254,6 +9267,37 @@ try {
     $btnCastHero     = New-ActionCard '开始投屏' '连上手机后即可一键投屏' 'play' 20 122 294 68 -Primary
     $btnWirelessHero = New-ActionCard '无线连接…' '配对码 / IP / 切无线' 'wifi' 326 122 194 68
     $form.Controls.AddRange(@($btnCastHero, $btnWirelessHero))
+
+    Complete-SettingsLoad $settingsJob
+    Resolve-Tools
+
+    # 找不到 scrcpy.exe 时不直接退出——否则若有人删了自带的、又从没设过自定义路径，就永远够不到「设置」去指定它。
+    # 改为当场让用户选一次 scrcpy.exe 的位置：选了有效的就存进设置、重解析后继续进入助手；没选/取消才退出。
+    if (-not (Test-Path -LiteralPath $exe)) {
+        $msg = "没找到 scrcpy.exe。`n`n正常情况下它应和本程序放在同一个文件夹里。`n如果你想用电脑里别处的 scrcpy，可点「是」选择它的位置。`n（选好后会记住，下次直接用；也可随时在「设置 > 通用」里改。）"
+        if ([System.Windows.Forms.MessageBox]::Show($msg, 'scrcpy 投屏助手', 'YesNo', 'Warning') -eq 'Yes') {
+            $ofd = New-Object System.Windows.Forms.OpenFileDialog
+            $ofd.Filter = 'scrcpy.exe|scrcpy.exe|可执行文件 (*.exe)|*.exe|所有文件 (*.*)|*.*'
+            $ofd.Title = '选择 scrcpy.exe'
+            if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                $settings.scrcpyPath = $ofd.FileName; Save-Settings; Resolve-Tools
+            }
+        }
+        if (-not (Test-Path -LiteralPath $exe)) {   # 仍然没有（没选/取消）→ 才退出
+            [System.Windows.Forms.MessageBox]::Show("仍未找到 scrcpy.exe，助手退出。`n可把 scrcpy.exe 放到本程序同一文件夹，或重开后按提示选择它的位置。", 'scrcpy 投屏助手') | Out-Null
+            return
+        }
+    }
+
+    # 记住上次的位置：存过且仍落在可见屏幕范围内就沿用，否则居中（换了显示器/分辨率也不会跑到屏幕外）
+    $savedX = [int]$settings.winX; $savedY = [int]$settings.winY
+    $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    if (-not ($savedX -eq -1 -and $savedY -eq -1) -and $savedX -ge $vs.Left -and $savedX -le ($vs.Right - 120) -and $savedY -ge $vs.Top -and $savedY -le ($vs.Bottom - 60)) {
+        $form.StartPosition = 'Manual'
+        $form.Location = New-Object System.Drawing.Point($savedX, $savedY)
+    } else {
+        $form.StartPosition = 'CenterScreen'
+    }
 
     # 快捷偏好胶囊栏（与设置实时同步保存）
     $btnCapAudio      = New-CapsuleBtn '传声音'       20  202 74 28 $settings.audioOn
@@ -10732,5 +10776,6 @@ catch {
     [System.Windows.Forms.MessageBox]::Show("启动出错：`n$($_.Exception.Message)", 'scrcpy 投屏助手') | Out-Null
 }
 finally {
+    if ($settingsJob.Worker) { $settingsJob.Worker.Dispose() }
     if ($nativeInit.Worker) { $nativeInit.Worker.Dispose() }
 }

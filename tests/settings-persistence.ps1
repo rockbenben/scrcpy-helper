@@ -7,7 +7,7 @@ $assignment = $ast.Find({ param($node)
     $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$defaults'
 }, $true)
 . ([scriptblock]::Create($assignment.Extent.Text))
-foreach ($name in @('Load-Settings','Save-Settings','Format-Json','Convert-SettingsValue','Test-SettingsZoom','Get-CamZoom')) {
+foreach ($name in @('Load-Settings','Start-SettingsLoad','Complete-SettingsLoad','Save-Settings','Format-Json','Convert-SettingsValue','Test-SettingsZoom','Get-CamZoom')) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
     }, $true)
@@ -62,7 +62,7 @@ $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('scrcpy-settings-' + [guid]::N
 $cfgPath = Join-Path $testRoot 'settings.json'
 try {
     Reset-SettingsState
-    Load-Settings
+    Complete-SettingsLoad (Start-SettingsLoad)
     Check ($settings.ndMode -ceq 'portrait' -and $settings.ndFixed -eq $true) 'First launch did not default to a fixed portrait display'
     Check ($settings.maxFps -eq 60) 'Fresh settings should cap at 60 fps'
     [IO.File]::WriteAllText($cfgPath, '{"maxFps":0}')
@@ -128,7 +128,13 @@ try {
 }
 '@
     [IO.File]::WriteAllText($cfgPath, $mixed)
-    Load-Settings
+    $job = Start-SettingsLoad
+    Check ($null -ne $job) 'No background settings load started'
+    & {
+        function Load-Settings { throw 'Valid settings unexpectedly required synchronous fallback' }
+        Complete-SettingsLoad $job
+    }
+    Check (!$job.Worker) 'Settings worker was not released'
     Check-ValidSettings
     Check (([IO.File]::ReadAllText($cfgPath)) -ceq $mixed) 'Load unexpectedly rewrote the configuration'
     Save-Settings
@@ -154,7 +160,7 @@ try {
         Reset-SettingsState
         [IO.File]::WriteAllText($cfgPath, $raw, [Text.UTF8Encoding]::new($true))
         $original = [Convert]::ToBase64String([IO.File]::ReadAllBytes($cfgPath))
-        Load-Settings
+        Complete-SettingsLoad (Start-SettingsLoad)
         Check ($settings.maxSize -eq $defaults.maxSize) 'Non-object or unreadable file was loaded'
         Save-Settings
         $backups = @(Get-ChildItem -LiteralPath $testRoot -Filter 'settings.json.unreadable-*.bak')
