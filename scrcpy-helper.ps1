@@ -11,19 +11,9 @@ $releaseUrl = 'https://github.com/rockbenben/scrcpy-helper/releases/latest'
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-Add-Type -AssemblyName Microsoft.VisualBasic
 
-# 高 DPI 清晰化：必须在创建任何窗口之前声明进程 DPI 感知，否则 Windows 会把 96DPI 画面整体位图放大 → 文字发虚。
-# 只声明感知还不够——本脚本布局全是写死像素坐标，声明后窗体会按原始像素在高分屏上显示（清晰但偏小），
-# 需配合各窗体的 Set-DpiScale（见 New-Dialog 弹窗 / 主窗 $form）在 Load 时按真实 DPI 等比放大。
-#
-# 特意选「系统级 DPI 感知（System-Aware）」而非 Per-Monitor：本脚本跑在 powershell 宿主、无 app.config，
-# WinForms 不会处理跨屏的 WM_DPICHANGED 重新布局。若用 Per-Monitor，把窗口从 150% 主屏拖到 125% 副屏时，
-# 系统会按 125% 缩小窗框、但控件仍是 150% 的布局 → 界面被截断。改用 System-Aware：窗口一生只按主屏 DPI 布局一次，
-# 拖到别的 DPI 屏时由系统整幅位图缩放（副屏略微发软但绝不截断），是本场景最稳的取舍。
-# 逐级兜底：System-Aware 上下文（Win10 1607+）→ 旧的系统级感知（Win8.1+）→ 最旧的 SetProcessDPIAware（Vista+）。任何异常都吞掉、不阻断启动。
-try {
-    Add-Type -Namespace Native -Name Dpi -MemberDefinition @'
+function Initialize-NativeTypes {
+    $dpiMembers = @'
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(System.IntPtr value);
 [System.Runtime.InteropServices.DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int value);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -32,70 +22,9 @@ try {
 [System.Runtime.InteropServices.DllImport("gdi32.dll")] public static extern int GetDeviceCaps(System.IntPtr hdc, int index);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern int ReleaseDC(System.IntPtr hwnd, System.IntPtr hdc);
 '@
-    $ok = $false
-    # DPI_AWARENESS_CONTEXT_SYSTEM_AWARE = -2
-    try { $ok = [Native.Dpi]::SetProcessDpiAwarenessContext([System.IntPtr](-2)) } catch {}
-    # PROCESS_SYSTEM_DPI_AWARE = 1
-    if (-not $ok) { try { [void][Native.Dpi]::SetProcessDpiAwareness(1); $ok = $true } catch {} }
-    if (-not $ok) { try { [void][Native.Dpi]::SetProcessDPIAware() } catch {} }
-} catch {}
 
-[System.Windows.Forms.Application]::EnableVisualStyles()
-
-# UI 线程事件处理器里的漏网异常：默认会弹 .NET Framework 的「未经处理的异常」模态窗（还带「退出」按钮，
-# 一点就把助手整个杀掉、收尾代码全跳过）。改为记到脚本旁的错误日志里、程序照常继续，用户不被打断还留下线索。
-# 但 PipelineStoppedException 例外：它不是程序出错，而是「某个 Timer 的 tick 想在一个已经跑着脚本块的线程上
-# 再开一条管道」被 PowerShell 拒绝——典型场景是模态框开着的时候看门狗/提示还原定时器跳了一下。
-# 被拒的只是这一次 tick，定时器照旧按间隔继续跳（模态框一关就正常执行），所以既没丢状态也没卡死。
-# 记进日志反而会把真正的异常淹掉，故直接放过。
-[System.Windows.Forms.Application]::add_ThreadException([System.Threading.ThreadExceptionEventHandler]{
-    param($s, $e)
-    try {
-        if ($e.Exception -is [System.Management.Automation.PipelineStoppedException]) { return }
-        $logPath = Join-Path $PSScriptRoot '投屏助手-错误日志.txt'
-        if ((Test-Path -LiteralPath $logPath) -and ((Get-Item -LiteralPath $logPath).Length -gt 262144)) { Remove-Item -LiteralPath $logPath -Force }   # 日志封顶 256KB，超了重头记
-        $verTag = if (-not $appVersion) { '' } elseif ($appVersion -ceq 'dev') { ' [dev]' } else { " [v$appVersion]" }
-        Add-Content -LiteralPath $logPath -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')]$verTag $($e.Exception)`r`n" -Encoding UTF8
-    } catch {}
-})
-
-# scrcpy 4.0 的命令行输出是 UTF-8；Windows PowerShell 默认按系统 OEM 码页解码，会把中文
-# （如「更多应用」里 --list-apps 列出的 App 中文名）读成乱码。统一按 UTF-8 解码原生命令输出。
-try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
-
-# 任务栏图标 / 通知身份：把本进程标识成自己的 App，而不是跟着宿主 powershell.exe 走，
-# 否则任务栏按钮沿用 PowerShell 的蓝色图标，托盘通知顶部的应用名也是乱的。
-# 必须满足两点，缺一通知身份行就会出问题：
-# 1) P/Invoke 必须显式 CharSet.Unicode——该 API 只有 Unicode 版本，漏写时按 ANSI 封送，
-#    系统把单字节串当 UTF-16 读，进程 AUMID 会变成乱码（通知顶部显示一堆汉字乱码，实测）。
-# 2) AUMID 要在 HKCU 注册显示名，否则通知顶部只能显示裸的 AUMID 字符串。
-# 用 Reflection.Emit 在内存里发出 P/Invoke，不走 Add-Type/csc（后者在部分管控机上编译失败）。
-try {
-    $appId = 'rockbenben.scrcpyHelper'
-    try {
-        $aumidKey = "HKCU:\Software\Classes\AppUserModelId\$appId"
-        if (-not (Test-Path -LiteralPath $aumidKey)) { New-Item -Path $aumidKey -Force | Out-Null }
-        New-ItemProperty -Path $aumidKey -Name DisplayName -Value 'scrcpy 投屏助手' -PropertyType String -Force | Out-Null
-    } catch {}
-    if (-not ('Native.ShellEmit' -as [type])) {
-        $_asm = [AppDomain]::CurrentDomain.DefineDynamicAssembly(
-            (New-Object Reflection.AssemblyName('scrcpyHelperNative')), [Reflection.Emit.AssemblyBuilderAccess]::Run)
-        $_mod = $_asm.DefineDynamicModule('scrcpyHelperNative')
-        $_tb = $_mod.DefineType('Native.ShellEmit', [Reflection.TypeAttributes]'Public, Class, Sealed, Abstract')
-        [void]$_tb.DefinePInvokeMethod(
-            'SetCurrentProcessExplicitAppUserModelID', 'shell32.dll',
-            [Reflection.MethodAttributes]'Public, Static, PinvokeImpl', [Reflection.CallingConventions]::Standard,
-            [int], @([string]),
-            [Runtime.InteropServices.CallingConvention]::Winapi, [Runtime.InteropServices.CharSet]::Unicode)
-        [void]$_tb.CreateType()
-    }
-    [Native.ShellEmit]::SetCurrentProcessExplicitAppUserModelID($appId) | Out-Null
-} catch {}
-
-# 控制台信号 API：关闭 / 停止时给「录制中」的 scrcpy 发 Ctrl+C 让它优雅收尾（见 Stop-ScrcpyGraceful）。
-# 「后台录制」带 --no-window，没有窗口可 CloseMainWindow，只能靠这个信号，否则直接 Kill 会截断 mp4（尾原子没写、文件打不开）。
-try {
-    Add-Type -Namespace Native -Name ConIO -MemberDefinition @'
+    # 后台录制没有窗口可 CloseMainWindow，Stop-ScrcpyGraceful 用 Ctrl+C 让 scrcpy 写完 mp4。
+    $conMembers = @'
 [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)] public static extern bool AttachConsole(uint dwProcessId);
 [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)] public static extern uint GetConsoleProcessList([System.Runtime.InteropServices.Out] uint[] processList, uint processCount);
 [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)] public static extern bool FreeConsole();
@@ -105,15 +34,8 @@ try {
 [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(System.IntPtr hObject);
 [System.Runtime.InteropServices.DllImport("ntdll.dll")] public static extern int NtQueryInformationProcess(System.IntPtr hProcess, int processInformationClass, System.IntPtr[] processInformation, int processInformationLength, out int returnLength);
 '@
-} catch {}
-
-# 单实例：已在运行就把已开的窗口拉到最前，然后退出本次启动——双击 .bat 多次不再叠开多个助手。
-# 多开的害处：两套 8s 轮询/自动连接白耗资源；更糟的是两个进程会同时写 投屏助手-设置.json、互相覆盖对方刚存的设备/设置。
-# 用命名 Mutex 判定"是否首个实例"；不是则找到已有主窗口（按标题）拉到前台再退出。任何异常都按"首个实例"放行，绝不因守卫本身挡住启动。
-$script:actEventName = 'rockbenben.scrcpyHelper.activate'   # 命名事件：后启动的实例用它通知已在运行的实例"激活你的窗口"
-try {
     # FindWindow 必须指定 CharSet=Unicode（走 FindWindowW）：默认 ANSI 编组中文标题在非中文系统码页下匹配不到、返回 0。
-    Add-Type -Namespace Native -Name Win -MemberDefinition @'
+    $winMembers = @'
 [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern System.IntPtr FindWindow(string lpClassName, string lpWindowName);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr hWnd);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr hWnd, int nCmdShow);
@@ -528,7 +450,472 @@ private static System.IntPtr HandleMoveGesture(int code, System.IntPtr message, 
     return CallNextHookEx(System.IntPtr.Zero, code, message, data);
 }
 '@
+
+    # 原版客户端先连接本机端口。准备时撤下 adb 转发，只有主按钮确认后才允许接通手机。
+    # 线程只处理进程、套接字和事件，不进入 PowerShell 或访问控件。编译受限时仍走普通启动。
+    $castSource = @'
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Diagnostics;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Runtime.InteropServices;
+
+namespace Native {
+// 只保留每路最后一次采样。实际纹理反映硬解回退后的结果，不能从启动选项推断。
+public sealed class CastMetrics {
+    readonly object sync = new object();
+    readonly Stopwatch age = new Stopwatch();
+    string fps, texture, decoder;
+    public volatile string Renderer;
+
+    public void ReadLine(string line) {
+        if (line == null || !line.StartsWith("INFO: ")) return;
+        lock (sync) {
+            if (line.StartsWith("INFO: Renderer: ")) {
+                Renderer = line.Substring("INFO: Renderer: ".Length);
+                return;
+            }
+            var rate = Regex.Match(line, @"^INFO: (\d+) fps(?: |$)");
+            if (rate.Success) {
+                fps = rate.Groups[1].Value;
+                age.Restart();
+            } else if (line == "INFO: FPS counter stopped") {
+                age.Reset();
+            } else {
+                var size = Regex.Match(line, @"^INFO: Texture(?: \((D3D11VA)\))?: (\d+x\d+)$");
+                if (size.Success) {
+                    // D3D11VA 输出的纹理可能包含为对齐补齐的像素，不能当成可见画面尺寸。
+                    texture = size.Groups[2].Value.Replace('x', '×');
+                    decoder = size.Groups[1].Value;
+                }
+            }
+        }
+    }
+
+    bool HasSample { get { return age.IsRunning && age.ElapsedMilliseconds < 4000; } }
+
+    public string FrameRate {
+        get { lock (sync) { return !HasSample ? "等待采样" : fps == "0" ? "暂无新帧" : fps + " FPS"; } }
+    }
+
+    public string Summary {
+        get {
+            lock (sync) {
+                if (texture == null) return FrameRate;
+                return FrameRate + (decoder.Length > 0 ? " · 硬件解码" : " · 软件解码");
+            }
+        }
+    }
+
+    public string Details {
+        get {
+            lock (sync) {
+                string details = HasSample ? fps + " FPS" : "等待采样";
+                if (texture != null)
+                    details += " · 纹理尺寸 " + texture + (decoder.Length > 0 ? " · " + decoder + " 硬解" : " · 软件解码");
+                if (Renderer != null) details += " · 渲染后端 " + Renderer;
+                if (HasSample && fps == "0") details += "\r\n画面静止时，帧率可能为 0。";
+                return details;
+            }
+        }
+    }
+
+    public Process Start(string exe, string dir, string args, DataReceivedEventHandler log) {
+        var client = new Process();
+        client.StartInfo = new ProcessStartInfo(exe,args) {
+            WorkingDirectory=dir, UseShellExecute=false, CreateNoWindow=true,
+            RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true
+        };
+        client.OutputDataReceived += (sender,e) => ReadLine(e.Data);
+        if (log != null) {
+            client.OutputDataReceived += log;
+            client.ErrorDataReceived += log;
+        }
+        try {
+            client.Start();
+            client.StandardInput.Close();
+            client.BeginOutputReadLine(); client.BeginErrorReadLine();
+            return client;
+        } catch {
+            try { if (!client.HasExited) client.Kill(); } catch {}
+            client.Dispose();
+            throw;
+        }
+    }
+}
+
+public sealed class PreparedCast {
+    public readonly CastMetrics Metrics = new CastMetrics();
+    public Process Client;
+    public volatile bool Ready, Failed, CleanupFailed;
+    public volatile bool DeviceLog, Texture, RecordingOpen, Frame;
+    public string Serial, Command, Path;
+    readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+    readonly ManualResetEventSlim decision = new ManualResetEventSlim(false);
+    readonly string adb, transport;
+    readonly int channels;
+    int port, state; // 0 等待点击，1 已确认，2 已取消
+    string scid;
+    Task worker;
+    volatile TcpClient video;
+    public volatile bool Saved;
+
+    // 隐藏进程没有独立控制台，不能广播 Ctrl+C。让客户端读到 EOF，走原生录制收尾。
+    public void StopStream() {
+        Interlocked.Exchange(ref state,2);
+        var stream=video;
+        if (stream!=null) stream.Close();
+    }
+
+    [DllImport("iphlpapi.dll")]
+    static extern uint GetExtendedTcpTable(IntPtr data, ref int size, bool sort, int family, int table, int reserved);
+
+    // 精确检查回环连接两端的端口和客户端 PID，不能把控制通道交给别的本机程序。
+    static bool Owned(TcpClient peer, int pid) {
+        int source = ((IPEndPoint)peer.Client.RemoteEndPoint).Port;
+        int dest = ((IPEndPoint)peer.Client.LocalEndPoint).Port;
+        int size = 0;
+        GetExtendedTcpTable(IntPtr.Zero,ref size,false,2,5,0);
+        IntPtr data = Marshal.AllocHGlobal(size);
+        try {
+            if (GetExtendedTcpTable(data,ref size,false,2,5,0)!=0) return false;
+            int count = Marshal.ReadInt32(data);
+            for (int i=0; i<count; i++) {
+                int row = 4+24*i;
+                if (Marshal.ReadInt32(data,row+20)==pid &&
+                    Marshal.ReadInt32(data,row+4)==0x0100007f && Marshal.ReadInt32(data,row+12)==0x0100007f &&
+                    (ushort)IPAddress.NetworkToHostOrder(Marshal.ReadInt16(data,row+8))==source &&
+                    (ushort)IPAddress.NetworkToHostOrder(Marshal.ReadInt16(data,row+16))==dest) return true;
+            }
+            return false;
+        } finally { Marshal.FreeHGlobal(data); }
+    }
+
+    string Adb(string args) {
+        var info = new ProcessStartInfo(adb,"-t "+transport+" "+args) {
+            UseShellExecute=false, CreateNoWindow=true, RedirectStandardOutput=true, RedirectStandardError=true
+        };
+        using (var p = Process.Start(info)) {
+            var output = p.StandardOutput.ReadToEndAsync();
+            p.BeginErrorReadLine();
+            if (!p.WaitForExit(3000)) { p.Kill(); throw new TimeoutException(); }
+            if (p.ExitCode!=0 || !output.Wait(500)) throw new IOException("adb");
+            return output.Result;
+        }
+    }
+
+    string Mapping() {
+        foreach (string line in Adb("forward --list").Split('\n')) {
+            string[] parts = line.Trim().Split(' ');
+            if (parts.Length==3 && parts[0]==Serial && parts[1]=="tcp:"+port &&
+                Regex.IsMatch(parts[2],@"^localabstract:scrcpy_[0-9a-f]{8}$"))
+                return parts[2].Substring(parts[2].Length-8);
+        }
+        return null;
+    }
+
+    public PreparedCast(string exe, string dir, string tool, string id, string serial, string command, string path, int streams) {
+        if (!Regex.IsMatch(id,@"^[0-9]+$")) throw new ArgumentException();
+        adb=tool; transport=id; Serial=serial; Command=command; Path=path; channels=streams;
+        listener.ExclusiveAddressUse=true;
+        listener.Start();
+        try {
+            var spare = new TcpListener(IPAddress.Loopback,0);
+            spare.Start();
+            port = ((IPEndPoint)spare.LocalEndpoint).Port;
+            spare.Stop();
+            var args = command+" --port="+port+" --tunnel-port="+((IPEndPoint)listener.LocalEndpoint).Port;
+            Client = Metrics.Start(exe, dir, args, Log);
+            worker = Task.Run((Action)Run);
+        } catch {
+            listener.Stop();
+            if (Client!=null) {
+                try { if (!Client.HasExited) Client.Kill(); } catch {}
+                Client.Dispose();
+            }
+            throw;
+        }
+    }
+
+    void Log(object sender, DataReceivedEventArgs e) {
+        var line = e.Data;
+        if (line==null) return;
+        if (line.StartsWith("[server] INFO: Device:")) DeviceLog=true;
+        if (line.StartsWith("INFO: Texture")) Texture=true;
+        if (line.StartsWith("INFO: Recording started")) RecordingOpen=true;
+        if (line.StartsWith("INFO: Recording complete")) Saved=true;
+    }
+
+    // 普通录制可能写入网络目录，只在后台观察新文件，避免在 UI 线程轮询磁盘。
+    public static Task<bool> WatchFile(string path, Process proc) {
+        return Task.Run(async delegate {
+            try {
+                for (int i=0;i<120 && !proc.HasExited;i++) {
+                    var file=new FileInfo(path);
+                    if (file.Exists && file.Length>0 && file.LastWriteTimeUtc>=proc.StartTime.ToUniversalTime().AddSeconds(-1)) return true;
+                    await Task.Delay(250).ConfigureAwait(false);
+                }
+            } catch {}
+            return false;
+        });
+    }
+
+    public bool Activate() {
+        if (!Ready || Failed || Client.HasExited || Interlocked.CompareExchange(ref state,1,0)!=0) return false;
+        decision.Set();
+        return true;
+    }
+    public void Cancel() {
+        if (Interlocked.CompareExchange(ref state,2,0)==0) decision.Set();
+    }
+    public void WaitCleanup() { worker.Wait(15000); }
+    public bool Finished { get { return worker.IsCompleted; } }
+
+    TcpClient Accept() {
+        var task=listener.AcceptTcpClientAsync(); int ticks=0;
+        while (!task.Wait(100)) {
+            if (Client.HasExited || state==2 && scid!=null) throw new IOException("closed");
+            if (++ticks>=80) throw new TimeoutException();
+        }
+        var peer=task.Result;
+        if (!Owned(peer,Client.Id)) { peer.Close(); throw new IOException("pid"); }
+        peer.NoDelay=true;
+        return peer;
+    }
+
+    // 手机报告型号后还要绑定本地 socket，立即点击时 adb 可能暂时返回 EOF。
+    TcpClient Connect(bool first) {
+        var elapsed=Stopwatch.StartNew();
+        while (state==1 && !Client.HasExited) {
+            var phone=new TcpClient();
+            try {
+                phone.NoDelay=true;
+                phone.Connect(IPAddress.Loopback,port);
+                if (!first) return phone;
+                phone.ReceiveTimeout=4000;
+                if (phone.GetStream().ReadByte()==0) {
+                    phone.ReceiveTimeout=0;
+                    return phone;
+                }
+            } catch { phone.Close(); throw; }
+            phone.Close();
+            if (elapsed.ElapsedMilliseconds>2000) break;
+            Thread.Sleep(50);
+        }
+        throw new IOException("handshake");
+    }
+
+    void Run() {
+        var peers=new TcpClient[channels];
+        var phones=new TcpClient[channels];
+        bool linked=false;
+        try {
+            peers[0]=Accept();
+            scid=Mapping();
+            if (scid==null) throw new IOException("forward");
+            Adb("forward --remove tcp:"+port);
+            // 即使取消发生在 push 期间，也等本次服务出现后再精确清理。
+            for (int i=0; i<500 && !DeviceLog && !Client.HasExited; i++) Thread.Sleep(10);
+            if (!DeviceLog || Client.HasExited) throw new IOException("server");
+            Ready=true;
+            if (!decision.Wait(20000)) Interlocked.CompareExchange(ref state,2,0);
+            if (state!=1) return;
+            Adb("forward --no-rebind tcp:"+port+" localabstract:scrcpy_"+scid);
+            for (int i=0; i<channels; i++) {
+                if (i>0) peers[i]=Accept();
+                var phone=phones[i]=Connect(i==0);
+                var src=phone.GetStream();
+                var dst=peers[i].GetStream();
+                if (i==0) {
+                    video=phone;
+                    if (state!=1) return;
+                    dst.WriteByte(0);
+                }
+                Relay(src,dst,peers[i],i==0);
+                Relay(dst,src,phone);
+            }
+            listener.Stop();
+            linked=true;
+            Client.WaitForExit();
+        } catch { Failed=true; }
+        finally {
+            Ready=false;
+            Interlocked.CompareExchange(ref state,2,0);
+            listener.Stop();
+            for (int i=0;i<channels;i++) {
+                if (phones[i]!=null) phones[i].Close();
+                if (peers[i]!=null) peers[i].Close();
+            }
+            if (!linked) {
+                Failed=true;
+                try { Cleanup(); } catch { CleanupFailed=true; }
+                try { if (!Client.HasExited && !Client.WaitForExit(1200)) Client.Kill(); } catch {}
+            }
+        }
+    }
+
+    // scrcpy 5.1：握手字节已单独处理。旁路读取头部，绝不按远端声明的长度分配内存。
+    // 整个关键帧已交给原版客户端才算收到，跳过会话尺寸、编码配置和不完整的包。
+    public sealed class FirstFrame {
+        readonly byte[] header=new byte[12];
+        int skip=64+4, used;
+        bool key;
+        public bool Observe(byte[] data, int length) {
+            int pos=0;
+            while (pos<length) {
+                if (skip>0) {
+                    int step=Math.Min(skip,length-pos);
+                    pos+=step; skip-=step;
+                    if (skip==0 && key) return true;
+                    continue;
+                }
+                int n=Math.Min(12-used,length-pos);
+                Buffer.BlockCopy(data,pos,header,used,n);
+                used+=n; pos+=n;
+                if (used!=12) continue;
+                used=0;
+                if ((header[0]&128)!=0) continue;
+                key=(header[0]&224)==32;
+                skip=IPAddress.NetworkToHostOrder(BitConverter.ToInt32(header,8));
+                if (skip<=0) { key=false; skip=int.MaxValue; }
+            }
+            return false;
+        }
+    }
+
+    async void Relay(NetworkStream from, NetworkStream to, TcpClient output, bool observe=false) {
+        try {
+            if (observe) {
+                var first=new FirstFrame();
+                var data=new byte[65536];
+                while (!Frame) {
+                    int n=await from.ReadAsync(data,0,data.Length).ConfigureAwait(false);
+                    if (n==0) return;
+                    await to.WriteAsync(data,0,n).ConfigureAwait(false);
+                    Frame=first.Observe(data,n);
+                }
+            }
+            await from.CopyToAsync(to,65536).ConfigureAwait(false);
+        }
+        catch (Exception) {}
+        finally { try { output.Client.Shutdown(SocketShutdown.Send); } catch {} }
+    }
+
+    // 直接结束客户端会留下阻塞在 accept 的手机进程。只匹配原 transport 和本次随机 scid。
+    void Cleanup() {
+        var current=Mapping();
+        if (scid==null) return;
+        if (current==scid) Adb("forward --remove tcp:"+port);
+        string pattern="^app_process / com[.]genymobile[.]scrcpy[.]Server [^ ]+ scid="+scid+" ";
+        Adb("shell \"for pid in $(ps -A -o PID,ARGS | grep -E '^[ ]*[0-9]+ "+pattern.Substring(1)+"' | awk '{print $1}'); do "+
+            "ps -p $pid -o ARGS | grep -Eq '"+pattern+"' && kill $pid; done\"");
+    }
+}
+}
+'@
+    # Windows PowerShell 5.1 分开编译这四段 C# 会多次启动 csc。
+    try {
+        Add-Type -ErrorAction Stop -TypeDefinition @"
+$castSource
+namespace Native {
+public static class Dpi {
+$dpiMembers
+}
+public static class ConIO {
+$conMembers
+}
+public static class Win {
+$winMembers
+}
+}
+"@
+    } catch {
+        try { Add-Type -Namespace Native -Name Dpi -MemberDefinition $dpiMembers -ErrorAction Stop } catch {}
+        try { Add-Type -Namespace Native -Name ConIO -MemberDefinition $conMembers -ErrorAction Stop } catch {}
+        try { Add-Type -Namespace Native -Name Win -MemberDefinition $winMembers -ErrorAction Stop } catch {}
+        try { Add-Type -TypeDefinition $castSource -ErrorAction Stop } catch {}
+    }
+}
+Initialize-NativeTypes
+
+# 高 DPI 清晰化：必须在创建任何窗口之前声明进程 DPI 感知，否则 Windows 会把 96DPI 画面整体位图放大 → 文字发虚。
+# 只声明感知还不够——本脚本布局全是写死像素坐标，声明后窗体会按原始像素在高分屏上显示（清晰但偏小），
+# 需配合各窗体的 Set-DpiScale（见 New-Dialog 弹窗 / 主窗 $form）在 Load 时按真实 DPI 等比放大。
+#
+# 特意选「系统级 DPI 感知（System-Aware）」而非 Per-Monitor：本脚本跑在 powershell 宿主、无 app.config，
+# WinForms 不会处理跨屏的 WM_DPICHANGED 重新布局。若用 Per-Monitor，把窗口从 150% 主屏拖到 125% 副屏时，
+# 系统会按 125% 缩小窗框、但控件仍是 150% 的布局 → 界面被截断。改用 System-Aware：窗口一生只按主屏 DPI 布局一次，
+# 拖到别的 DPI 屏时由系统整幅位图缩放（副屏略微发软但绝不截断），是本场景最稳的取舍。
+# 逐级兜底：System-Aware 上下文（Win10 1607+）→ 旧的系统级感知（Win8.1+）→ 最旧的 SetProcessDPIAware（Vista+）。任何异常都吞掉、不阻断启动。
+try {
+    $ok = $false
+    # DPI_AWARENESS_CONTEXT_SYSTEM_AWARE = -2
+    try { $ok = [Native.Dpi]::SetProcessDpiAwarenessContext([System.IntPtr](-2)) } catch {}
+    # PROCESS_SYSTEM_DPI_AWARE = 1
+    if (-not $ok) { try { [void][Native.Dpi]::SetProcessDpiAwareness(1); $ok = $true } catch {} }
+    if (-not $ok) { try { [void][Native.Dpi]::SetProcessDPIAware() } catch {} }
 } catch {}
+
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+# UI 线程事件处理器里的漏网异常：默认会弹 .NET Framework 的「未经处理的异常」模态窗（还带「退出」按钮，
+# 一点就把助手整个杀掉、收尾代码全跳过）。改为记到脚本旁的错误日志里、程序照常继续，用户不被打断还留下线索。
+# 但 PipelineStoppedException 例外：它不是程序出错，而是「某个 Timer 的 tick 想在一个已经跑着脚本块的线程上
+# 再开一条管道」被 PowerShell 拒绝——典型场景是模态框开着的时候看门狗/提示还原定时器跳了一下。
+# 被拒的只是这一次 tick，定时器照旧按间隔继续跳（模态框一关就正常执行），所以既没丢状态也没卡死。
+# 记进日志反而会把真正的异常淹掉，故直接放过。
+[System.Windows.Forms.Application]::add_ThreadException([System.Threading.ThreadExceptionEventHandler]{
+    param($s, $e)
+    try {
+        if ($e.Exception -is [System.Management.Automation.PipelineStoppedException]) { return }
+        $logPath = Join-Path $PSScriptRoot '投屏助手-错误日志.txt'
+        if ((Test-Path -LiteralPath $logPath) -and ((Get-Item -LiteralPath $logPath).Length -gt 262144)) { Remove-Item -LiteralPath $logPath -Force }   # 日志封顶 256KB，超了重头记
+        $verTag = if (-not $appVersion) { '' } elseif ($appVersion -ceq 'dev') { ' [dev]' } else { " [v$appVersion]" }
+        Add-Content -LiteralPath $logPath -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')]$verTag $($e.Exception)`r`n" -Encoding UTF8
+    } catch {}
+})
+
+# scrcpy 4.0 的命令行输出是 UTF-8；Windows PowerShell 默认按系统 OEM 码页解码，会把中文
+# （如「更多应用」里 --list-apps 列出的 App 中文名）读成乱码。统一按 UTF-8 解码原生命令输出。
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+
+# 任务栏图标 / 通知身份：把本进程标识成自己的 App，而不是跟着宿主 powershell.exe 走，
+# 否则任务栏按钮沿用 PowerShell 的蓝色图标，托盘通知顶部的应用名也是乱的。
+# 必须满足两点，缺一通知身份行就会出问题：
+# 1) P/Invoke 必须显式 CharSet.Unicode——该 API 只有 Unicode 版本，漏写时按 ANSI 封送，
+#    系统把单字节串当 UTF-16 读，进程 AUMID 会变成乱码（通知顶部显示一堆汉字乱码，实测）。
+# 2) AUMID 要在 HKCU 注册显示名，否则通知顶部只能显示裸的 AUMID 字符串。
+# 用 Reflection.Emit 在内存里发出 P/Invoke，不走 Add-Type/csc（后者在部分管控机上编译失败）。
+try {
+    $appId = 'rockbenben.scrcpyHelper'
+    try {
+        $aumidKey = "HKCU:\Software\Classes\AppUserModelId\$appId"
+        if (-not (Test-Path -LiteralPath $aumidKey)) { New-Item -Path $aumidKey -Force | Out-Null }
+        New-ItemProperty -Path $aumidKey -Name DisplayName -Value 'scrcpy 投屏助手' -PropertyType String -Force | Out-Null
+    } catch {}
+    if (-not ('Native.ShellEmit' -as [type])) {
+        $_asm = [AppDomain]::CurrentDomain.DefineDynamicAssembly(
+            (New-Object Reflection.AssemblyName('scrcpyHelperNative')), [Reflection.Emit.AssemblyBuilderAccess]::Run)
+        $_mod = $_asm.DefineDynamicModule('scrcpyHelperNative')
+        $_tb = $_mod.DefineType('Native.ShellEmit', [Reflection.TypeAttributes]'Public, Class, Sealed, Abstract')
+        [void]$_tb.DefinePInvokeMethod(
+            'SetCurrentProcessExplicitAppUserModelID', 'shell32.dll',
+            [Reflection.MethodAttributes]'Public, Static, PinvokeImpl', [Reflection.CallingConventions]::Standard,
+            [int], @([string]),
+            [Runtime.InteropServices.CallingConvention]::Winapi, [Runtime.InteropServices.CharSet]::Unicode)
+        [void]$_tb.CreateType()
+    }
+    [Native.ShellEmit]::SetCurrentProcessExplicitAppUserModelID($appId) | Out-Null
+} catch {}
+
+# 单实例：已在运行就把已开的窗口拉到最前，然后退出本次启动——双击 .bat 多次不再叠开多个助手。
+# 多开的害处：两套 8s 轮询/自动连接白耗资源；更糟的是两个进程会同时写 投屏助手-设置.json、互相覆盖对方刚存的设备/设置。
+# 用命名 Mutex 判定"是否首个实例"；不是则找到已有主窗口（按标题）拉到前台再退出。任何异常都按"首个实例"放行，绝不因守卫本身挡住启动。
+$script:actEventName = 'rockbenben.scrcpyHelper.activate'   # 命名事件：后启动的实例用它通知已在运行的实例"激活你的窗口"
 $script:isFirstInstance = $true
 try { $script:appMutex = New-Object System.Threading.Mutex($true, 'rockbenben.scrcpyHelper.singleton', [ref]$script:isFirstInstance) } catch { $script:isFirstInstance = $true }
 if (-not $script:isFirstInstance) {
@@ -2611,375 +2998,6 @@ function Sync-ResizableFrameWatch {
         $script:frameWatch.Stop()
     }
 }
-# 原版客户端先连接本机端口。准备时撤下 adb 转发，只有主按钮确认后才允许接通手机。
-# 线程只处理进程、套接字和事件，不进入 PowerShell 或访问控件。编译受限时仍走普通启动。
-try {
-    Add-Type -TypeDefinition @'
-using System;
-using System.IO;
-using System.Net;
-using System.Net.Sockets;
-using System.Diagnostics;
-using System.Text.RegularExpressions;
-using System.Threading;
-using System.Threading.Tasks;
-using System.Runtime.InteropServices;
-
-namespace Native {
-// 只保留每路最后一次采样。实际纹理反映硬解回退后的结果，不能从启动选项推断。
-public sealed class CastMetrics {
-    readonly object sync = new object();
-    readonly Stopwatch age = new Stopwatch();
-    string fps, texture, decoder;
-    public volatile string Renderer;
-
-    public void ReadLine(string line) {
-        if (line == null || !line.StartsWith("INFO: ")) return;
-        lock (sync) {
-            if (line.StartsWith("INFO: Renderer: ")) {
-                Renderer = line.Substring("INFO: Renderer: ".Length);
-                return;
-            }
-            var rate = Regex.Match(line, @"^INFO: (\d+) fps(?: |$)");
-            if (rate.Success) {
-                fps = rate.Groups[1].Value;
-                age.Restart();
-            } else if (line == "INFO: FPS counter stopped") {
-                age.Reset();
-            } else {
-                var size = Regex.Match(line, @"^INFO: Texture(?: \((D3D11VA)\))?: (\d+x\d+)$");
-                if (size.Success) {
-                    // D3D11VA 输出的纹理可能包含为对齐补齐的像素，不能当成可见画面尺寸。
-                    texture = size.Groups[2].Value.Replace('x', '×');
-                    decoder = size.Groups[1].Value;
-                }
-            }
-        }
-    }
-
-    bool HasSample { get { return age.IsRunning && age.ElapsedMilliseconds < 4000; } }
-
-    public string FrameRate {
-        get { lock (sync) { return !HasSample ? "等待采样" : fps == "0" ? "暂无新帧" : fps + " FPS"; } }
-    }
-
-    public string Summary {
-        get {
-            lock (sync) {
-                if (texture == null) return FrameRate;
-                return FrameRate + (decoder.Length > 0 ? " · 硬件解码" : " · 软件解码");
-            }
-        }
-    }
-
-    public string Details {
-        get {
-            lock (sync) {
-                string details = HasSample ? fps + " FPS" : "等待采样";
-                if (texture != null)
-                    details += " · 纹理尺寸 " + texture + (decoder.Length > 0 ? " · " + decoder + " 硬解" : " · 软件解码");
-                if (Renderer != null) details += " · 渲染后端 " + Renderer;
-                if (HasSample && fps == "0") details += "\r\n画面静止时，帧率可能为 0。";
-                return details;
-            }
-        }
-    }
-
-    public Process Start(string exe, string dir, string args, DataReceivedEventHandler log) {
-        var client = new Process();
-        client.StartInfo = new ProcessStartInfo(exe,args) {
-            WorkingDirectory=dir, UseShellExecute=false, CreateNoWindow=true,
-            RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true
-        };
-        client.OutputDataReceived += (sender,e) => ReadLine(e.Data);
-        if (log != null) {
-            client.OutputDataReceived += log;
-            client.ErrorDataReceived += log;
-        }
-        try {
-            client.Start();
-            client.StandardInput.Close();
-            client.BeginOutputReadLine(); client.BeginErrorReadLine();
-            return client;
-        } catch {
-            try { if (!client.HasExited) client.Kill(); } catch {}
-            client.Dispose();
-            throw;
-        }
-    }
-}
-
-public sealed class PreparedCast {
-    public readonly CastMetrics Metrics = new CastMetrics();
-    public Process Client;
-    public volatile bool Ready, Failed, CleanupFailed;
-    public volatile bool DeviceLog, Texture, RecordingOpen, Frame;
-    public string Serial, Command, Path;
-    readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
-    readonly ManualResetEventSlim decision = new ManualResetEventSlim(false);
-    readonly string adb, transport;
-    readonly int channels;
-    int port, state; // 0 等待点击，1 已确认，2 已取消
-    string scid;
-    Task worker;
-    volatile TcpClient video;
-    public volatile bool Saved;
-
-    // 隐藏进程没有独立控制台，不能广播 Ctrl+C。让客户端读到 EOF，走原生录制收尾。
-    public void StopStream() {
-        Interlocked.Exchange(ref state,2);
-        var stream=video;
-        if (stream!=null) stream.Close();
-    }
-
-    [DllImport("iphlpapi.dll")]
-    static extern uint GetExtendedTcpTable(IntPtr data, ref int size, bool sort, int family, int table, int reserved);
-
-    // 精确检查回环连接两端的端口和客户端 PID，不能把控制通道交给别的本机程序。
-    static bool Owned(TcpClient peer, int pid) {
-        int source = ((IPEndPoint)peer.Client.RemoteEndPoint).Port;
-        int dest = ((IPEndPoint)peer.Client.LocalEndPoint).Port;
-        int size = 0;
-        GetExtendedTcpTable(IntPtr.Zero,ref size,false,2,5,0);
-        IntPtr data = Marshal.AllocHGlobal(size);
-        try {
-            if (GetExtendedTcpTable(data,ref size,false,2,5,0)!=0) return false;
-            int count = Marshal.ReadInt32(data);
-            for (int i=0; i<count; i++) {
-                int row = 4+24*i;
-                if (Marshal.ReadInt32(data,row+20)==pid &&
-                    Marshal.ReadInt32(data,row+4)==0x0100007f && Marshal.ReadInt32(data,row+12)==0x0100007f &&
-                    (ushort)IPAddress.NetworkToHostOrder(Marshal.ReadInt16(data,row+8))==source &&
-                    (ushort)IPAddress.NetworkToHostOrder(Marshal.ReadInt16(data,row+16))==dest) return true;
-            }
-            return false;
-        } finally { Marshal.FreeHGlobal(data); }
-    }
-
-    string Adb(string args) {
-        var info = new ProcessStartInfo(adb,"-t "+transport+" "+args) {
-            UseShellExecute=false, CreateNoWindow=true, RedirectStandardOutput=true, RedirectStandardError=true
-        };
-        using (var p = Process.Start(info)) {
-            var output = p.StandardOutput.ReadToEndAsync();
-            p.BeginErrorReadLine();
-            if (!p.WaitForExit(3000)) { p.Kill(); throw new TimeoutException(); }
-            if (p.ExitCode!=0 || !output.Wait(500)) throw new IOException("adb");
-            return output.Result;
-        }
-    }
-
-    string Mapping() {
-        foreach (string line in Adb("forward --list").Split('\n')) {
-            string[] parts = line.Trim().Split(' ');
-            if (parts.Length==3 && parts[0]==Serial && parts[1]=="tcp:"+port &&
-                Regex.IsMatch(parts[2],@"^localabstract:scrcpy_[0-9a-f]{8}$"))
-                return parts[2].Substring(parts[2].Length-8);
-        }
-        return null;
-    }
-
-    public PreparedCast(string exe, string dir, string tool, string id, string serial, string command, string path, int streams) {
-        if (!Regex.IsMatch(id,@"^[0-9]+$")) throw new ArgumentException();
-        adb=tool; transport=id; Serial=serial; Command=command; Path=path; channels=streams;
-        listener.ExclusiveAddressUse=true;
-        listener.Start();
-        try {
-            var spare = new TcpListener(IPAddress.Loopback,0);
-            spare.Start();
-            port = ((IPEndPoint)spare.LocalEndpoint).Port;
-            spare.Stop();
-            var args = command+" --port="+port+" --tunnel-port="+((IPEndPoint)listener.LocalEndpoint).Port;
-            Client = Metrics.Start(exe, dir, args, Log);
-            worker = Task.Run((Action)Run);
-        } catch {
-            listener.Stop();
-            if (Client!=null) {
-                try { if (!Client.HasExited) Client.Kill(); } catch {}
-                Client.Dispose();
-            }
-            throw;
-        }
-    }
-
-    void Log(object sender, DataReceivedEventArgs e) {
-        var line = e.Data;
-        if (line==null) return;
-        if (line.StartsWith("[server] INFO: Device:")) DeviceLog=true;
-        if (line.StartsWith("INFO: Texture")) Texture=true;
-        if (line.StartsWith("INFO: Recording started")) RecordingOpen=true;
-        if (line.StartsWith("INFO: Recording complete")) Saved=true;
-    }
-
-    // 普通录制可能写入网络目录，只在后台观察新文件，避免在 UI 线程轮询磁盘。
-    public static Task<bool> WatchFile(string path, Process proc) {
-        return Task.Run(async delegate {
-            try {
-                for (int i=0;i<120 && !proc.HasExited;i++) {
-                    var file=new FileInfo(path);
-                    if (file.Exists && file.Length>0 && file.LastWriteTimeUtc>=proc.StartTime.ToUniversalTime().AddSeconds(-1)) return true;
-                    await Task.Delay(250).ConfigureAwait(false);
-                }
-            } catch {}
-            return false;
-        });
-    }
-
-    public bool Activate() {
-        if (!Ready || Failed || Client.HasExited || Interlocked.CompareExchange(ref state,1,0)!=0) return false;
-        decision.Set();
-        return true;
-    }
-    public void Cancel() {
-        if (Interlocked.CompareExchange(ref state,2,0)==0) decision.Set();
-    }
-    public void WaitCleanup() { worker.Wait(15000); }
-    public bool Finished { get { return worker.IsCompleted; } }
-
-    TcpClient Accept() {
-        var task=listener.AcceptTcpClientAsync(); int ticks=0;
-        while (!task.Wait(100)) {
-            if (Client.HasExited || state==2 && scid!=null) throw new IOException("closed");
-            if (++ticks>=80) throw new TimeoutException();
-        }
-        var peer=task.Result;
-        if (!Owned(peer,Client.Id)) { peer.Close(); throw new IOException("pid"); }
-        peer.NoDelay=true;
-        return peer;
-    }
-
-    // 手机报告型号后还要绑定本地 socket，立即点击时 adb 可能暂时返回 EOF。
-    TcpClient Connect(bool first) {
-        var elapsed=Stopwatch.StartNew();
-        while (state==1 && !Client.HasExited) {
-            var phone=new TcpClient();
-            try {
-                phone.NoDelay=true;
-                phone.Connect(IPAddress.Loopback,port);
-                if (!first) return phone;
-                phone.ReceiveTimeout=4000;
-                if (phone.GetStream().ReadByte()==0) {
-                    phone.ReceiveTimeout=0;
-                    return phone;
-                }
-            } catch { phone.Close(); throw; }
-            phone.Close();
-            if (elapsed.ElapsedMilliseconds>2000) break;
-            Thread.Sleep(50);
-        }
-        throw new IOException("handshake");
-    }
-
-    void Run() {
-        var peers=new TcpClient[channels];
-        var phones=new TcpClient[channels];
-        bool linked=false;
-        try {
-            peers[0]=Accept();
-            scid=Mapping();
-            if (scid==null) throw new IOException("forward");
-            Adb("forward --remove tcp:"+port);
-            // 即使取消发生在 push 期间，也等本次服务出现后再精确清理。
-            for (int i=0; i<500 && !DeviceLog && !Client.HasExited; i++) Thread.Sleep(10);
-            if (!DeviceLog || Client.HasExited) throw new IOException("server");
-            Ready=true;
-            if (!decision.Wait(20000)) Interlocked.CompareExchange(ref state,2,0);
-            if (state!=1) return;
-            Adb("forward --no-rebind tcp:"+port+" localabstract:scrcpy_"+scid);
-            for (int i=0; i<channels; i++) {
-                if (i>0) peers[i]=Accept();
-                var phone=phones[i]=Connect(i==0);
-                var src=phone.GetStream();
-                var dst=peers[i].GetStream();
-                if (i==0) {
-                    video=phone;
-                    if (state!=1) return;
-                    dst.WriteByte(0);
-                }
-                Relay(src,dst,peers[i],i==0);
-                Relay(dst,src,phone);
-            }
-            listener.Stop();
-            linked=true;
-            Client.WaitForExit();
-        } catch { Failed=true; }
-        finally {
-            Ready=false;
-            Interlocked.CompareExchange(ref state,2,0);
-            listener.Stop();
-            for (int i=0;i<channels;i++) {
-                if (phones[i]!=null) phones[i].Close();
-                if (peers[i]!=null) peers[i].Close();
-            }
-            if (!linked) {
-                Failed=true;
-                try { Cleanup(); } catch { CleanupFailed=true; }
-                try { if (!Client.HasExited && !Client.WaitForExit(1200)) Client.Kill(); } catch {}
-            }
-        }
-    }
-
-    // scrcpy 5.1：握手字节已单独处理。旁路读取头部，绝不按远端声明的长度分配内存。
-    // 整个关键帧已交给原版客户端才算收到，跳过会话尺寸、编码配置和不完整的包。
-    public sealed class FirstFrame {
-        readonly byte[] header=new byte[12];
-        int skip=64+4, used;
-        bool key;
-        public bool Observe(byte[] data, int length) {
-            int pos=0;
-            while (pos<length) {
-                if (skip>0) {
-                    int step=Math.Min(skip,length-pos);
-                    pos+=step; skip-=step;
-                    if (skip==0 && key) return true;
-                    continue;
-                }
-                int n=Math.Min(12-used,length-pos);
-                Buffer.BlockCopy(data,pos,header,used,n);
-                used+=n; pos+=n;
-                if (used!=12) continue;
-                used=0;
-                if ((header[0]&128)!=0) continue;
-                key=(header[0]&224)==32;
-                skip=IPAddress.NetworkToHostOrder(BitConverter.ToInt32(header,8));
-                if (skip<=0) { key=false; skip=int.MaxValue; }
-            }
-            return false;
-        }
-    }
-
-    async void Relay(NetworkStream from, NetworkStream to, TcpClient output, bool observe=false) {
-        try {
-            if (observe) {
-                var first=new FirstFrame();
-                var data=new byte[65536];
-                while (!Frame) {
-                    int n=await from.ReadAsync(data,0,data.Length).ConfigureAwait(false);
-                    if (n==0) return;
-                    await to.WriteAsync(data,0,n).ConfigureAwait(false);
-                    Frame=first.Observe(data,n);
-                }
-            }
-            await from.CopyToAsync(to,65536).ConfigureAwait(false);
-        }
-        catch (Exception) {}
-        finally { try { output.Client.Shutdown(SocketShutdown.Send); } catch {} }
-    }
-
-    // 直接结束客户端会留下阻塞在 accept 的手机进程。只匹配原 transport 和本次随机 scid。
-    void Cleanup() {
-        var current=Mapping();
-        if (scid==null) return;
-        if (current==scid) Adb("forward --remove tcp:"+port);
-        string pattern="^app_process / com[.]genymobile[.]scrcpy[.]Server [^ ]+ scid="+scid+" ";
-        Adb("shell \"for pid in $(ps -A -o PID,ARGS | grep -E '^[ ]*[0-9]+ "+pattern.Substring(1)+"' | awk '{print $1}'); do "+
-            "ps -p $pid -o ARGS | grep -Eq '"+pattern+"' && kill $pid; done\"");
-    }
-}
-}
-'@ -ErrorAction Stop
-} catch {}
-
 $script:prepared = $null
 $script:retiring = [Collections.ArrayList]::new()
 

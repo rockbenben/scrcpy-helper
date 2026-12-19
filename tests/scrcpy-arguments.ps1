@@ -482,8 +482,8 @@ param([int]`$TargetPid, [string]`$MainScript, [string]`$OutFile)
 `$ErrorActionPreference = 'Stop'
 `$t = `$null; `$e = `$null
 `$a = [Management.Automation.Language.Parser]::ParseFile(`$MainScript, [ref]`$t, [ref]`$e)
-`$conBlock = `$a.Find({ param(`$n) `$n -is [Management.Automation.Language.TryStatementAst] -and `$n.Extent.Text -like '*Name ConIO*' }, `$true)
-. ([scriptblock]::Create(`$conBlock.Extent.Text))
+`$conBlock = `$a.Find({ param(`$n) `$n -is [Management.Automation.Language.AssignmentStatementAst] -and `$n.Left.Extent.Text -eq '`$conMembers' }, `$true)
+Add-Type -Namespace Native -Name ConIO -MemberDefinition `$conBlock.Right.Expression.Value
 foreach (`$fn in @('Test-ProcessExited','Wait-ScrcpyExit','Get-ParentProcessId','Test-ProcessDescendant','Stop-ScrcpyGraceful')) {
     `$def = `$a.Find({ param(`$n) `$n -is [Management.Automation.Language.FunctionDefinitionAst] -and `$n.Name -ceq `$fn }, `$true)
     . ([scriptblock]::Create(`$def.Extent.Text))
@@ -528,9 +528,13 @@ foreach (`$fn in @('Test-ProcessExited','Wait-ScrcpyExit','Get-ParentProcessId',
     [IO.Directory]::Delete($testRoot)
 }
 
-$winBlock = $ast.Find({ param($node) $node -is [Management.Automation.Language.TryStatementAst] -and $node.Extent.Text -like '*Name Win*' }, $true)
+$winBlock = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Initialize-NativeTypes' }, $true)
 Check ($null -ne $winBlock) 'Native.Win block not found in scrcpy-helper.ps1'
 . ([scriptblock]::Create($winBlock.Extent.Text))
+Initialize-NativeTypes
+foreach ($nativeType in [Native.Dpi], [Native.ConIO], [Native.PreparedCast]) {
+    Check ($nativeType.Assembly -eq [Native.Win].Assembly) "Startup compiled $nativeType separately"
+}
 Check ([Native.Win]::SupportsResizableBorderless()) 'SupportsResizableBorderless returned false on Windows host'
 Check ([Native.Win]::ShouldTriggerBorderlessClose($true, $false, $true, $false, $false, $false)) 'Left Alt + Q did not trigger close'
 Check ([Native.Win]::ShouldTriggerBorderlessClose($true, $true, $false, $false, $false, $false)) 'Cached Left Alt + Q did not trigger close'
@@ -542,9 +546,8 @@ Check (-not [Native.Win]::ShouldTriggerBorderlessClose($false, $true, $true, $fa
 
 # Drive the production callback with stubbed Win32 calls so CI needs neither a desktop nor real input.
 $nativeMembers = $winBlock.Find({ param($node)
-    $node -is [Management.Automation.Language.StringConstantExpressionAst] -and
-    $node.StringConstantType -eq 'SingleQuotedHereString'
-}, $true).Value
+    $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$winMembers'
+}, $true).Right.Expression.Value
 $dragStubs = @{
     EnumWindows = 'public static bool EnumWindows(EnumWinProc callback, System.IntPtr data) { return !TestEnumFailure && callback(TestWindow, data); }'
     IsWindowVisible = 'public static bool IsWindowVisible(System.IntPtr h) { return TestVisible; }'
