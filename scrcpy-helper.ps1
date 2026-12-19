@@ -4562,6 +4562,8 @@ function Show-Settings {
     $nav.Size = New-Object System.Drawing.Size(110, 352)
     $nav.BorderStyle = 'None'; $nav.BackColor = $cPaper
     $nav.DrawMode = 'OwnerDrawFixed'; $nav.ItemHeight = 33; $nav.IntegralHeight = $false
+    # Control.Scale 不缩放自绘列表的行高，等 Set-DpiScale 完成后再同步。
+    $dlg.Add_Load({ $nav.ItemHeight = [int](33 * $script:dpiScale) })
     $nav.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10.5)
     $nav.Add_DrawItem({
         param($navSender, $e)
@@ -4578,13 +4580,14 @@ function Show-Settings {
             $bd = New-Object System.Drawing.Pen($cLine, 1.0)
             $g.DrawPath($bd, $pill); $bd.Dispose(); $pill.Dispose()
             $red = New-Object System.Drawing.SolidBrush($cRed)
-            $barR = New-RoundedPath ([float]($r.Left + 4)) ([float]($r.Top + 8)) ([float](3 * $script:dpiScale)) ([float]($r.Height - 16)) ([float](1.5 * $script:dpiScale))
+            $inset = 8 * $script:dpiScale
+            $barR = New-RoundedPath ([float]($r.Left + 4)) ([float]($r.Top + $inset)) ([float](3 * $script:dpiScale)) ([float]($r.Height - 2 * $inset)) ([float](1.5 * $script:dpiScale))
             $g.FillPath($red, $barR); $red.Dispose(); $barR.Dispose()
         }
         $fg = New-Object System.Drawing.SolidBrush($(if ($sel) { $cInk } else { $cText2 }))
         $f = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, $(if ($sel) { [System.Drawing.FontStyle]::Bold } else { [System.Drawing.FontStyle]::Regular }))
         $ty = $r.Top + ($r.Height - $f.GetHeight($g)) / 2
-        $g.DrawString([string]$nav.Items[$e.Index], $f, $fg, [single]($r.Left + 16), [single]$ty)
+        $g.DrawString([string]$nav.Items[$e.Index], $f, $fg, [single]($r.Left + 16 * $script:dpiScale), [single]$ty)
         $fg.Dispose(); $f.Dispose()
     })
     $navDivider = New-Object System.Windows.Forms.Panel
@@ -4600,16 +4603,31 @@ function Show-Settings {
     $chkReconnect = New-Chk '自动重连已记住的无线设备' $settings.autoConnect 14 130
     $chkDisconnect = New-Chk '关闭助手时断开无线连接' $settings.disconnectOnClose 14 158
     $chkShowConsole = New-Chk '显示投屏日志窗口' $settings.showConsole 14 186
+    $capLogConflict = New-Caption '性能监控将暂停' 209 189
+    $capLogConflict.ForeColor = $cRedDark
     $tt.SetToolTip($nudSize, '按比例缩小投屏画面，最长的一边不超过这个像素数。0=不限制。投屏卡顿时可试 1280。')
     $tt.SetToolTip($chkAudio, '适用于普通投屏和屏幕录制。需要 Android 11+。Android 11 请先解锁手机再开始。')
     $tt.SetToolTip($chkStay, '投屏时防止手机因长时间没操作而休眠。手机仍可手动锁屏。')
     $tt.SetToolTip($chkScreenOff, '开始投屏时熄灭手机屏幕，电脑画面继续显示。按手机电源键或在投屏窗口按左 Alt+Shift+O 点亮。')
     $tt.SetToolTip($chkReconnect, '打开助手时尝试连接已记住的无线设备；使用中若无设备在线，会尝试重连上次的无线设备（跳过标记「不自动连」的设备）。只恢复连接，连上后再点「开始投屏」。')
     $tt.SetToolTip($chkDisconnect, '想在退出时顺便断开助手记住或使用过的无线设备，就勾选这项。')
-    $tt.SetToolTip($chkShowConsole, '保存后重新投屏，就能看到日志窗口。投屏打不开时可在这里看报错。')
+    $tt.SetToolTip($chkShowConsole, '保存后重新投屏，就能看到日志窗口。显示日志时不采集性能数据。')
+    $commonLine = New-Object System.Windows.Forms.Panel
+    $commonLine.Location = New-Object Drawing.Point(14, 220)
+    $commonLine.Size = New-Object Drawing.Size(384, 1)
+    $commonLine.BackColor = $cLine
+    $btnPerf = New-SecondaryBtn '性能预设' 296 236 102 32
+    $btnPlayback = New-SecondaryBtn '播放设置' 296 295 102 32
+    $btnPerf.Add_Click({ $nav.SelectedItem = '性能' })
+    $btnPlayback.Add_Click({ $nav.SelectedItem = '播放' })
+    $lblProfile = New-Lbl '' 14 230
+    $capProfile = New-Caption '' 14 254
+    $lblPlayback = New-Lbl '' 14 289
+    $capPlayback = New-Caption '' 14 313
     $tabCommon.Controls.AddRange(@(
         (New-Lbl '清晰度：' 14 16), $nudSize, (New-Caption '最长边像素，0=不限制' 210 19),
-        $chkAudio, $chkStay, $chkScreenOff, $chkReconnect, $chkDisconnect, $chkShowConsole))
+        $chkAudio, $chkStay, $chkScreenOff, $chkReconnect, $chkDisconnect, $chkShowConsole,
+        $capLogConflict, $commonLine, $lblProfile, $capProfile, $btnPerf, $lblPlayback, $capPlayback, $btnPlayback))
 
     # ===== 画面 =====
     $tabVideo = New-Object System.Windows.Forms.Panel
@@ -4925,6 +4943,7 @@ function Show-Settings {
         $lblPathHdr, $lblAdbCap, $txtAdbPath, $btnAdbBrowse, $lblScrcpyCap, $txtScrcpyPath, $btnScrcpyBrowse))
 
     $tabPerf = New-Object System.Windows.Forms.Panel
+    $presetButtons = @()
     $capPreset = New-Caption '' 14 82
     $syncPreset = {
         $size = if ($nudSize.Value) { "$($nudSize.Value) px" } else { '原画' }
@@ -4932,6 +4951,17 @@ function Show-Settings {
         $rate = if ($nudBit.Value) { "$($nudBit.Value) Mbps" } else { '默认码率' }
         $format = if ($cbVCodec.SelectedIndex) { $cbVCodec.Text } else { 'H.264' }
         $capPreset.Text = "$size  ·  $fps  ·  $rate  ·  $format"
+        $capProfile.Text = $capPreset.Text
+        $lblProfile.Text = '投屏画面'
+        foreach ($button in $presetButtons) {
+            $profile = $button.Tag
+            $selected = $cbVCodec.SelectedIndex -eq 0 -and $nudSize.Value -eq $profile.Size -and
+                $nudFps.Value -eq $profile.Fps -and $nudBit.Value -eq $profile.Rate
+            if ($selected) { $lblProfile.Text = "投屏画面 · $($profile.Name)" }
+            $button.BackColor = if ($selected) { $cRedBg } else { $cWhite }
+            $button.ForeColor = if ($selected) { $cRedDark } else { $cInk }
+            $button.FlatAppearance.BorderColor = if ($selected) { $cRedBorder } else { $cLineStrong }
+        }
     }
     foreach ($nud in @($nudSize, $nudFps, $nudBit)) { $nud.Add_ValueChanged($syncPreset) }
     $x = 14
@@ -4943,6 +4973,7 @@ function Show-Settings {
     )) {
         $btnPreset = New-SecondaryBtn $preset.Name $x 40 90 32
         $btnPreset.Tag = $preset
+        $presetButtons += $btnPreset
         $tt.SetToolTip($btnPreset, "$($preset.Size) px · $($preset.Fps) 帧/秒 · $($preset.Rate) Mbps · H.264")
         $btnPreset.Add_Click({
             $p = $this.Tag
@@ -4955,6 +4986,20 @@ function Show-Settings {
         $x += 98
     }
     $chkMonitor = New-Chk '性能监控' $settings.perfMonitor 14 143
+    $capMonitor = New-Caption '' 14 188
+    $syncMonitor = {
+        $capLogConflict.Visible = $chkShowConsole.Checked -and $chkMonitor.Checked
+        if ($chkShowConsole.Checked -and $chkMonitor.Checked) {
+            $capMonitor.Text = '请先在「常用」关闭「显示投屏日志窗口」，监控才能生效。'
+            $capMonitor.ForeColor = $cRedDark
+        } else {
+            $capMonitor.Text = '录屏、摄像头或显示投屏日志窗口时不监控。'
+            $capMonitor.ForeColor = $cMuted
+        }
+    }
+    $chkMonitor.Add_CheckedChanged($syncMonitor)
+    $chkShowConsole.Add_CheckedChanged($syncMonitor)
+    & $syncMonitor
     $cbEncoder = New-Combo @('自动') @('') '' 14 245 306
     $cbEncoder.Add_DropDown({ $cbEncoder.DropDownWidth = $tabPerf.Width })
     $btnEncoders = New-SecondaryBtn '查询' 328 244 70 28
@@ -5014,7 +5059,7 @@ function Show-Settings {
         (New-Lbl '性能预设' 14 10), $capPreset,
         (New-Caption '选用预设后，可在「常用」和「画面」微调。保存后下次启动生效。' 14 106),
         $chkMonitor, (New-Caption '查看投屏和独立窗口的帧率、分辨率与解码方式。' 14 169),
-        (New-Caption '录屏、摄像头或显示投屏日志窗口时不监控。' 14 188),
+        $capMonitor,
         (New-Lbl '手机视频编码器' 14 213), $cbEncoder, $btnEncoders, $capEncoder))
 
     $tabPlayback = New-Object System.Windows.Forms.Panel
@@ -5045,14 +5090,24 @@ function Show-Settings {
         (New-Caption '需要硬件解码时，建议选「自动」或 Direct3D 11。' 14 288),
         (New-Caption '开启「性能监控」后，悬停在会话栏可查看实际后端。' 14 312)))
 
-    $panels = @($tabCommon, $tabVideo, $tabAudio, $tabCtrl, $tabWin, $tabNd, $tabRec, $tabGen, $tabPerf, $tabPlayback)
-    foreach ($p in $panels) {
+    $pages = [ordered]@{
+        '常用' = $tabCommon; '性能' = $tabPerf; '画面' = $tabVideo; '声音' = $tabAudio; '播放' = $tabPlayback
+        '控制' = $tabCtrl; '窗口' = $tabWin; '独立窗口' = $tabNd; '录制' = $tabRec; '通用' = $tabGen
+    }
+    foreach ($name in $pages.Keys) {
+        $p = $pages[$name]
+        [void]$nav.Items.Add($name)
         $p.Location = New-Object System.Drawing.Point(142, 14); $p.Size = New-Object System.Drawing.Size(412, 352)
         $p.BackColor = $cPaper; $p.Visible = $false; $dlg.Controls.Add($p)
     }
-    @('常用', '画面', '声音', '控制', '窗口', '独立窗口', '录制', '通用', '性能', '播放') | ForEach-Object { [void]$nav.Items.Add($_) }
     $nav.Add_SelectedIndexChanged({
-        for ($i = 0; $i -lt $panels.Count; $i++) { $panels[$i].Visible = ($i -eq $nav.SelectedIndex) }
+        if ($nav.SelectedItem -eq '常用') {
+            $renderer = if ($cbRenderer.SelectedIndex) { $cbRenderer.Text } else { '自动渲染' }
+            $audioDelay = if ($chkAutoBuffer.Checked) { '自动' } else { "$($nudAudioBuffer.Value) 毫秒" }
+            $lblPlayback.Text = "电脑播放 · $renderer"
+            $capPlayback.Text = "视频缓冲 $($nudVideoBuffer.Value) 毫秒  ·  音频缓冲 $audioDelay"
+        }
+        foreach ($page in $pages.Keys) { $pages[$page].Visible = $page -eq $nav.SelectedItem }
         $nav.Invalidate()   # 强制整条导轨重绘，否则上一个选中项的朱砂高亮可能不刷新、看起来两个都选中
     })
     $dlg.Controls.Add($nav); $dlg.Controls.Add($navDivider)

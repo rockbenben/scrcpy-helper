@@ -253,7 +253,7 @@ try {
         Check ($panels.Count -eq 10) 'Settings did not create all 10 panels'
 
         $chkAudio = $panels[0].Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -eq '把手机声音也传到电脑' } | Select-Object -First 1
-        $tabAudio = $panels[2]
+        $tabAudio = $panels[$nav.Items.IndexOf('声音')]
         $chkAudio2 = $tabAudio.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -eq '把手机声音也传到电脑' } | Select-Object -First 1
         $audioCombos = @($tabAudio.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] })
         Check ($audioCombos.Count -eq 2) 'Audio tab combos were missing'
@@ -262,22 +262,22 @@ try {
         Check (-not $chkAudio.Checked -and -not $audioCombos[0].Enabled -and -not $audioCombos[1].Enabled) 'Unchecking audio did not disable audio combos or sync common tab'
         $chkAudio.Checked = $true
         Check ($chkAudio2.Checked -and $audioCombos[0].Enabled -and $audioCombos[1].Enabled) 'Re-checking audio in common tab did not re-enable audio combos'
-        foreach ($index in @(4, 5)) {
-            $borderlessHelp = $panels[$index].Controls | Where-Object {
+        foreach ($category in @('窗口','独立窗口')) {
+            $borderlessHelp = $panels[$nav.Items.IndexOf($category)].Controls | Where-Object {
                 $_ -is [Windows.Forms.Label] -and $_.Text -match '拖动画面移动|当前环境仅隐藏标题栏'
             } | Select-Object -First 1
             $expected = if ($fixture.ResizableSupported) { '*拖动画面移动*' } else { '*当前环境仅隐藏标题栏' }
             Check ($null -ne $borderlessHelp -and $borderlessHelp.Text -like $expected) 'Settings showed the wrong borderless hint'
         }
-        $nav.SelectedIndex = 3
-        $tabCtrl = $panels[3]
+        $nav.SelectedItem = '控制'
+        $tabCtrl = $panels[$nav.SelectedIndex]
         Check $tabCtrl.Visible 'Selecting the control nav item did not show the control tab'
         foreach ($ctrl in $tabCtrl.Controls) {
             Check ($ctrl.Right -le $tabCtrl.Width) "Control tab item '$($ctrl.Text)' exceeded panel width"
             Check ($ctrl.Bottom -le ($tabCtrl.Height - 6)) "Control tab item '$($ctrl.Text)' clipped near panel bottom ($($ctrl.Bottom)/$($tabCtrl.Height))"
         }
-        foreach ($panelIndex in @(1, 5)) {
-            $panel = $panels[$panelIndex]
+        foreach ($panelIndex in @('画面','独立窗口')) {
+            $panel = $panels[$nav.Items.IndexOf($panelIndex)]
             foreach ($ctrl in $panel.Controls) {
                 Check ($ctrl.Right -le $panel.Width) "Settings panel $panelIndex item '$($ctrl.Text)' exceeded panel width"
                 Check ($ctrl.Bottom -le ($panel.Height - 6)) "Settings panel $panelIndex item '$($ctrl.Text)' clipped near panel bottom ($($ctrl.Bottom)/$($panel.Height))"
@@ -377,11 +377,11 @@ try {
     $fixture.OnShowDialog = {
         param($dlg)
         $nav = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.ListBox] } | Select-Object -First 1
-        $nav.SelectedIndex = 1
+        $nav.SelectedItem = '画面'
         $panels = @($dlg.Controls | Where-Object { $_ -is [Windows.Forms.Panel] -and $_.Width -gt 400 })
-        $btnQuery = $panels[1].Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -ceq '查询' } | Select-Object -First 1
-        $cbDisp = $panels[1].Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.DropDownStyle -eq 'DropDown' } | Select-Object -First 1
-        $txtVd = $panels[5].Controls | Where-Object { $_ -is [Windows.Forms.TextBox] } | Select-Object -First 1
+        $btnQuery = $panels[$nav.SelectedIndex].Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -ceq '查询' } | Select-Object -First 1
+        $cbDisp = $panels[$nav.SelectedIndex].Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.DropDownStyle -eq 'DropDown' } | Select-Object -First 1
+        $txtVd = $panels[$nav.Items.IndexOf('独立窗口')].Controls | Where-Object { $_ -is [Windows.Forms.TextBox] } | Select-Object -First 1
         $btnSave = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -ceq '保存' } | Select-Object -First 1
         Check ($null -ne $btnQuery -and $null -ne $cbDisp -and $null -ne $txtVd -and $null -ne $btnSave) '5.1 settings controls missing'
         $fixture.QueryMode = 'error'
@@ -432,8 +432,10 @@ try {
         $fixture.OnShowDialog = {
             param($dlg)
             $nav = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.ListBox] }
-            $nav.SelectedItem = '性能'
             $tabs = @($dlg.Controls | Where-Object { $_ -is [Windows.Forms.Panel] -and $_.Width -gt 400 })
+            $common = $tabs[0]
+            ($common.Controls | Where-Object Text -eq '性能预设').PerformClick()
+            Check ($nav.SelectedItem -eq '性能') 'Performance shortcut failed'
             $perf = $tabs[$nav.SelectedIndex]
             Check $perf.Visible 'Performance panel hidden'
             foreach ($profile in @(@('低延迟',1280,60,6), @('高清',1920,60,12), @('流畅',1280,60,4))) {
@@ -441,7 +443,7 @@ try {
                 $summary = "$($profile[1]) px  ·  $($profile[2]) 帧/秒  ·  $($profile[3]) Mbps  ·  H.264"
                 Check ($perf.Controls.Text -contains $summary) "Wrong preset summary for $($profile[0])"
             }
-            $codec = $tabs[1].Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.Items.Contains('H.265') }
+            $codec = $tabs[$nav.Items.IndexOf('画面')].Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.Items.Contains('H.265') }
             $encoder = $perf.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] }
             $codec.SelectedIndex = 1
             ($perf.Controls | Where-Object Text -eq '查询').PerformClick()
@@ -452,13 +454,23 @@ try {
             Check ($codec.SelectedIndex -eq 0 -and $encoder.SelectedIndex -eq 0 -and $encoder.Items[1] -eq 'c2.fast (硬件)') 'Preset retained incompatible encoder'
             $encoder.SelectedIndex = 1
             ($perf.Controls | Where-Object Text -eq '性能监控').Checked = $true
-            $nav.SelectedItem = '播放'
+            $console = $common.Controls | Where-Object Text -eq '显示投屏日志窗口'
+            $console.Checked = $true
+            Check ($perf.Controls.Text -like '*监控才能生效*') 'No warning about the log window'
+            $nav.SelectedItem = '常用'
+            $warning = $common.Controls | Where-Object Text -eq '性能监控将暂停'
+            Check $warning.Visible 'Common settings hid a monitor conflict'
+            $console.Checked = $false
+            Check (!$warning.Visible) 'Monitor warning did not clear'
+            Check ($common.Controls.Text -contains '投屏画面 · 低功耗') 'Missing selected profile'
+            ($common.Controls | Where-Object Text -eq '播放设置').PerformClick()
+            Check ($nav.SelectedItem -eq '播放') 'Playback shortcut failed'
             $play = $tabs[$nav.SelectedIndex]
             $buffers = @($play.Controls | Where-Object { $_ -is [Windows.Forms.NumericUpDown] } | Sort-Object Top)
             $auto = $play.Controls | Where-Object Text -eq '自动'
             $renderer = $play.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] }
             Check ($play.Visible -and $auto.Checked -and !$buffers[1].Enabled -and $buffers[1].Value -eq 50) 'Expected automatic audio buffer'
-            ($tabs[2].Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.Items.Contains('FLAC（无损）') }).SelectedIndex = 2
+            ($tabs[$nav.Items.IndexOf('声音')].Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.Items.Contains('FLAC（无损）') }).SelectedIndex = 2
             Check ($buffers[1].Value -eq 120) 'FLAC buffer default missing'
             $buffers[0].Value = 80
             $auto.Checked = $false
@@ -467,7 +479,20 @@ try {
             $auto.Checked = $false
             Check ($buffers[1].Enabled -and $buffers[1].Value -eq 0) 'Manual zero was lost'
             $renderer.SelectedItem = 'OpenGL'
+            $nav.SelectedItem = '常用'
+            Check ($common.Controls.Text -contains '电脑播放 · OpenGL' -and $common.Controls.Text -like '*80 毫秒*0 毫秒*') 'Playback summary stale'
+            $size = $common.Controls | Where-Object { $_ -is [Windows.Forms.NumericUpDown] }
+            $size.Value = 1000
+            Check ($common.Controls.Text -contains '投屏画面') 'Manual edit retained a stale preset'
+            $size.Value = 960
             foreach ($scale in @(1, 1.5)) {
+                $common.Scale([Drawing.SizeF]::new($scale, $scale))
+                foreach ($button in @($common.Controls | Where-Object { $_ -is [Windows.Forms.Button] })) {
+                    Check ($button.Right -le $common.Width -and $button.Bottom -le $common.Height) 'Shortcut outside settings'
+                    foreach ($label in @($common.Controls | Where-Object { $_ -is [Windows.Forms.Label] })) {
+                        Check (!$button.Bounds.IntersectsWith($label.Bounds)) "Shortcut covered '$($label.Text)'"
+                    }
+                }
                 $play.Scale([Drawing.SizeF]::new($scale, $scale))
                 foreach ($ctrl in $play.Controls) {
                     Check ($ctrl.Right -le $play.Width -and $ctrl.Bottom -le $play.Height) "Playback item '$($ctrl.Text)' clipped at $scale"
