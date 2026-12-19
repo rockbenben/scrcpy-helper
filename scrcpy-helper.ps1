@@ -1863,7 +1863,7 @@ $apps = [ordered]@{
 # 用 [ordered] 有序表：保存出来的 JSON 键顺序就按下面的分组排（画面/声音/控制/…），不再是哈希随机序、看着乱。
 $defaults = [ordered]@{
     # 画面
-    maxSize = 1496; maxFps = 0; bitRate = 0; videoCodec = ''; crop = ''; hwDec = ''; ignoreEncoderConstraints = $false; displayId = ''
+    maxSize = 1496; maxFps = 60; bitRate = 0; videoCodec = ''; crop = ''; hwDec = ''; ignoreEncoderConstraints = $false; displayId = ''
     perfMonitor = $false; videoEncoder = ''; encoderSerial = ''; encoderCodec = ''
     videoBuffer = 0; audioBuffer = 50; customAudioBuffer = $false; renderDriver = ''
     # 声音
@@ -1893,6 +1893,22 @@ $defaults = [ordered]@{
     # 控制台
     showConsole = $false
 }
+$performancePresets = @(
+    @{ Name='均衡'; Size=$defaults.maxSize; Fps=$defaults.maxFps; Rate=$defaults.bitRate },
+    @{ Name='高清'; Size=1920; Fps=60; Rate=12 },
+    @{ Name='流畅'; Size=1280; Fps=60; Rate=4 },
+    @{ Name='低功耗'; Size=960; Fps=30; Rate=3 }
+)
+function Get-PerformancePresetName {
+    param($Size, $Fps, $Rate, $Codec)
+    foreach ($preset in $performancePresets) {
+        if (!$Codec -and $Size -eq $preset.Size -and $Fps -eq $preset.Fps -and $Rate -eq $preset.Rate) {
+            return $preset.Name
+        }
+    }
+    return '自定义'
+}
+
 $settings = [ordered]@{}
 foreach ($k in $defaults.Keys) { $settings[$k] = $defaults[$k] }
 $script:preserveUnreadableSettings = $false
@@ -2643,12 +2659,15 @@ public sealed class CastMetrics {
 
     bool HasSample { get { return age.IsRunning && age.ElapsedMilliseconds < 4000; } }
 
+    public string FrameRate {
+        get { lock (sync) { return !HasSample ? "等待采样" : fps == "0" ? "暂无新帧" : fps + " FPS"; } }
+    }
+
     public string Summary {
         get {
             lock (sync) {
-                string rate = !HasSample ? "等待采样" : fps == "0" ? "暂无新帧" : fps + " FPS";
-                if (texture == null) return rate;
-                return rate + (decoder.Length > 0 ? " · 硬件解码" : " · 软件解码");
+                if (texture == null) return FrameRate;
+                return FrameRate + (decoder.Length > 0 ? " · 硬件解码" : " · 软件解码");
             }
         }
     }
@@ -4972,12 +4991,10 @@ function Show-Settings {
         $format = if ($cbVCodec.SelectedIndex) { $cbVCodec.Text } else { 'H.264' }
         $capPreset.Text = "$size  ·  $fps  ·  $rate  ·  $format"
         $capProfile.Text = $capPreset.Text
-        $lblProfile.Text = '投屏画面'
+        $currentPreset = Get-PerformancePresetName $nudSize.Value $nudFps.Value $nudBit.Value $cbVCodec.Vals[$cbVCodec.SelectedIndex]
+        $lblProfile.Text = "投屏画面 · $currentPreset"
         foreach ($button in $presetButtons) {
-            $profile = $button.Tag
-            $selected = $cbVCodec.SelectedIndex -eq 0 -and $nudSize.Value -eq $profile.Size -and
-                $nudFps.Value -eq $profile.Fps -and $nudBit.Value -eq $profile.Rate
-            if ($selected) { $lblProfile.Text = "投屏画面 · $($profile.Name)" }
+            $selected = $button.Tag.Name -eq $currentPreset
             $button.BackColor = if ($selected) { $cRedBg } else { $cWhite }
             $button.ForeColor = if ($selected) { $cRedDark } else { $cInk }
             $button.FlatAppearance.BorderColor = if ($selected) { $cRedBorder } else { $cLineStrong }
@@ -4985,18 +5002,12 @@ function Show-Settings {
     }
     foreach ($nud in @($nudSize, $nudFps, $nudBit)) { $nud.Add_ValueChanged($syncPreset) }
     $x = 14
-    foreach ($preset in @(
-        @{ Name='均衡'; Size=$defaults.maxSize; Fps=$defaults.maxFps; Rate=$defaults.bitRate },
-        @{ Name='高清'; Size=1920; Fps=60; Rate=12 },
-        @{ Name='流畅'; Size=1280; Fps=60; Rate=4 },
-        @{ Name='低功耗'; Size=960; Fps=30; Rate=3 }
-    )) {
+    foreach ($preset in $performancePresets) {
         $btnPreset = New-SecondaryBtn $preset.Name $x 40 90 32
         $btnPreset.Tag = $preset
         $presetButtons += $btnPreset
-        $fpsTip = if ($preset.Fps) { "$($preset.Fps) 帧/秒" } else { '帧率不限' }
         $rateTip = if ($preset.Rate) { "$($preset.Rate) Mbps" } else { '默认码率' }
-        $tt.SetToolTip($btnPreset, "$($preset.Size) px · $fpsTip · $rateTip · H.264")
+        $tt.SetToolTip($btnPreset, "$($preset.Size) px · $($preset.Fps) 帧/秒 · $rateTip · H.264")
         $btnPreset.Add_Click({
             $p = $this.Tag
             $nudSize.Value = $p.Size
@@ -9220,8 +9231,8 @@ try {
     $btnCapScreenOff  = New-CapsuleBtn '投屏息屏'     102 202 82 28 $settings.screenOff
     $btnCapOnTop      = New-CapsuleBtn '窗口置顶'     192 202 82 28 $settings.onTop
     $btnCapBorderless = New-CapsuleBtn '无边框'       282 202 74 28 $settings.borderless
-    $resLabelInit     = if ([int]$settings.maxSize -le 0) { '清晰度：原画 ▾' } else { "清晰度：$($settings.maxSize) ▾" }
-    $btnCapRes        = New-CapsuleBtn $resLabelInit 410 202 110 28 $false -Dropdown
+    $presetLabel = { "性能预设：$(Get-PerformancePresetName $settings.maxSize $settings.maxFps $settings.bitRate $settings.videoCodec) ▾" }
+    $btnCapRes        = New-CapsuleBtn (& $presetLabel) 376 202 144 28 $false -Dropdown
     $resMenu = New-Object System.Windows.Forms.ContextMenuStrip
     $resMenu.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
     $form.Controls.AddRange(@($btnCapAudio, $btnCapScreenOff, $btnCapOnTop, $btnCapBorderless, $btnCapRes))
@@ -9328,7 +9339,7 @@ try {
     $tt.SetToolTip($btnCapOnTop, '开关「投屏窗口总在最前」。点一下自动保存，新投屏生效。')
     $borderlessHelp = Get-BorderlessWindowHelp
     $tt.SetToolTip($btnCapBorderless, "开关普通投屏与带预览录制的「无边框窗口」。$($borderlessHelp.Tip)点一下自动保存，新投屏生效。")
-    $tt.SetToolTip($btnCapRes, '快速调整投屏最长边清晰度上限。点一下可挑常用档位并自动保存，新投屏生效。')
+    $tt.SetToolTip($btnCapRes, '同时调整清晰度、帧率和码率，视频编码切回 H.264。自动保存，下次投屏或录屏生效。只调清晰度请到「设置 > 常用」。')
 
     # ---------------- 状态与交互同步 ----------------
     $syncCapsules = {
@@ -9336,7 +9347,7 @@ try {
         $btnCapScreenOff.CapData.On = [bool]$settings.screenOff; $btnCapScreenOff.Invalidate()
         $btnCapOnTop.CapData.On = [bool]$settings.onTop; $btnCapOnTop.Invalidate()
         $btnCapBorderless.CapData.On = [bool]$settings.borderless; $btnCapBorderless.Invalidate()
-        $btnCapRes.CapData.Text = if ([int]$settings.maxSize -le 0) { '清晰度：原画 ▾' } else { "清晰度：$($settings.maxSize) ▾" }
+        $btnCapRes.Text = $btnCapRes.CapData.Text = & $presetLabel
         $btnCapRes.Invalidate()
     }
 
@@ -9401,8 +9412,20 @@ try {
             $lblSession.ForeColor = $pnlSession.ForeColor
             if ($activeProcs.Count -gt 0) {
                 $camCount = @($script:camSessions | Where-Object { -not $_.Stopped -and $_.Proc -and -not (Test-ProcessExited $_.Proc) }).Count
-                $firstSerial = [string]$activeProcs[0].Serial
-                $firstName = if ($firstSerial) { Get-FriendlyName $firstSerial -CachedOnly } else { '设备' }
+                $brief = @()
+                $details = @(foreach ($item in $activeProcs) {
+                    $device = if ($item.Serial) { Get-FriendlyName $item.Serial -CachedOnly } else { '设备' }
+                    if ($activeProcs.Count -eq 1) { $firstName = $device }
+                    if ($brief.Count -lt 2) {
+                        $rate = if ($item.Metrics) { " $($item.Metrics.FrameRate)" }
+                        $brief += "$device$rate"
+                    }
+                    $identity = if ($device -ne $item.Serial -and $item.Serial) { "$device（$($item.Serial)）" } else { $device }
+                    $kind = if ($item.RecBg) { '后台录屏' } elseif ($item.Rec) { '录屏' } elseif ($item.MirrorWindow) { '投屏' } else { '摄像头' }
+                    $instance = if ($activeProcs.Count -gt 1) { " · $kind · 进程 $($item.Proc.Id)" }
+                    $metricsText = if ($item.Metrics) { " · $($item.Metrics.Details)" }
+                    "$identity$instance$metricsText"
+                })
                 if ($activeProcs.Count -eq 1) {
                     if ($recCount -gt 0) {
                         $sessText = $(if ($recStatus) { "$recStatus · $firstName" } elseif ($hasBgRec) { "后台录屏中 · $firstName" } else { "录屏中 · $firstName" })
@@ -9413,23 +9436,17 @@ try {
                             ($activeProcs[0].Gate -and !($activeProcs[0].Gate.Frame -and $activeProcs[0].Gate.Texture)))) {
                             "等待投屏画面 · $firstName"
                         } elseif ($activeProcs[0].Metrics) {
-                            $targetName = if ($firstSerial -cne $script:uiState.SelectedSerial) { " · $firstName" }
-                            "投屏中$targetName · $($activeProcs[0].Metrics.Summary)"
+                            "投屏中 · $firstName · $($activeProcs[0].Metrics.Summary)"
                         } else { "投屏中 · $firstName" }
                     }
                 } else {
-                    $sessText = $(if ($recCount -gt 0) { "运行中 · 共 $($activeProcs.Count) 个会话（含录屏）" } else { "运行中 · 共 $($activeProcs.Count) 个会话" })
+                    $recHint = if ($recCount -gt 0) { '（含录屏）' }
+                    $sessText = "$($activeProcs.Count) 个会话$recHint · $($brief -join ' / ')"
+                    if ($activeProcs.Count -gt 2) { $sessText += ' …' }
                 }
                 if ($ringActive) {
                     $sessText += $(if ($ringStopping) { ' · 正在停止响铃' } else { ' · 正在响铃' })
                 }
-                $details = @(foreach ($item in $activeProcs) {
-                    if ($item.Metrics) {
-                        $instance = if ($activeProcs.Count -gt 1) { "（进程 $($item.Proc.Id)）" }
-                        "$($item.Serial)$instance · $($item.Metrics.Details)"
-                    }
-                })
-                if ($details.Count -and $activeProcs.Count -gt 1) { $sessText += ' · 悬停查看性能' }
                 $tt.SetToolTip($lblSession, ($details -join "`r`n"))
                 $lblSession.Text = $sessText
                 $btnQuickStop.Text = '■ 停止'
@@ -9915,26 +9932,32 @@ try {
     $btnCapRes.Add_Click({
         if ($script:mainFlow.Busy) { return }
         $resMenu.Items.Clear()
-        foreach ($opt in @(
-            @{ Text = '原画（不限制）'; Val = 0 },
-            @{ Text = '1920 px（超清）'; Val = 1920 },
-            @{ Text = '1496 px（默认）'; Val = 1496 },
-            @{ Text = '1280 px（更流畅）'; Val = 1280 },
-            @{ Text = '960 px（弱网省流）'; Val = 960 }
-        )) {
-            $mark = if ([int]$settings.maxSize -eq $opt.Val) { '✓ ' } else { '   ' }
-            $mi = New-Object System.Windows.Forms.ToolStripMenuItem("$mark$($opt.Text)")
-            $mi.Tag = $opt.Val
+        $current = Get-PerformancePresetName $settings.maxSize $settings.maxFps $settings.bitRate $settings.videoCodec
+        foreach ($opt in $performancePresets) {
+            $rate = if ($opt.Rate) { "$($opt.Rate) Mbps" } else { '默认码率' }
+            $mi = New-Object System.Windows.Forms.ToolStripMenuItem("$($opt.Name)   $($opt.Size) px · $($opt.Fps) 帧/秒 · $rate · H.264")
+            $mi.Checked = $current -eq $opt.Name
+            $mi.Tag = $opt
             $mi.Add_Click({
                 param($sender, $eventArgs)
-                $v = [int]$sender.Tag
-                $settings.maxSize = $v
+                $profile = $sender.Tag
+                $settings.maxSize = $profile.Size
+                $settings.maxFps = $profile.Fps
+                $settings.bitRate = $profile.Rate
+                $settings.videoCodec = ''
+                if ($settings.encoderCodec -ne 'h264') {
+                    $settings.videoEncoder = $settings.encoderCodec = $settings.encoderSerial = ''
+                }
                 Save-Settings; & $syncCapsules
-                $label = if ($v -le 0) { '原画（不限制）' } else { "$v px" }
-                & $script:showTempHint "清晰度上限已改为 $label（新投屏生效）" $cText2 3500
+                & $script:showTempHint "已选择「$($profile.Name)」，下次投屏或录屏生效。" $cText2 3500
             })
             [void]$resMenu.Items.Add($mi)
         }
+        [void]$resMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+        $custom = New-Object System.Windows.Forms.ToolStripMenuItem('自定义清晰度与画面…')
+        $custom.Checked = $current -eq '自定义'
+        $custom.Add_Click({ $btnSettings.PerformClick() })
+        [void]$resMenu.Items.Add($custom)
         $resMenu.Show($btnCapRes, 0, $btnCapRes.Height)
     })
 

@@ -8,7 +8,7 @@ foreach ($name in @('Get-SessionView','New-ScreenLaunch','Test-LaunchTarget','St
         'Get-AdbDeviceState','Test-Wireless','Test-TcpAddress','Test-MdnsSerial','Get-DeviceConnectionGroups','Get-DeviceMirrorTargets',
         'Select-CurrentDeviceConnection','Remove-PreferredDeviceConnection','Update-FmDeviceList','Update-FmButtons',
         'Start-WirelessMirror','Resolve-Target','Get-RecordingExtension','Get-RecordingArgs','Get-MirrorArgs',
-        'Get-VideoArgs','Get-DisplayCompatibilityArgs','Get-HwDecArgs','Get-AudioArgs','Get-ControlArgs','Get-WindowArgs')) {
+        'Get-VideoArgs','Get-DisplayCompatibilityArgs','Get-HwDecArgs','Get-AudioArgs','Get-ControlArgs','Get-WindowArgs','Get-PerformancePresetName')) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
     }, $true)
@@ -503,21 +503,33 @@ foreach ($case in $results) {
 
 & {
     $resClick = Get-ClickAction 'btnCapRes'
+    foreach ($varName in 'defaults','performancePresets') {
+        $assignment = $ast.Find({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.VariablePath.UserPath -eq $varName }, $true)
+        . ([scriptblock]::Create($assignment.Extent.Text))
+    }
     $resMenu = [pscustomobject]@{ Items=[Collections.ArrayList]::new() }
     $resMenu | Add-Member ScriptMethod Show {}
     $btnCapRes = @{}
-    $settings = @{ maxSize=0 }
+    $settings = @{ maxSize=1496; maxFps=0; bitRate=0; videoCodec=''; videoBuffer=50 }
     $syncCapsules = { $fixture.Synced = $settings.maxSize }
     $script:mainFlow = @{ Busy=$false }
     $fixture = @{ Hint='' }
     $script:showTempHint = { param($Text) $fixture.Hint = $Text }
     function Save-Settings { $fixture.Saved = $true }
     & $resClick
+    Check ($resMenu.Items[5].Checked -and !$resMenu.Items[0].Checked) 'Unlimited legacy FPS shown as balanced'
+    $settings.videoCodec = 'h265'
+    $settings.encoderCodec = 'h265'
+    $settings.videoEncoder = 'c2.test.hevc'
     $item1280 = $resMenu.Items | Where-Object { $_.Text -like '*1280*' } | Select-Object -First 1
     Check ($null -ne $item1280) 'Resolution menu did not include 1280 px option'
     $item1280.PerformClick()
     Check ($settings.maxSize -eq 1280 -and $fixture.Synced -eq 1280 -and $fixture.Saved) 'Resolution menu click did not save and sync maxSize'
-    Check ($fixture.Hint -like '*1280 px*') 'Resolution menu click did not show the temporary hint'
+    Check ($settings.maxFps -eq 60 -and $settings.bitRate -eq 4 -and !$settings.videoCodec -and !$settings.videoEncoder -and $settings.videoBuffer -eq 50) 'Preset did not apply compatible video options'
+    Check ($fixture.Hint -like '*流畅*') 'Missing preset hint'
+    $resMenu.Items[0].PerformClick()
+    & $resClick
+    Check ($resMenu.Items[0].Checked -and $settings.maxFps -eq 60 -and $settings.maxSize -eq 1496 -and !$settings.bitRate) 'Balanced preset did not restore 60 fps'
 }
 
 & {

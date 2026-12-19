@@ -384,7 +384,7 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
         $tray = @{}; $miTrayStopAll = @{}; $miTrayStopRec = @{}
         $lblSession = @{}; $btnQuickStop = @{}; $pnlSession = @{}; $layoutMainBody = {}
         $tt = New-Object psobject
-        $tt | Add-Member ScriptMethod SetToolTip {}
+        $tt | Add-Member ScriptMethod SetToolTip { param($control,$text) if ([object]::ReferenceEquals($control,$lblSession)) { $fixture.SessionTip = $text } }
         $scrcpyProcs = [Collections.ArrayList]::new()
         $address = '192.0.2.1:5555'
         function Find-ScrcpyWindow([int]$ProcId, [switch]$MatchSdlClass) {
@@ -400,12 +400,23 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
         & $syncLiveSession
         Check ($pnlSession.Visible -and $lblSession.Text -like '投屏中*') 'Visible mirror was missing'
         $script:uiState = @{ SelectedSerial=$address }
-        $scrcpyProcs[0] | Add-Member Metrics @{ Summary='暂无新帧 · 硬件解码'; Details='0 FPS' }
+        $scrcpyProcs[0] | Add-Member Metrics @{ Summary='暂无新帧 · 硬件解码'; FrameRate='暂无新帧'; Details='0 FPS' }
         & $syncLiveSession
-        Check ($lblSession.Text -eq '投屏中 · 暂无新帧 · 硬件解码') 'Monitor repeated device or exposed raw counters'
+        Check ($lblSession.Text -eq '投屏中 · Test phone · 暂无新帧 · 硬件解码') 'Monitor lost current device'
         $script:uiState.SelectedSerial = 'another-phone'
         & $syncLiveSession
         Check ($lblSession.Text -like '投屏中 · Test phone · *') 'Monitor hid a different device'
+        & {
+            function Get-FriendlyName($serial) { if ($serial -eq $address) { 'Phone A' } else { 'Phone B' } }
+            $scrcpyProcs = [Collections.ArrayList]::new()
+            foreach ($id in @($address,'usb-b','usb-c')) {
+                [void]$scrcpyProcs.Add(@{ Serial=$id; Proc=@{ Id=123; HasExited=$false }; MirrorWindow=@{ Seen=$true }; Metrics=@{ FrameRate='30 FPS'; Details='30 FPS' } })
+            }
+            function Update-ProcessLifecycle {}
+            & $syncLiveSession
+            Check ($lblSession.Text -like '3 个会话*Phone A 30 FPS*Phone B 30 FPS*') 'Multiple mirrors lost device names or per-device rates'
+            Check ($fixture.SessionTip -like '*Phone A*Phone B*usb-b*Phone B*usb-c*') 'Missing details for same-name devices'
+        }
         $visibleId = 0
         & $syncLiveSession
         Check (-not $pnlSession.Visible -and $tray.Text -eq 'scrcpy 投屏助手') 'Closed mirror with lingering process still shown as active'

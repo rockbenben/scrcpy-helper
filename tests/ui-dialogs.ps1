@@ -10,7 +10,7 @@ foreach ($varName in @(
     'cPaper','cFooterBg','cInk','cInkDark','cText2','cMuted','cRed','cRedDark','cRedBg','cRedStripBg','cRedBorder',
     'cLine','cLineStrong','cLineHover','cGreen','cGreenBg','cGreenBorder','cAmber','cAmberBg','cAmberBorder',
     'cSoft','cSoftHover','cTagBg','cWhite','cHover','cBusyInk','cBusyInkText','cBusySecBg','cBusySecText','cBusySecLine','cBusyLink',
-    'defaults','appVersion','releaseUrl'
+    'defaults','performancePresets','appVersion','releaseUrl'
 )) {
     $assign = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.AssignmentStatementAst] -and
@@ -25,7 +25,7 @@ foreach ($name in @(
     'New-Combo','New-Nud','New-Txt','New-Chk','Add-RoundedButtonPaint','New-PrimaryBtn','New-SecondaryBtn','New-LinkBtn',
     'New-SegSwitch','New-EscCancel','Get-AppFavorites','Show-Shortcuts','Show-Settings','Show-NewDisplay','Show-ScrcpyTextInput','Get-BorderlessWindowHelp',
     'Show-CustomDisplaySize','Convert-SettingsValue','Resolve-DisplayIdInput','Parse-DisplayList','Start-Scrcpy','Split-WindowsArguments','Fm-WinArg',
-    'Parse-ScrcpyVersion','Get-ScrcpyVersion','Format-VersionSummary','Get-VideoEncoders','Test-CommandSuccess'
+    'Parse-ScrcpyVersion','Get-ScrcpyVersion','Format-VersionSummary','Get-VideoEncoders','Test-CommandSuccess','Get-PerformancePresetName'
 )) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
@@ -444,7 +444,7 @@ try {
                 Check ($perf.Controls.Text -contains $summary) "Wrong preset summary for $($profile[0])"
             }
             ($perf.Controls | Where-Object Text -eq '均衡').PerformClick()
-            Check ($perf.Controls.Text -contains '1496 px  ·  帧率不限  ·  默认码率  ·  H.264') 'Balanced preset did not restore default video settings'
+            Check ($perf.Controls.Text -contains '1496 px  ·  60 帧/秒  ·  默认码率  ·  H.264') 'Balanced preset did not restore default video settings'
             $codec = $tabs[$nav.Items.IndexOf('画面')].Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] -and $_.Items.Contains('H.265') }
             $encoder = $perf.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] }
             $codec.SelectedIndex = 1
@@ -485,7 +485,7 @@ try {
             Check ($common.Controls.Text -contains '电脑播放 · OpenGL' -and $common.Controls.Text -like '*80 毫秒*0 毫秒*') 'Playback summary stale'
             $size = $common.Controls | Where-Object { $_ -is [Windows.Forms.NumericUpDown] }
             $size.Value = 1000
-            Check ($common.Controls.Text -contains '投屏画面') 'Manual edit retained a stale preset'
+            Check ($common.Controls.Text -contains '投屏画面 · 自定义') 'Manual edit retained a stale preset'
             $size.Value = 960
             foreach ($scale in @(1, 1.5)) {
                 $common.Scale([Drawing.SizeF]::new($scale, $scale))

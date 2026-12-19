@@ -64,6 +64,10 @@ try {
     Reset-SettingsState
     Load-Settings
     Check ($settings.ndMode -ceq 'portrait' -and $settings.ndFixed -eq $true) 'First launch did not default to a fixed portrait display'
+    Check ($settings.maxFps -eq 60) 'Fresh settings should cap at 60 fps'
+    [IO.File]::WriteAllText($cfgPath, '{"maxFps":0}')
+    Load-Settings
+    Check ($settings.maxFps -eq 0) 'Explicit unlimited frame rate was overwritten'
     [IO.File]::WriteAllText($cfgPath, '{"ndSize":"720X1280","ndDpi":"0240"}')
     Load-Settings
     Check ($settings.ndSize -ceq '720x1280' -and $settings.ndDpi -ceq '240') 'Legacy display settings did not load as valid scrcpy arguments'
