@@ -3,7 +3,7 @@ $tokens = $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path $PSScriptRoot) 'scrcpy-helper.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw $errors[0] }
-foreach ($name in @('Invoke-MainFlow','Complete-MainFlow','Start-UiTask','Read-DeviceFeed','Get-LaunchSnapshot','Test-LaunchTarget','Get-SessionView','Test-ProcessExited')) {
+foreach ($name in @('Invoke-MainFlow','Complete-MainFlow','Show-DeviceQueryFailure','Start-UiTask','Read-DeviceFeed','Get-LaunchSnapshot','Test-LaunchTarget','Get-SessionView','Test-ProcessExited')) {
     $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -78,7 +78,8 @@ $fixture = @{ Starts=0; Scans=0 }
 function Ensure-Devices {
     param($Owner,$OnDone,$OnFinally)
     $fixture.Scans++
-    try { & $OnDone @{ Success=$true; Devices=@('host:5555') } } finally { & $OnFinally }
+    $fixture.OnDone = $OnDone
+    $fixture.OnFinally = $OnFinally
 }
 $launch = {
     param($Devices,$Snapshot)
@@ -90,7 +91,23 @@ Invoke-MainFlow $launch -Source "cast" -Flag $flag -WithDevices -Launch
 if ($flag.Busy -or $fixture.Scans -or !$fixture.Snapshot) { throw 'Hot launch queued or left busy' }
 $deviceFeed.Process.HasExited = $true
 Invoke-MainFlow $launch -Source "cast" -Flag $flag -WithDevices -Launch
-if ($flag.Busy -or $fixture.Scans -ne 1 -or $fixture.Snapshot -or $fixture.Starts -ne 2) { throw 'Missing fallback' }
+if (!$flag.Busy -or $fixture.Scans -ne 1 -or $fixture.Starts -ne 1) { throw 'Fallback did not wait for the asynchronous scan' }
+try { & $fixture.OnDone @{ Success=$true; Devices=@('host:5555') } } finally { & $fixture.OnFinally }
+if ($flag.Busy -or $fixture.Snapshot -or $fixture.Starts -ne 2) { throw 'Missing fallback or busy state was not cleared' }
+
+Invoke-MainFlow $launch -Source "cast" -Flag $flag -WithDevices -Launch
+$deviceFeed.Process.HasExited = $false
+try { & $fixture.OnDone @{ Success=$true; Devices=@('host:5555') } } finally { & $fixture.OnFinally }
+if ($flag.Busy -or !$fixture.Snapshot -or $fixture.Starts -ne 3) { throw 'Fallback ignored the newly verified snapshot' }
+
+$deviceFeed.Process.HasExited = $true
+Invoke-MainFlow $launch -Source "cast" -Flag $flag -WithDevices -Launch
+try { & $fixture.OnDone @{ Success=$false; Devices=@() } } finally { & $fixture.OnFinally }
+if ($flag.Busy -or !$script:hintKeepAfterFlow -or $fixture.Starts -ne 3) { throw 'Failed query did not show its error or left the action busy' }
+
+Invoke-MainFlow $launch -Source "cast" -Flag $flag -WithDevices -Launch
+& $fixture.OnFinally
+if ($flag.Busy -or $fixture.Starts -ne 3 -or $form.Cursor -ne [Windows.Forms.Cursors]::Default) { throw 'Cancelled scan did not release the cursor and busy state' }
 $deviceFeed.Process.HasExited = $false
 $deviceFeed.Verified = @{ Elapsed=[TimeSpan]::FromMinutes(2) }
 if (Get-LaunchSnapshot) { throw 'Expired snapshot accepted' }

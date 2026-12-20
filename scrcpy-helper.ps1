@@ -10481,15 +10481,19 @@ try {
                     return
                 }
             }
+            # GetNewClosure() 使用独立模块作用域，回调必须捕获原作用域中的函数。
+            $getSnapshot = ${function:Get-LaunchSnapshot}
+            $showFailure = ${function:Show-DeviceQueryFailure}
+            $complete = ${function:Complete-MainFlow}
             $done={
                 param($result)
                 if ($result.Success) {
-                    $verified = if ($Launch) { Get-LaunchSnapshot }
+                    $verified = if ($Launch) { & $getSnapshot }
                     & $Body @($result.Devices) $verified
                 }
-                else { Show-DeviceQueryFailure }
+                else { & $showFailure }
             }.GetNewClosure()
-            $finished={ Complete-MainFlow $flow }.GetNewClosure()
+            $finished={ & $complete $flow }.GetNewClosure()
             try { Ensure-Devices $w $done $finished }
             catch { Complete-MainFlow $flow; throw }
             return
