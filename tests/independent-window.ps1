@@ -144,21 +144,29 @@ foreach ($ignoreLimits in @($false,$true)) {
         }
     }
 }
+function Get-ScrcpyVersion { return $fixture.Version }
 foreach ($inputMode in @(
+    @{ Android=17; Version='5.2'; Keyboard='uhid'; Mouse='uhid'; Expected='--keyboard=uhid|--mouse=uhid'; Desktop=$true },
+    @{ Android=17; Version='5.1'; Expected='' },
+    @{ Android=17; Version='5.10'; Expected=''; Desktop=$true },
+    @{ Android=17; Version='5.2'; HideBars=$true; Expected='' },
     @{ Android=15; Keyboard='uhid'; Mouse='uhid'; Expected='--keyboard=uhid|--mouse=uhid' },
     @{ Android=16; Keyboard='aoa'; Mouse='uhid'; Expected='--mouse=uhid' },
     @{ Android=15; Keyboard='uhid'; Mouse=''; Expected='--keyboard=uhid' },
     @{ Android=14; Keyboard='uhid'; Mouse='uhid'; Expected='' },
-    @{ Android=0; Keyboard='uhid'; Mouse='uhid'; Expected='' }
+    @{ Android=0; Version='5.2'; Desktop=$true; Keyboard='uhid'; Mouse='uhid'; Expected='' }
 )) {
     $settings = @{
-        ndMode='landscape'; ndFixed=$true; ndNoDecor=$false; ndAudio='off'
+        ndMode='landscape'; ndFixed=$true; ndNoDecor=[bool]$inputMode.HideBars; ndAudio='off'; ndDesktopMode=$true
         keyboard=$inputMode.Keyboard; mouse=$inputMode.Mouse
     }
-    $fixture = @{ Android=$inputMode.Android; Scans=0; Pickers=0; Starts=0; Saves=0; Picker=$null }
+    $fixture = @{ Android=$inputMode.Android; Version=$inputMode.Version; Scans=0; Pickers=0; Starts=0; Saves=0; Picker=$null }
     try {
         & $click
         Check ($fixture.Starts -eq 1) 'Independent window did not launch with saved input settings'
+        Check (($fixture.Options -ccontains '--vd-desktop-mode') -eq [bool]$inputMode.Desktop) 'Desktop mode ignored device, version or decoration constraints'
+        Check (($fixture.Options -ccontains '--no-vd-system-decorations') -eq [bool]$inputMode.HideBars) 'Desktop mode overrode hidden system bars'
+        Check (@(Get-VideoArgs) -cnotcontains '--vd-desktop-mode') 'Desktop mode leaked into ordinary display capture'
         $actualInput = $fixture.Options -match '^--(keyboard|mouse)='
         Check (($actualInput -join '|') -ceq $inputMode.Expected) "Incorrect independent-window input options for Android $($inputMode.Android): $actualInput"
         Check ($settings.keyboard -ceq $inputMode.Keyboard -and $settings.mouse -ceq $inputMode.Mouse) 'Independent window changed the saved input modes'

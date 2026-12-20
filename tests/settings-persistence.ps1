@@ -64,6 +64,7 @@ try {
     Reset-SettingsState
     Complete-SettingsLoad (Start-SettingsLoad)
     Check ($settings.ndMode -ceq 'portrait' -and $settings.ndFixed -eq $true) 'First launch did not default to a fixed portrait display'
+    Check ($settings.ndDesktopMode -eq $false) 'Desktop mode enabled on first launch'
     Check ($settings.maxFps -eq 60) 'Fresh settings should cap at 60 fps'
     [IO.File]::WriteAllText($cfgPath, '{"maxFps":0}')
     Load-Settings
@@ -71,6 +72,12 @@ try {
     [IO.File]::WriteAllText($cfgPath, '{"ndSize":"720X1280","ndDpi":"0240"}')
     Load-Settings
     Check ($settings.ndSize -ceq '720x1280' -and $settings.ndDpi -ceq '240') 'Legacy display settings did not load as valid scrcpy arguments'
+    Check ($settings.ndDesktopMode -eq $false) 'Desktop mode enabled after upgrade'
+    $settings.ndDesktopMode = $true
+    Save-Settings
+    Reset-SettingsState
+    Load-Settings
+    Check ($settings.ndDesktopMode -eq $true) 'Desktop mode did not survive restart'
     Check (!$settings.videoBuffer -and !$settings.customAudioBuffer -and !$settings.renderDriver) 'Legacy playback defaults changed'
     [IO.File]::WriteAllText($cfgPath, '{"videoBuffer":-1,"audioBuffer":2001,"renderDriver":"invalid"}')
     Load-Settings

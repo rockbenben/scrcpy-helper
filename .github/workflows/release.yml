@@ -72,7 +72,7 @@ jobs:
     env:
       # 唯一版本源（见 CONTRIBUTING「打包发行版」）。常规升级 scrcpy 时只需改这里；
       # 仅当最低能力要求或上游组件变化时，再同步更新 CONTRIBUTING.md / THIRD-PARTY-NOTICES.md。
-      SCRCPY_VERSION: '5.1'
+      SCRCPY_VERSION: '5.2'
       RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
       RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
       PROMOTE_LATEST: ${{ needs.resolve.outputs.latest }}

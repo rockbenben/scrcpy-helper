@@ -494,6 +494,26 @@ try {
             $script:dpiScale = $prevDpiScale
         }
         $cbDisp.SelectedIndex = 2
+        $nav.SelectedItem = '独立窗口'
+        $nd = $panels[$nav.SelectedIndex]
+        $desktop = $nd.Controls | Where-Object { $_.Text -like '桌面模式*' }
+        $hideBars = $nd.Controls | Where-Object { $_.Text -ceq '隐藏独立窗口的系统栏' }
+        Check ($desktop -and !$desktop.Checked) 'Expected desktop mode to default to off'
+        $desktop.Checked = $true
+        $hideBars.Checked = $true
+        Check (!$desktop.Checked) 'Hiding system bars did not disable desktop mode'
+        $desktop.Checked = $true
+        Check (!$hideBars.Checked) 'Desktop mode did not restore system bars'
+        $hint = $nd.Controls | Where-Object { $_.Text -like '应用可能以浮窗打开*' }
+        foreach ($scale in @(1, 1.5)) {
+            $nd.Scale([Drawing.SizeF]::new($scale, $scale))
+            foreach ($item in @($desktop, $hint)) {
+                Check ($item -and $nd.ClientRectangle.Contains($item.Bounds)) 'Desktop option outside settings panel'
+                foreach ($other in $nd.Controls) {
+                    Check ($item -eq $other -or !$item.Bounds.IntersectsWith($other.Bounds)) "Desktop option overlaps '$($other.Text)'"
+                }
+            }
+        }
         $txtVd.Text = '  WorkDisplay  '
         $btnSave.PerformClick()
     }
@@ -504,6 +524,8 @@ try {
         $fixture.OnShowDialog = $null
     }
     Check ($fixture.SettingsSaved -eq 1 -and $settings.displayId -ceq '2' -and $settings.vdName -ceq 'WorkDisplay') '5.1 settings did not save displayId or vdName'
+    Check ($settings.ndDesktopMode -and !$settings.ndNoDecor) 'Desktop mode selection was not saved'
+    $settings.ndDesktopMode = $defaults.ndDesktopMode
     $settings.displayId = $defaults.displayId
     $settings.vdName = $defaults.vdName
 

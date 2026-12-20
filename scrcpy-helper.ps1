@@ -2289,7 +2289,7 @@ $defaults = [ordered]@{
     # 窗口
     fullscreen = $false; onTop = $false; borderless = $false; minToTray = $false
     # 独立窗口
-    ndSize = ''; ndDpi = ''; ndNoDecor = $false; ndMode = 'portrait'; ndFixed = $true; ndBorderless = $false; ndAudio = 'auto'; vdName = ''
+    ndSize = ''; ndDpi = ''; ndNoDecor = $false; ndDesktopMode = $false; ndMode = 'portrait'; ndFixed = $true; ndBorderless = $false; ndAudio = 'auto'; vdName = ''
     # 录制
     recFormat = 'mp4'; recTimeLimit = 0; recBackground = $false; recDir = ''; lastRecDir = ''
     # 通用
@@ -2719,13 +2719,15 @@ function Get-MirrorArgs {
 }
 function Get-NewDisplayArgs {
     param($sz = $settings.ndSize, $dpi = $settings.ndDpi, [bool]$fixed = $settings.ndFixed, [bool]$noDecor = $settings.ndNoDecor,
-        [bool]$borderless = $settings.ndBorderless)
+        [bool]$borderless = $settings.ndBorderless, [bool]$desktopMode = $false)
     $nd = if ($sz -and $dpi) { "--new-display=$sz/$dpi" } elseif ($sz) { "--new-display=$sz" } elseif ($dpi) { "--new-display=/$dpi" } else { '--new-display' }
     # 安卓默认可能把虚拟屏的输入法显示在手机主屏。
     $a = @($nd, '--display-ime-policy=local')
     # 固定分辨率时不加 --flex-display，避免调整电脑窗口大小时安卓应用重新排版。
     if (-not $fixed) { $a += '--flex-display' }
+    # scrcpy 拒绝同时启用桌面模式和隐藏系统栏，手改配置冲突时保留原有的隐藏选项。
     if ($noDecor) { $a += '--no-vd-system-decorations' }
+    elseif ($desktopMode) { $a += '--vd-desktop-mode' }
     if ($borderless) { $a += '--window-borderless' }
     return @($a)
 }
@@ -4960,6 +4962,10 @@ function Show-Settings {
     $txtVdName.Text = [string]$settings.vdName
     $capVdName = New-Caption '不填=默认（scrcpy）；同时用于普通投屏与独立窗口' 110 249
     $capVdName.MaximumSize = New-Object System.Drawing.Size(294, 0)
+    $chkDesktopMode = New-Chk '桌面模式（Android 17+）' ($settings.ndDesktopMode -and !$settings.ndNoDecor) 14 289
+    $chkDesktopMode.Add_CheckedChanged({ if ($chkDesktopMode.Checked) { $chkNoDecor.Checked = $false } })
+    $chkNoDecor.Add_CheckedChanged({ if ($chkNoDecor.Checked) { $chkDesktopMode.Checked = $false } })
+    $tt.SetToolTip($chkDesktopMode, '需 scrcpy 5.2 及以上，不能同时隐藏系统栏。若应用无法打开，请取消勾选后重开独立窗口。')
     $tt.SetToolTip($cbNdSize, '一般选「自动」即可。需要指定尺寸时，可输入宽和高，例如 2560x1440。')
     $tt.SetToolTip($cbNdDpi, '调节独立窗口里的字和按钮大小。显示太大时选「小」。')
     $tt.SetToolTip($chkNoDecor, '隐藏独立窗口里的时间、电量和底部导航栏。想恢复时，取消勾选并重开窗口。')
@@ -4970,7 +4976,8 @@ function Show-Settings {
         (New-Caption '可直接输入，如 2560x1440。不填=自动。' 110 46),
         (New-Lbl '界面缩放：' 14 76), $cbNdDpi,
         $chkNoDecor, $chkNdBorderlessSet, $capNdBorderlessSet,
-        (New-Lbl '虚拟屏名称：' 14 221), $txtVdName, $capVdName))
+        (New-Lbl '虚拟屏名称：' 14 221), $txtVdName, $capVdName,
+        $chkDesktopMode, (New-Caption '应用可能以浮窗打开。开启后会取消隐藏系统栏。' 32 315)))
 
     # ===== 录制 =====
     $tabRec = New-Object System.Windows.Forms.Panel
@@ -5289,6 +5296,7 @@ function Show-Settings {
         $settings.minToTray  = $chkMinTray.Checked
         $settings.ndSize     = $ndSize
         $settings.ndDpi      = $cbNdDpi.Vals[$cbNdDpi.SelectedIndex]
+        $settings.ndDesktopMode = $chkDesktopMode.Checked
         $settings.ndNoDecor  = $chkNoDecor.Checked
         $settings.ndBorderless = $chkNdBorderlessSet.Checked
         $settings.vdName     = Convert-SettingsValue 'vdName' $txtVdName.Text ''
@@ -6146,8 +6154,15 @@ function Show-NewDisplay {
             if ($settings.keyboard -eq 'uhid') { $inputArgs += '--keyboard=uhid' }
             if ($settings.mouse -eq 'uhid') { $inputArgs += '--mouse=uhid' }
         }
+        $desktopMode = $false
+        if ($settings.ndDesktopMode -and !$settings.ndNoDecor) {
+            $android = (Get-DevInfo $serial -CachedOnly).Ver
+            # 版本未知时交给 scrcpy 判断，切换到已知旧设备或旧版工具时沿用普通独立窗口。
+            $desktopMode = (!$android -or $android -ge 17) -and (Get-ScrcpyVersion) -notmatch '^5\.[01](?!\d)'
+        }
         if (!(Test-LaunchTarget $snapshot $serial)) { return }
-        Start-Scrcpy ($pre + @(Get-DisplayCompatibilityArgs) + @(Get-NewDisplayArgs $ndSz $ndDpi $chkFixed.Checked $settings.ndNoDecor -borderless $chkNdBorderless.Checked) + $inputArgs + $titleArg + "--start-app=$target") -AudioMode $effAudio
+        $displayArgs = @(Get-NewDisplayArgs $ndSz $ndDpi $chkFixed.Checked $settings.ndNoDecor -borderless $chkNdBorderless.Checked -desktopMode $desktopMode)
+        Start-Scrcpy ($pre + @(Get-DisplayCompatibilityArgs) + $displayArgs + $inputArgs + $titleArg + "--start-app=$target") -AudioMode $effAudio
     }
 }
 
