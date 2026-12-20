@@ -4553,11 +4553,32 @@ function Send-ScrcpyText {
 
 function Show-ScrcpyTextInput {
     param($Owner, [IntPtr]$Window, $Entry)
-    $dialog = New-Dialog '快捷输入' 400 126 $Owner
+    $dialog = New-Dialog '快捷输入' 420 188 $Owner
     $dialog.StartPosition = 'Manual'
     $dialog.TopMost = [Native.Win]::IsTopmost($Window)
-    # 在 DPI 缩放完成后按目标投屏窗口居中，避免多屏或高 DPI 跑偏。
+
+    $defaultPrompt = '用 Windows 输入法打字，回车发送，Shift+回车换行。'
+    $caption = New-Caption $defaultPrompt 16 14
+    $caption.MaximumSize = New-Object System.Drawing.Size(388, 0)
+    $inputBox = New-Txt 16 38 388 88
+    $inputBox.Multiline = $true
+    $inputBox.WordWrap = $true
+    $inputBox.AcceptsReturn = $true
+    $inputBox.ScrollBars = [System.Windows.Forms.ScrollBars]::Vertical
+    $inputFont = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
+    $inputBox.Font = $inputFont
+    $inputBox.AccessibleName = '快捷输入文字'
+    $clipHint = New-Caption '发送后留在剪贴板' 16 147
+    $clipHint.MaximumSize = New-Object System.Drawing.Size(212, 0)
+    $cancel = New-SecondaryBtn '取消' 236 140 80 32
+    $send = New-PrimaryBtn '发送' 324 140 80 32 10
+    $send.Enabled = $false
+    $state = @{ Sent = $false }
+
+    # 在 DPI 缩放完成后按目标投屏窗口居中，避免多屏或高 DPI 跑偏；同步修正 MaximumSize 防止高 DPI 误换行。
     $dialog.Add_Load({
+        $caption.MaximumSize = New-Object System.Drawing.Size($inputBox.Width, 0)
+        $clipHint.MaximumSize = New-Object System.Drawing.Size(([Math]::Max(80, $cancel.Left - $clipHint.Left - 8)), 0)
         $bounds = try { [Native.Win]::GetWindowBounds($Window) } catch { $null }
         $area = try {
             [System.Windows.Forms.Screen]::FromHandle($Window).WorkingArea
@@ -4578,22 +4599,34 @@ function Show-ScrcpyTextInput {
         $dialog.Location = New-Object System.Drawing.Point($x, $y)
     })
 
-    $defaultPrompt = '用 Windows 输入法打字，选词后按回车发送。'
-    $caption = New-Caption $defaultPrompt 16 14
-    $caption.MaximumSize = New-Object System.Drawing.Size(368, 0)
-    $inputBox = New-Txt 16 38 368 26
-    $inputBox.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
-    $inputBox.AccessibleName = '快捷输入文字'
-    $clipHint = New-Caption '发送后留在剪贴板' 16 85
-    $clipHint.MaximumSize = New-Object System.Drawing.Size(192, 0)
-    $cancel = New-SecondaryBtn '取消' 216 78 80 32
-    $send = New-PrimaryBtn '发送' 304 78 80 32 10
-    $send.Enabled = $false
-    $state = @{ Sent = $false }
-
     $cancel.Add_Click({
         $dialog.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
         $dialog.Close()
+    })
+    $inputBox.Add_KeyDown({
+        param($s, $e)
+        if ($e.KeyCode -eq [System.Windows.Forms.Keys]::A -and $e.Modifiers -eq [System.Windows.Forms.Keys]::Control) {
+            # WinForms 多行 TextBox 不响应默认 Ctrl+A，手动全选。
+            $e.Handled = $true
+            $e.SuppressKeyPress = $true
+            $s.SelectAll()
+            return
+        }
+        if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Return) {
+            if ($e.Modifiers -eq [System.Windows.Forms.Keys]::None) {
+                $e.Handled = $true
+                $e.SuppressKeyPress = $true
+                if ($send.Enabled) { $send.PerformClick() }
+                return
+            }
+            if ($e.Modifiers -eq [System.Windows.Forms.Keys]::Shift) {
+                # 避免触发 AcceptButton 或让 Send-ScrcpyText 误判 Shift 组合键未松开。
+                $e.Handled = $true
+                $e.SuppressKeyPress = $true
+                $s.SelectedText = [Environment]::NewLine
+                return
+            }
+        }
     })
     $inputBox.Add_TextChanged({
         $send.Enabled = $inputBox.Text.Length -gt 0
@@ -4637,7 +4670,10 @@ function Show-ScrcpyTextInput {
             try { [void][Native.Win]::ActivateInputWindow($Window, $dialog.Handle) } catch {}
         }
     })
-    try { [void]$dialog.ShowDialog() } finally { $dialog.Dispose() }
+    try { [void]$dialog.ShowDialog() } finally {
+        $dialog.Dispose()
+        $inputFont.Dispose()
+    }
 }
 
 function Receive-ScrcpyTextInput {
@@ -6178,112 +6214,247 @@ function Show-WirelessPair {
     return $result.addr
 }
 
-# ---------------- 快捷键速查（键帽分组卡片） ----------------
+# ---------------- 快捷键速查（双列键帽分组卡片，非模态单例） ----------------
 # 内容依据 scrcpy 官方 doc/shortcuts.md；官方写作 MOD（默认 = 左 Alt 或左 Super），界面按用户口径统一叫 Alt。
 function Show-Shortcuts {
     param($owner)
-    $dlg = New-Dialog '快捷键速查' 420 470 $owner
+    if (-not $script:shortcutsDialogState) { $script:shortcutsDialogState = @{ Dialog = $null } }
+    $existing = $script:shortcutsDialogState.Dialog
+    if ($existing -and -not $existing.IsDisposed) {
+        if ($existing.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) {
+            $existing.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+        }
+        try { $existing.Activate() } catch {}
+        return $existing
+    }
 
-    $tip = New-Object System.Windows.Forms.Panel
-    $tip.Location = New-Object System.Drawing.Point(16, 12); $tip.Size = New-Object System.Drawing.Size(388, 32)
-    Set-CardStyle $tip 7 $cSoft $cSoft
-    $lblTip = New-Lbl '除标明「左 Alt」外，Alt 均指 左 Alt 或 左 Win 键' 12 7
-    $lblTip.ForeColor = $cText2; $lblTip.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5)
-    $tip.Controls.Add($lblTip)
+    $marginX = 16
+    $cardW = 354
+    $colGap = 12
+    $dlgW = $marginX + $cardW + $colGap + $cardW + $marginX   # 752
+    $headH = 28
+    $rowH = 26
+    $padBot = 7
+    $cardGap = 10
+    $startY = 52
 
-    $scroll = New-Object System.Windows.Forms.Panel
-    $scroll.Location = New-Object System.Drawing.Point(16, 52); $scroll.Size = New-Object System.Drawing.Size(388, 354)
-    $scroll.AutoScroll = $true; $scroll.BackColor = $cPaper
-    Enable-DoubleBuffer $scroll
-
-    $groups = @(
-        @{ Title = '窗口与显示'; Rows = @(
-            ,@('实体鼠标切回电脑', '单按左 Alt / 左 Win')
-            ,@('全屏 / 退出全屏', 'Alt + F / F11')
-            ,@('退出投屏窗口', '左 Alt + Q')
-            if (Test-ResizableBorderlessSupported) { ,@('移动无边框窗口', '左 Alt + 左键拖动') }
-            ,@('消除黑边', 'Alt + W / 双击')
-            ,@('显示帧率', 'Alt + I')
-        ) },
-        @{ Title = '手机操控'; Rows = @(
+    $windowRows = @(
+        ,@('实体鼠标切回电脑', '单按左 Alt / 左 Win')
+        ,@('全屏 / 退出全屏', 'Alt + F / F11')
+        ,@('退出投屏窗口', '左 Alt + Q')
+        if (Test-ResizableBorderlessSupported) { ,@('移动无边框窗口', '左 Alt + 左键拖动') }
+        ,@('消除黑边', 'Alt + W / 双击')
+        ,@('显示帧率', 'Alt + I')
+    )
+    $leftGroups = @(
+        @{ Title = '窗口与显示'; Rows = $windowRows },
+        @{ Title = '旋转、拖拽与摄像头'; Rows = @(
+            @('旋转手机屏幕', 'Alt + R'),
+            @('旋转投屏画面', 'Alt + ← / →'),
+            @('暂停 / 恢复画面', 'Alt + Z / Shift + Z'),
+            @('安装 APK / 传至 Download', '拖入投屏窗口'),
+            @('摄像头补光灯 开 / 关', 'Alt + T / Shift + T'),
+            @('摄像头实时变焦', 'Alt + ↑ / ↓')
+        ) }
+    )
+    $rightGroups = @(
+        @{ Title = '手机导航与鼠标'; Rows = @(
             @('回到桌面', 'Alt + H'),
             @('返回上一页', 'Alt + B'),
             @('默认鼠标回桌面 / 返回', '中键 / 右键'),
             @('实体鼠标回桌面 / 返回', 'Shift + 中键 / 右键'),
             @('多任务 / 菜单', 'Alt + S / Alt + M'),
+            @('通知栏 展开 / 收起', 'Alt + N / Shift + N')
+        ) },
+        @{ Title = '音量、息屏与输入'; Rows = @(
             @('音量 加 / 减', 'Alt + ↑ / ↓'),
-            @('锁屏 / 点亮 · 息屏继续投', 'Alt + P · Alt + O'),
+            @('锁屏点亮 / 息屏继续投', 'Alt + P / Alt + O'),
             @('唤醒并点亮手机屏幕', 'Alt + Shift + O'),
-            @('通知栏 展开 / 收起', 'Alt + N / Shift+N'),
             @('快捷输入中文', 'Ctrl + Shift + F8'),
-            @('复制到电脑 / 粘贴到手机', 'Alt + C / Alt + V')
-        ) },
-        @{ Title = '旋转与暂停'; Rows = @(
-            @('旋转手机屏幕', 'Alt + R'),
-            @('旋转投屏画面', 'Alt + ← / →'),
-            @('暂停 / 恢复画面', 'Alt + Z / Shift+Z')
-        ) },
-        @{ Title = '拖拽与摄像头'; Rows = @(
-            @('安装 APK / 传至 Download', '拖入投屏窗口'),
-            @('摄像头补光灯 开 / 关', 'Alt + T / Shift+T'),
-            @('摄像头实时变焦', 'Alt + ↑ / ↓')
+            @('复制到电脑 / 粘贴到手机', 'Alt + C / Alt + V'),
+            @('实体键盘 · 键盘设置', 'Alt + K')
         ) }
     )
 
-    $y = 0
+    $colBottom = {
+        param($groups)
+        $cy = $startY
+        for ($gi = 0; $gi -lt $groups.Count; $gi++) {
+            $cy += $headH + $groups[$gi].Rows.Count * $rowH + $padBot
+            if ($gi -lt ($groups.Count - 1)) { $cy += $cardGap }
+        }
+        return $cy
+    }
+    $dlgH = [Math]::Max((& $colBottom $leftGroups), (& $colBottom $rightGroups)) + 14
+
+    $dlg = New-Dialog '快捷键速查' $dlgW $dlgH $owner
+    $dlg.KeyPreview = $true
+
+    $fTip   = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5)
     $fTitle = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5, [System.Drawing.FontStyle]::Bold)
     $fRow   = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
     $fKbd   = New-Object System.Drawing.Font('Consolas', 8.5, [System.Drawing.FontStyle]::Bold)
-    foreach ($g in $groups) {
-        $rows = $g.Rows
-        $cardH = 30 + $rows.Count * 28 + 8
-        $card = New-Object System.Windows.Forms.Panel
-        $card.Location = New-Object System.Drawing.Point(0, $y); $card.Size = New-Object System.Drawing.Size(370, $cardH)
-        Set-CardStyle $card 10 $cWhite $cLine
-        $gt = New-Object System.Windows.Forms.Label
-        $gt.Text = $g.Title; $gt.AutoSize = $true; $gt.Location = New-Object System.Drawing.Point(12, 9)
-        $gt.Font = $fTitle; $gt.ForeColor = $cText2
-        $card.Controls.Add($gt)
-        $ry = 30
-        for ($i = 0; $i -lt $rows.Count; $i++) {
-            $pair = $rows[$i]
-            $act = New-Object System.Windows.Forms.Label
-            $act.Text = $pair[0]; $act.AutoSize = $false
-            $act.Location = New-Object System.Drawing.Point(12, ($ry + 4)); $act.Size = New-Object System.Drawing.Size(176, 20)
-            $act.Font = $fRow; $act.ForeColor = $cInk
-            $kbd = New-Object System.Windows.Forms.Label
-            $kbd.Text = $pair[1]; $kbd.AutoSize = $false
-            $kbd.Location = New-Object System.Drawing.Point(192, ($ry + 2)); $kbd.Size = New-Object System.Drawing.Size(166, 22)
-            $kbd.TextAlign = 'MiddleCenter'; $kbd.Font = $fKbd; $kbd.ForeColor = $cInk; $kbd.BackColor = $cPaper
-            $kbd.Add_Paint({
-                param($lbl, $e)
-                $gr = $e.Graphics; $gr.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-                $gr.Clear($cWhite)
-                $kp = New-RoundedPath 0.5 0.5 ($lbl.ClientSize.Width - 1.5) ($lbl.ClientSize.Height - 1.5) ([float](5 * $script:dpiScale))
-                $kb = New-Object System.Drawing.SolidBrush($cPaper); $gr.FillPath($kb, $kp); $kb.Dispose()
-                $kpen = New-Object System.Drawing.Pen($cLineStrong, 1.0); $gr.DrawPath($kpen, $kp); $kpen.Dispose(); $kp.Dispose()
-                $tf = [System.Windows.Forms.TextFormatFlags]::HorizontalCenter -bor [System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::SingleLine
-                [System.Windows.Forms.TextRenderer]::DrawText($gr, $lbl.Text, $lbl.Font, $lbl.ClientRectangle, $lbl.ForeColor, $tf)
-            })
-            $card.Controls.AddRange(@($act, $kbd))
-            if ($i -lt ($rows.Count - 1)) {
-                $sep = New-Object System.Windows.Forms.Panel
-                $sep.Location = New-Object System.Drawing.Point(12, ($ry + 27)); $sep.Size = New-Object System.Drawing.Size(346, 1)
-                $sep.BackColor = $cSoft
-                $card.Controls.Add($sep)
-            }
-            $ry += 28
-        }
-        $scroll.Controls.Add($card)
-        $y += $cardH + 10
+
+    # 非模态下 Show() 会立即返回，共享状态和待释放字体挂在 Tag 上，避免使用 .GetNewClosure() 切断作用域。
+    $dlg.Tag = @{ State = $script:shortcutsDialogState; Owner = $owner; Fonts = @($fTip, $fTitle, $fRow, $fKbd) }
+
+    $tip = New-Object System.Windows.Forms.Panel
+    $tip.Location = New-Object System.Drawing.Point($marginX, 12)
+    $tip.Size = New-Object System.Drawing.Size(($dlgW - $marginX * 2), 30)
+    Set-CardStyle $tip 7 $cSoft $cSoft
+    $lblTip = New-Object System.Windows.Forms.Label
+    $lblTip.Text = '除标明「左 Alt」外，Alt 均指 左 Alt 或 左 Win 键'
+    $lblTip.AutoSize = $false
+    $lblTip.Location = New-Object System.Drawing.Point(12, 6)
+    $lblTip.Size = New-Object System.Drawing.Size(540, 18)
+    $lblTip.TextAlign = 'MiddleLeft'
+    $lblTip.ForeColor = $cText2; $lblTip.Font = $fTip
+    $lblEsc = New-Object System.Windows.Forms.Label
+    $lblEsc.Text = '按 Esc 关闭'
+    $lblEsc.AutoSize = $false
+    $lblEsc.Location = New-Object System.Drawing.Point(588, 6)
+    $lblEsc.Size = New-Object System.Drawing.Size(120, 18)
+    $lblEsc.TextAlign = 'MiddleRight'
+    $lblEsc.ForeColor = $cMuted; $lblEsc.Font = $fTip
+    $tip.Controls.AddRange(@($lblTip, $lblEsc))
+    [void]$dlg.Controls.Add($tip)
+
+    # 用当前系统 DPI 归一化 TextRenderer 测量结果，避免在 Set-DpiScale 缩放前把键帽宽度算大两倍。
+    $measScale = 1.0
+    $gMeas = $null
+    try {
+        $gMeas = [System.Drawing.Graphics]::FromHwnd([System.IntPtr]::Zero)
+        if ($gMeas.DpiX -gt 0) { $measScale = $gMeas.DpiX / 96.0 }
+    } catch {
+        $measScale = 1.0
+    } finally {
+        if ($gMeas) { $gMeas.Dispose() }
     }
 
-    $btnClose = New-PrimaryBtn '知道了' 16 420 388 36 10
-    $btnClose.Add_Click({ $dlg.Close() })
-    $dlg.Controls.AddRange(@($tip, $scroll, $btnClose))
-    $dlg.AcceptButton = $btnClose
-    $dlg.CancelButton = $btnClose
-    [void]$dlg.ShowDialog($owner)
+    $columns = @(
+        @{ X = $marginX; Groups = $leftGroups },
+        @{ X = ($marginX + $cardW + $colGap); Groups = $rightGroups }
+    )
+    foreach ($col in $columns) {
+        $y = $startY
+        foreach ($g in $col.Groups) {
+            $rows = $g.Rows
+            $cardH = $headH + $rows.Count * $rowH + $padBot
+            $card = New-Object System.Windows.Forms.Panel
+            $card.Location = New-Object System.Drawing.Point($col.X, $y)
+            $card.Size = New-Object System.Drawing.Size($cardW, $cardH)
+            Set-CardStyle $card 10 $cWhite $cLine
+            $gt = New-Object System.Windows.Forms.Label
+            $gt.Text = $g.Title; $gt.AutoSize = $true; $gt.Location = New-Object System.Drawing.Point(12, 8)
+            $gt.Font = $fTitle; $gt.ForeColor = $cText2
+            $card.Controls.Add($gt)
+            $ry = $headH
+            for ($i = 0; $i -lt $rows.Count; $i++) {
+                $pair = $rows[$i]
+                $rawKbdW = [System.Windows.Forms.TextRenderer]::MeasureText($pair[1], $fKbd).Width
+                $kbdW = [Math]::Max(56, [int][Math]::Ceiling($rawKbdW / $measScale) + 16)
+                $kbdX = $cardW - 12 - $kbdW
+                $actW = $kbdX - 12 - 10
+
+                $act = New-Object System.Windows.Forms.Label
+                $act.Text = $pair[0]; $act.AutoSize = $false
+                $act.Location = New-Object System.Drawing.Point(12, ($ry + 3))
+                $act.Size = New-Object System.Drawing.Size($actW, 20)
+                $act.TextAlign = 'MiddleLeft'
+                $act.Font = $fRow; $act.ForeColor = $cInk
+
+                $kbd = New-Object System.Windows.Forms.Label
+                $kbd.Text = $pair[1]; $kbd.AutoSize = $false
+                $kbd.Location = New-Object System.Drawing.Point($kbdX, ($ry + 2))
+                $kbd.Size = New-Object System.Drawing.Size($kbdW, 21)
+                $kbd.TextAlign = 'MiddleCenter'; $kbd.Font = $fKbd; $kbd.ForeColor = $cInk; $kbd.BackColor = $cPaper
+                $kbd.Add_Paint({
+                    param($lbl, $e)
+                    $gr = $e.Graphics; $gr.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+                    $gr.Clear($cWhite)
+                    $kp = New-RoundedPath 0.5 0.5 ($lbl.ClientSize.Width - 1.5) ($lbl.ClientSize.Height - 1.5) ([float](5 * $script:dpiScale))
+                    $kb = New-Object System.Drawing.SolidBrush($cPaper); $gr.FillPath($kb, $kp); $kb.Dispose()
+                    $kpen = New-Object System.Drawing.Pen($cLineStrong, 1.0); $gr.DrawPath($kpen, $kp); $kpen.Dispose(); $kp.Dispose()
+                    $tf = [System.Windows.Forms.TextFormatFlags]::HorizontalCenter -bor [System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::SingleLine
+                    [System.Windows.Forms.TextRenderer]::DrawText($gr, $lbl.Text, $lbl.Font, $lbl.ClientRectangle, $lbl.ForeColor, $tf)
+                })
+                $card.Controls.AddRange(@($act, $kbd))
+                if ($i -lt ($rows.Count - 1)) {
+                    $sep = New-Object System.Windows.Forms.Panel
+                    $sep.Location = New-Object System.Drawing.Point(12, ($ry + 25))
+                    $sep.Size = New-Object System.Drawing.Size(($cardW - 24), 1)
+                    $sep.BackColor = $cSoft
+                    $card.Controls.Add($sep)
+                }
+                $ry += $rowH
+            }
+            [void]$dlg.Controls.Add($card)
+            $y += $cardH + $cardGap
+        }
+    }
+
+    # 非模态窗体下同时提供 KeyDown 与隐藏 CancelButton，确保任意焦点下按 Esc 都能关闭。
+    $escBtn = New-Object System.Windows.Forms.Button
+    $escBtn.Size = New-Object System.Drawing.Size(0, 0); $escBtn.TabStop = $false
+    $escBtn.Add_Click({
+        param($s, $e)
+        $f = $s.FindForm()
+        if ($f) { $f.Close() }
+    })
+    [void]$dlg.Controls.Add($escBtn)
+    $dlg.CancelButton = $escBtn
+    $dlg.Add_KeyDown({
+        param($s, $e)
+        if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) {
+            $e.Handled = $true
+            $e.SuppressKeyPress = $true
+            $s.Close()
+        }
+    })
+
+    # 在 Set-DpiScale 完成后按缩放后的实际尺寸重新定位到父窗右侧/左侧/居中并夹进工作区。
+    $dlg.Add_Load({
+        param($s, $e)
+        try {
+            $ow = $s.Tag.Owner
+            if ($ow -is [System.Windows.Forms.Control] -and -not $ow.IsDisposed) {
+                $gap = 12
+                $sa = [System.Windows.Forms.Screen]::FromControl($ow).WorkingArea
+                $ob = $ow.Bounds
+                $dw = $s.Width; $dh = $s.Height
+                $x = $ob.Right + $gap
+                if (($x + $dw) -gt $sa.Right) { $x = $ob.Left - $gap - $dw }
+                if ($x -lt $sa.Left -or ($x + $dw) -gt $sa.Right) {
+                    $x = $ob.Left + [int](($ob.Width - $dw) / 2)
+                }
+                $y = $ob.Top
+                if ($x -lt $sa.Left) { $x = $sa.Left }
+                if (($x + $dw) -gt $sa.Right) { $x = $sa.Right - $dw }
+                if ($y -lt $sa.Top) { $y = $sa.Top }
+                if (($y + $dh) -gt $sa.Bottom) { $y = $sa.Bottom - $dh }
+                $s.Location = New-Object System.Drawing.Point($x, $y)
+            }
+        } catch {}
+    })
+    $dlg.Add_FormClosed({
+        param($s, $e)
+        if ($s.Tag -and $s.Tag.State -and $s.Tag.State.Dialog -eq $s) {
+            $s.Tag.State.Dialog = $null
+        }
+        if ($s.Tag -and $s.Tag.Fonts) {
+            foreach ($font in $s.Tag.Fonts) {
+                if ($font) { try { $font.Dispose() } catch {} }
+            }
+        }
+    })
+
+    $script:shortcutsDialogState.Dialog = $dlg
+    if ($owner -is [System.Windows.Forms.IWin32Window]) {
+        $dlg.Show($owner)
+    } else {
+        $dlg.Show()
+    }
+    return $dlg
 }
 
 # ---------------- 设备：记住 / 友好名 / 选择 / 解析目标 ----------------
@@ -10020,7 +10191,7 @@ try {
             $script:phoneRing = $null
         }
     })
-    $btnShortcuts.Add_Click({ Invoke-MainFlow ({ Show-Shortcuts $form }) })
+    $btnShortcuts.Add_Click({ [void](Show-Shortcuts $form) })
     $openSettings = {
         param($pageName)
         Invoke-MainFlow ({ Show-Settings $form $pageName })
@@ -10242,7 +10413,7 @@ try {
     $script:fmFlow = @{ Busy = $false }
     $script:busyCards    = @($btnCastHero, $btnWirelessHero, $btnFiles, $btnCamera, $btnRecord, $btnNd)
     $script:busyCapsules = @($btnCapAudio, $btnCapScreenOff, $btnCapOnTop, $btnCapBorderless, $btnCapRes)
-    $script:busyLinks    = @($btnFindPhone, $btnShortcuts, $btnSettings, $btnDevices)
+    $script:busyLinks    = @($btnFindPhone, $btnSettings, $btnDevices)
     $script:busySnap = @()
     function Set-BusyLook {
         param([bool]$On, $Source)

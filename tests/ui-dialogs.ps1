@@ -57,7 +57,7 @@ $settings = [ordered]@{}
 foreach ($k in $defaults.Keys) { $settings[$k] = $defaults[$k] }
 
 $owner = [pscustomobject]@{ Font = [Drawing.Font]::new('Microsoft YaHei UI', 10) }
-$fixture = @{ OnShowDialog = $null; Dialog = $null; ResizableSupported = $true }
+$fixture = @{ OnShowDialog = $null; OnShow = $null; Dialog = $null; ResizableSupported = $true }
 function Test-ResizableBorderlessSupported { return $fixture.ResizableSupported }
 
 if (-not ('Native.Win' -as [type])) {
@@ -89,16 +89,29 @@ function New-Dialog($Title, $W, $H, $Owner) {
         Handle=[IntPtr]900; Font=$Owner.Font; BackColor=$cPaper; Tag=$null
         AcceptButton=$null; CancelButton=$null; DialogResult=[Windows.Forms.DialogResult]::Cancel
         Controls=[Collections.ArrayList]::new()
+        IsDisposed=$false; WindowState=[Windows.Forms.FormWindowState]::Normal; KeyPreview=$false
         _LoadHandlers=[Collections.ArrayList]::new()
         _ShownHandlers=[Collections.ArrayList]::new()
         _ClosingHandlers=[Collections.ArrayList]::new()
+        _ClosedHandlers=[Collections.ArrayList]::new()
+        _KeyDownHandlers=[Collections.ArrayList]::new()
+        _ShowCalls=0; _ActivateCalls=0
         _Closed=$false
     }
     $dialog | Add-Member ScriptMethod Add_Load { param($h) [void]$this._LoadHandlers.Add($h) }
     $dialog | Add-Member ScriptMethod Add_Shown { param($h) [void]$this._ShownHandlers.Add($h) }
     $dialog | Add-Member ScriptMethod Add_FormClosing { param($h) [void]$this._ClosingHandlers.Add($h) }
-    $dialog | Add-Member ScriptMethod Activate {}
-    $dialog | Add-Member ScriptMethod Dispose {}
+    $dialog | Add-Member ScriptMethod Add_FormClosed { param($h) [void]$this._ClosedHandlers.Add($h) }
+    $dialog | Add-Member ScriptMethod Add_KeyDown { param($h) [void]$this._KeyDownHandlers.Add($h) }
+    $dialog | Add-Member ScriptMethod Activate { $this._ActivateCalls++ }
+    $dialog | Add-Member ScriptMethod Dispose { $this.IsDisposed = $true }
+    $dialog | Add-Member ScriptMethod Show {
+        param($Parent)
+        $this._ShowCalls++
+        foreach ($h in $this._LoadHandlers) { & $h $this ([EventArgs]::Empty) }
+        foreach ($h in $this._ShownHandlers) { & $h $this ([EventArgs]::Empty) }
+        if ($fixture.OnShow) { & $fixture.OnShow $this }
+    }
     $dialog | Add-Member ScriptMethod ShowDialog {
         param($Parent)
         foreach ($h in $this._LoadHandlers) { & $h $this ([EventArgs]::Empty) }
@@ -111,6 +124,8 @@ function New-Dialog($Title, $W, $H, $Owner) {
         if ($this._Closed) { return }
         $this._Closed = $true
         foreach ($h in $this._ClosingHandlers) { & $h $this ([EventArgs]::Empty) }
+        foreach ($h in $this._ClosedHandlers) { & $h $this ([EventArgs]::Empty) }
+        $this.IsDisposed = $true
     }
     $fixture.Dialog = $dialog
     return $dialog
@@ -182,16 +197,62 @@ try {
         }
     }
 
-    # 1. Show-Shortcuts: left Alt+Q consistency and row label/keycap clearance
-    $fixture.OnShowDialog = {
+    # 1. Show-Shortcuts: modeless singleton, two-column zero-scroll layout, adaptive keycaps, and Esc close
+    $shortcutsClick = $ast.Find({
+        param($node)
+        $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+        $node.Expression.Extent.Text -eq '$btnShortcuts' -and $node.Member.Value -eq 'Add_Click'
+    }, $true)
+    Check ($null -ne $shortcutsClick -and $shortcutsClick.Arguments[0].Extent.Text -notlike '*Invoke-MainFlow*') 'Shortcuts button click must not acquire Invoke-MainFlow busy lock'
+    $busyLinksAssign = $ast.Find({
+        param($node)
+        $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -eq '$script:busyLinks'
+    }, $true)
+    Check ($null -ne $busyLinksAssign -and $busyLinksAssign.Right.Extent.Text -notlike '*$btnShortcuts*') 'busyLinks must not dim shortcuts button'
+
+    $script:shortcutsDialogState = @{ Dialog = $null }
+    $fixture.OnShowDialog = { param($dlg) throw 'Show-Shortcuts must open modelessly via Show(), not ShowDialog()' }
+    $fixture.OnShow = {
         param($dlg)
+        Check ($dlg._ShowCalls -eq 1) 'Shortcuts dialog did not invoke Show()'
+        Check ($dlg.KeyPreview) 'Shortcuts dialog must enable KeyPreview for Esc close'
         $scroll = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.Panel] -and $_.AutoScroll } | Select-Object -First 1
-        Check ($null -ne $scroll) 'Shortcuts scroll container was not created'
-        $cards = @($scroll.Controls | Where-Object { $_ -is [Windows.Forms.Panel] })
-        Check ($cards.Count -ge 4) 'Shortcuts cards were missing'
+        Check ($null -eq $scroll) 'Shortcuts dialog must not use an AutoScroll container'
+        $closeBtn = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -ceq '知道了' } | Select-Object -First 1
+        Check ($null -eq $closeBtn) 'Shortcuts dialog must remove the full-width bottom button'
+
+        $tipPanel = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.Panel] -and $_.Top -eq 12 } | Select-Object -First 1
+        Check ($null -ne $tipPanel) 'Shortcuts tip panel missing'
+        $escHint = $tipPanel.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Text -ceq '按 Esc 关闭' } | Select-Object -First 1
+        Check ($null -ne $escHint) 'Shortcuts Esc hint missing'
+
+        $cards = @($dlg.Controls | Where-Object { $_ -is [Windows.Forms.Panel] -and $_.Top -ge 52 })
+        Check ($cards.Count -eq 4) "Expected 4 shortcuts cards, got $($cards.Count)"
+        $colXs = @($cards | ForEach-Object { $_.Left } | Select-Object -Unique | Sort-Object)
+        Check ($colXs.Count -eq 2) "Expected 2 columns of shortcuts cards, got $($colXs.Count)"
+        foreach ($card in $cards) {
+            Check ($card.Bottom -le ($dlg.ClientSize.Height - 10)) "Shortcuts card bottom ($($card.Bottom)) exceeded dialog height $($dlg.ClientSize.Height)"
+            Check ($card.Right -le ($dlg.ClientSize.Width - 16)) "Shortcuts card right ($($card.Right)) exceeded dialog width $($dlg.ClientSize.Width)"
+        }
+        for ($a = 0; $a -lt $cards.Count; $a++) {
+            for ($b = $a + 1; $b -lt $cards.Count; $b++) {
+                Check (-not $cards[$a].Bounds.IntersectsWith($cards[$b].Bounds)) "Shortcuts cards $a and $b overlapped"
+            }
+        }
+
         $foundExitRow = $false
         $foundQuickInputRow = $false
         $foundMoveRow = $false
+        $kbdWidths = @{}
+        $expectedKeys = @{
+            '通知栏 展开 / 收起' = 'Alt + N / Shift + N'
+            '暂停 / 恢复画面' = 'Alt + Z / Shift + Z'
+            '摄像头补光灯 开 / 关' = 'Alt + T / Shift + T'
+            '锁屏点亮 / 息屏继续投' = 'Alt + P / Alt + O'
+            '实体键盘 · 键盘设置' = 'Alt + K'
+        }
+        $foundKeyboardSettingsRow = $false
         foreach ($card in $cards) {
             $acts = @($card.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Left -eq 12 -and -not $_.AutoSize })
             $kbds = @($card.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Left -gt 100 })
@@ -199,6 +260,7 @@ try {
             for ($i = 0; $i -lt $acts.Count; $i++) {
                 $act = $acts[$i]
                 $kbd = $kbds[$i]
+                $kbdWidths[$kbd.Text] = $kbd.Width
                 if ($act.Text -ceq '退出投屏窗口') {
                     $foundExitRow = $true
                     Check ($kbd.Text -ceq '左 Alt + Q') "Expected '左 Alt + Q' for exit shortcut, got '$($kbd.Text)'"
@@ -211,6 +273,12 @@ try {
                     $foundMoveRow = $true
                     Check ($kbd.Text -ceq '左 Alt + 左键拖动') 'Borderless drag shortcut was incorrect'
                 }
+                if ($act.Text -ceq '实体键盘 · 键盘设置') {
+                    $foundKeyboardSettingsRow = $true
+                }
+                if ($expectedKeys.ContainsKey($act.Text)) {
+                    Check ($kbd.Text -ceq $expectedKeys[$act.Text]) "Shortcut '$($act.Text)' expected '$($expectedKeys[$act.Text])', got '$($kbd.Text)'"
+                }
                 Check ($act.Right -lt $kbd.Left) "Shortcut action overlapped keycap on '$($act.Text)'"
                 $actW = [Windows.Forms.TextRenderer]::MeasureText($act.Text, $act.Font).Width
                 $kbdW = [Windows.Forms.TextRenderer]::MeasureText($kbd.Text, $kbd.Font).Width
@@ -218,18 +286,39 @@ try {
                 Check (($kbd.Width - $kbdW) -ge 12) "Shortcut keycap '$($kbd.Text)' width $($kbd.Width) too tight for text $kbdW"
             }
         }
+        Check ($kbdWidths['Alt + I'] -lt ($kbdWidths['Shift + 中键 / 右键'] - 40)) "Keycaps did not adapt to text width (Alt + I=$($kbdWidths['Alt + I']), Shift + 中键 / 右键=$($kbdWidths['Shift + 中键 / 右键']))"
         Check $foundExitRow 'Exit shortcut row was not found in Show-Shortcuts'
         Check $foundQuickInputRow 'Quick input shortcut row was not found in Show-Shortcuts'
+        Check $foundKeyboardSettingsRow 'Keyboard settings shortcut row was not found in Show-Shortcuts'
         Check ($foundMoveRow -eq $fixture.ResizableSupported) 'Shortcuts advertised the wrong borderless capabilities'
+        if ($fixture.ResizableSupported) {
+            $colBottoms = @($colXs | ForEach-Object { $cx = $_; ($cards | Where-Object { $_.Left -eq $cx } | Measure-Object -Property Bottom -Maximum).Maximum })
+            Check ($colBottoms[0] -eq $colBottoms[1]) "Shortcuts columns bottom did not align: $($colBottoms -join ' vs ')"
+        }
     }
     foreach ($supported in @($true, $false)) {
         $fixture.ResizableSupported = $supported
+        $dlg1 = Show-Shortcuts $owner
         try {
-            [void](Show-Shortcuts $owner)
+            $dlg2 = Show-Shortcuts $owner
+            Check ([object]::ReferenceEquals($dlg1, $dlg2)) 'Show-Shortcuts did not reuse open singleton dialog'
+            Check ($dlg1._ActivateCalls -eq 1 -and $dlg1._ShowCalls -eq 1) 'Reopening shortcuts dialog should activate without re-showing'
+
+            $escEvent = [Windows.Forms.KeyEventArgs]::new([Windows.Forms.Keys]::Escape)
+            foreach ($h in $dlg1._KeyDownHandlers) { & $h $dlg1 $escEvent }
+            Check ($dlg1.IsDisposed -and $null -eq $script:shortcutsDialogState.Dialog) 'Escape key did not close shortcuts dialog and clear singleton state'
+            Check ($escEvent.Handled -and $escEvent.SuppressKeyPress) 'Escape key handler did not mark event handled'
+
+            $dlg3 = Show-Shortcuts $owner
+            Check (-not [object]::ReferenceEquals($dlg1, $dlg3)) 'Reopening shortcuts after Esc close did not create a fresh dialog'
+            $dlg3.Close()
+            Dispose-ControlTree $dlg3
         } finally {
-            Dispose-ControlTree $fixture.Dialog
+            Dispose-ControlTree $dlg1
+            $script:shortcutsDialogState.Dialog = $null
         }
     }
+    $fixture.OnShow = $null
 
     # 2. Show-Settings: control tab clearance + symmetric preset & noControl linkage
     $fixture.OnShowDialog = {
@@ -628,12 +717,36 @@ try {
         $send = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -ceq '发送' } | Select-Object -First 1
 
         Check ($caption.Left -eq 16 -and $caption.MaximumSize.Width -gt 0 -and $caption.Right -le ($dlg.ClientSize.Width - 16)) 'Quick input caption exceeded horizontal margins'
-        Check ($inputBox.Left -eq 16 -and $inputBox.Right -eq ($dlg.ClientSize.Width - 16) -and $inputBox.Top -gt $caption.Bottom) 'Quick input textbox misaligned or overlapped caption'
+        Check ($caption.Text -ceq '用 Windows 输入法打字，回车发送，Shift+回车换行。') "Unexpected quick input default caption: '$($caption.Text)'"
+        Check ($inputBox.Left -eq 16 -and $inputBox.Right -eq ($dlg.ClientSize.Width - 16) -and $inputBox.Top -gt $caption.Bottom -and $inputBox.Bottom -lt $cancel.Top) 'Quick input textbox misaligned or overlapped caption/buttons'
+        Check ($inputBox.Multiline -and $inputBox.WordWrap -and $inputBox.AcceptsReturn -and $inputBox.ScrollBars -eq [Windows.Forms.ScrollBars]::Vertical -and $inputBox.Height -ge 72) 'Quick input textbox is not properly configured as multiline'
         Check ($clipHint.Left -eq 16 -and $clipHint.MaximumSize.Width -gt 0 -and $clipHint.Right -lt $cancel.Left) 'Quick input clipboard hint overlapped cancel button'
         Check ($cancel.Right -lt $send.Left -and $send.Right -eq ($dlg.ClientSize.Width - 16) -and $send.Bottom -le ($dlg.ClientSize.Height - 16)) 'Quick input buttons misaligned'
         Check (-not $send.Enabled) 'Send button should start disabled'
 
+        $onKeyDown = [Windows.Forms.Control].GetMethod('OnKeyDown', [Reflection.BindingFlags]'Instance,NonPublic')
+        $inputBox.Text = '第一行'
+        $inputBox.SelectionStart = $inputBox.Text.Length
+        $inputBox.SelectionLength = 0
+        [Native.Win]::TestForeground = $dlg.Handle
+
+        $shiftEnter = [Windows.Forms.KeyEventArgs]::new([Windows.Forms.Keys]::Return -bor [Windows.Forms.Keys]::Shift)
+        [void]$onKeyDown.Invoke($inputBox, @($shiftEnter))
+        Check ($textSendStub.Calls -eq 0) 'Shift+Enter must not invoke Send-ScrcpyText'
+        Check ($inputBox.Text -ceq ("第一行" + [Environment]::NewLine)) "Shift+Enter did not insert newline, got '$($inputBox.Text)'"
+        Check ($shiftEnter.Handled -and $shiftEnter.SuppressKeyPress) 'Shift+Enter was not marked handled'
+
+        $ctrlA = [Windows.Forms.KeyEventArgs]::new([Windows.Forms.Keys]::A -bor [Windows.Forms.Keys]::Control)
+        [void]$onKeyDown.Invoke($inputBox, @($ctrlA))
+        Check ($inputBox.SelectionLength -eq $inputBox.Text.Length) 'Ctrl+A did not select all text in multiline quick input'
+
+        $plainEnter = [Windows.Forms.KeyEventArgs]::new([Windows.Forms.Keys]::Return)
+        [void]$onKeyDown.Invoke($inputBox, @($plainEnter))
+        Check ($textSendStub.Calls -eq 1) 'Plain Enter did not invoke Send-ScrcpyText'
+        Check ($plainEnter.Handled -and $plainEnter.SuppressKeyPress) 'Plain Enter was not marked handled'
+
         $inputBox.Text = '你好'
+        $textSendStub.Calls = 0
         Check $send.Enabled 'Send button did not enable after typing'
         [Native.Win]::TestForeground = $dlg.Handle
         $send.PerformClick()
@@ -651,7 +764,7 @@ try {
         }
 
         $inputBox.Text = '你好世界'
-        Check ($caption.Text -ceq '用 Windows 输入法打字，选词后按回车发送。' -and $caption.ForeColor -eq $cMuted) 'Quick input did not restore default caption on edit'
+        Check ($caption.Text -ceq '用 Windows 输入法打字，回车发送，Shift+回车换行。' -and $caption.ForeColor -eq $cMuted) 'Quick input did not restore default caption on edit'
         $cancel.PerformClick()
     }
     try {
