@@ -9062,7 +9062,23 @@ function Stop-ActivationWaiter {
 function Start-NativeInit {
     $worker = [powershell]::Create()
     try {
-        [void]$worker.AddScript((Get-Item function:Initialize-NativeTypes).Definition)
+        # 用独立位图初始化绘图方法，减少「快捷键」按钮首次 Paint 的等待。
+        $warm = {
+            try {
+                $bitmap = [Drawing.Bitmap]::new(16,16)
+                $graphics = [Drawing.Graphics]::FromImage($bitmap)
+                Draw-Glyph $graphics 'keyboard' ([Drawing.RectangleF]::new(1,1,13,13)) ([Drawing.Color]::Black) 1.4
+            } finally {
+                if ($graphics) { $graphics.Dispose() }
+                if ($bitmap) { $bitmap.Dispose() }
+            }
+        }
+        [void]$worker.AddScript(@"
+${function:Initialize-NativeTypes}
+function New-RoundedPath { ${function:New-RoundedPath} }
+function Draw-Glyph { ${function:Draw-Glyph} }
+$warm
+"@)
         return @{ Worker = $worker; Async = $worker.BeginInvoke() }
     } catch {
         $worker.Dispose()
@@ -10623,13 +10639,18 @@ try {
         & $syncLiveSession
         if ($scrcpyProcs.Count -eq 0 -and $script:camSessions.Count -eq 0) { $script:camWatch.Stop() }
     })
-    # 首次 Activated 早于绘制。用 WinForms 定时器让首屏的 WM_PAINT 先于设备查询执行。
+    # 首次 Activated 早于绘制。分两次处理 WM_TIMER，让首屏绘制和已排队的输入先于自动查询。
     $startupTimer = [Windows.Forms.Timer]::new()
     $startupTimer.Interval = 15
     $startupTimer.Add_Tick({
         if ($script:closeState.InProgress -or $script:mainFlow.Busy) { return }
         if ($nativeInit.Worker -and !$nativeInit.Async.IsCompleted) { return }
         $startupTimer.Stop()
+        if (!$script:uiState.Starting) {
+            if (!$script:deviceScanState.Active) { & $updateStatus }
+            Connect-RememberedAsync $renderConnectedStatus
+            return
+        }
         if ($nativeInit) {
             try { [void]$nativeInit.Worker.EndInvoke($nativeInit.Async) } catch {}
             finally { $nativeInit.Worker.Dispose(); $nativeInit.Worker = $null }
@@ -10646,8 +10667,7 @@ try {
             if ($script:prepareOnce) { $prepareTimer.Start() }
             if ($settings.liveStatus -or $settings.autoConnect) { $timer.Start() }
         }
-        if (!$script:deviceScanState.Active) { & $updateStatus }
-        Connect-RememberedAsync $renderConnectedStatus
+        $startupTimer.Start()
         if ($script:uiState.PendingLaunch) {
             $button = $script:uiState.PendingLaunch
             $script:uiState.PendingLaunch = $null

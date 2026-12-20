@@ -84,8 +84,16 @@ try {
         if ($seen.Clicks -or $seen.Queries) { throw 'Launch ran before native initialization completed' }
         $nativeInit = $null
         & $onStartup
-        if ($seen.Clicks -ne 1 -or $seen.Queries -ne 1 -or $btnCastHero.UseWaitCursor) {
-            throw 'Startup did not replay one launch and refresh devices'
+        if ($seen.Clicks -ne 1 -or $seen.Queries -or $btnCastHero.UseWaitCursor -or !$startupTimer.Enabled) {
+            throw 'Startup did not replay one launch before device discovery'
+        }
+        $script:mainFlow = @{ Busy=$true }
+        & $onStartup
+        if ($seen.Queries -or !$startupTimer.Enabled) { throw 'Startup scan interrupted a user action' }
+        $script:mainFlow.Busy = $false
+        & $onStartup
+        if ($seen.Clicks -ne 1 -or $seen.Queries -ne 1 -or $startupTimer.Enabled) {
+            throw 'Startup did not finish after one launch and one device refresh'
         }
     } finally { $startupTimer.Dispose() }
     $normalWidth = $form.ClientSize.Width

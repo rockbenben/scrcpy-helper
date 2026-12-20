@@ -3,7 +3,7 @@ $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path $PSScriptRoot) 'scrcpy-helper.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors.Message -join [Environment]::NewLine) }
-foreach ($name in @('Start-Scrcpy','Split-WindowsArguments','Fm-WinArg','Test-ProcessExited',
+foreach ($name in @('New-RoundedPath','Draw-Glyph','Start-Scrcpy','Split-WindowsArguments','Fm-WinArg','Test-ProcessExited',
     'Test-ResizableBorderlessSupported','Sync-ResizableFrameWatch','Update-ProcessLifecycle','Get-SessionView',
     'Get-HwDecArgs','Get-DisplayCompatibilityArgs','Get-VideoArgs','Get-AudioArgs','Get-ControlArgs','Get-WindowArgs',
     'Get-MirrorArgs','Get-RecordingArgs','Resolve-RecordingPath','Convert-SettingsValue','Resolve-DisplayIdInput','Parse-DisplayList',
@@ -539,9 +539,11 @@ try { Check ([Native.Dpi]::GetDeviceCaps($dc, 88) -gt 0) 'Invalid display DPI' }
 finally { [void][Native.Dpi]::ReleaseDC([IntPtr]::Zero, $dc) }
 $initBlock = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Start-NativeInit' }, $true)
 . ([scriptblock]::Create($initBlock.Extent.Text))
+Add-Type -AssemblyName System.Drawing
 $init = Start-NativeInit
 try {
     [void]$init.Worker.EndInvoke($init.Async)
+    Check (!$init.Worker.HadErrors) 'Native initialization or drawing warmup failed'
 } finally { $init.Worker.Dispose() }
 foreach ($nativeType in [Native.ConIO], [Native.PreparedCast]) {
     Check ($nativeType.Assembly -eq [Native.Win].Assembly) "Startup compiled $nativeType separately"
