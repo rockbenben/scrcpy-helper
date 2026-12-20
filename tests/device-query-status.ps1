@@ -667,6 +667,11 @@ foreach ($case in $results) {
     }
     & $syncDeviceCard @{ Success=$true; Devices=@(); UnavailableStates=@('no permissions') }
     Check ($script:uiState.DotColor -eq $cAmber -and $script:uiState.DevTitle -ceq '无设备访问权限' -and $script:uiState.PillText -ceq '无权限' -and $pnlGuide.Visible) 'Main card did not show no permissions guidance'
+    $lblHint = @{}
+    & $syncDeviceCard @{ Success=$true; Devices=@($wifi) }
+    Check ($lblHint.Text -ceq '投屏窗口按 Ctrl+Shift+F8 可用电脑输入法打字') 'Footer hint did not switch to input shortcut when connected'
+    & $syncDeviceCard @{ Success=$true; Devices=@() }
+    Check ($lblHint.Text -ceq '首次连接请在手机点「允许 USB 调试」') 'Footer hint did not reset when disconnected'
 }
 
 & {

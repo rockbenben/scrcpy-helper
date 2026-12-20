@@ -398,7 +398,7 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
         Check ($pnlSession.Visible) 'Slow startup was mistaken for a closed mirror'
         $visibleId = $scrcpyProcs[0].Proc.Id
         & $syncLiveSession
-        Check ($pnlSession.Visible -and $lblSession.Text -like '投屏中*') 'Visible mirror was missing'
+        Check ($pnlSession.Visible -and $lblSession.Text -like '投屏中*' -and $pnlSession.Tag -ceq 'live-play') 'Visible mirror or session glyph was missing'
         $script:uiState = @{ SelectedSerial=$address }
         $scrcpyProcs[0] | Add-Member Metrics @{ Summary='暂无新帧 · 硬件解码'; FrameRate='暂无新帧'; Details='0 FPS' }
         & $syncLiveSession
@@ -423,7 +423,7 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
             $scrcpyProcs.Clear()
             [void]$scrcpyProcs.Add($rec)
             & $syncLiveSession
-            Check ($lblSession.Text -eq '正在启动录屏 · Phone A' -and $btnRecord.CardData.Sub -eq 'demo.mp4') 'Recording startup or name missing'
+            Check ($lblSession.Text -eq '正在启动录屏 · Phone A' -and $btnRecord.CardData.Sub -eq 'demo.mp4' -and $pnlSession.Tag -ceq 'record') 'Recording startup, name, or session glyph missing'
             $rec.RecordStatus = '录屏文件已有写入'
             & $syncLiveSession
             Check ($lblSession.Text -eq '后台录屏 · Phone A · 会话用时 01:02:03') 'Background session lost identity or time'

@@ -965,13 +965,13 @@ if (-not $script:isFirstInstance) {
 # 首个实例：立刻建好命名事件，供后续实例来激活本窗口（等待线程在窗口显示后启动，见 Start-ActivationWaiter）。
 try { $script:actEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, $script:actEventName) } catch { $script:actEvent = $null }
 
-# 配色（宣纸墨印 2.0：宣纸暖白打底，纯白浮层卡片，炭墨主操作，朱砂仅作印章与录制提示）
+# 配色（宣纸墨印：暖白宣纸底 + 纯白卡片，炭墨作主操作与选中强调，森林绿表连接/投屏运行态，朱砂红仅作录制、停止与告警提示）
 $cPaper        = [System.Drawing.Color]::FromArgb(245, 242, 236)   # 宣纸暖白（#F5F2EC）
 $cFooterBg     = [System.Drawing.Color]::FromArgb(239, 235, 227)   # 底部状态栏底色（#EFEBE3）
 $cInk          = [System.Drawing.Color]::FromArgb(38, 36, 33)      # 炭墨主色（#262421）
-$cInkDark      = [System.Drawing.Color]::FromArgb(59, 56, 51)      # 主按钮悬停（#3B3833）
-$cText2        = [System.Drawing.Color]::FromArgb(94, 90, 82)      # 次正文字（#5E5A52）
-$cMuted        = [System.Drawing.Color]::FromArgb(125, 119, 109)   # 次要说明（#7D776D）
+$cInkDark      = [System.Drawing.Color]::FromArgb(59, 56, 51)      # 主按钮悬停 / 选中态（#3B3833）
+$cText2        = [System.Drawing.Color]::FromArgb(90, 86, 78)      # 次正文字（#5A564E）
+$cMuted        = [System.Drawing.Color]::FromArgb(107, 102, 93)    # 次要说明（#6B665D，WCAG AA >= 4.5:1）
 $cRed          = [System.Drawing.Color]::FromArgb(184, 59, 58)     # 朱砂印 / 告警（#B83B3A）
 $cRedDark      = [System.Drawing.Color]::FromArgb(152, 42, 41)
 $cRedBg        = [System.Drawing.Color]::FromArgb(252, 238, 235)   # 录制/停止浅红底（#FCEEEB）
@@ -3843,6 +3843,21 @@ function Draw-Glyph {
                 )
                 $g.FillPolygon($brush, $tri)
             }
+            'live-play' {
+                $tri = [System.Drawing.PointF[]]@(
+                    [System.Drawing.PointF]::new($x + $w * 0.24, $y + $h * 0.16),
+                    [System.Drawing.PointF]::new($x + $w * 0.84, $y + $h * 0.50),
+                    [System.Drawing.PointF]::new($x + $w * 0.24, $y + $h * 0.84)
+                )
+                $g.FillPolygon($brush, $tri)
+            }
+            'check' {
+                $g.DrawLines($pen, [System.Drawing.PointF[]]@(
+                    [System.Drawing.PointF]::new($x + $w * 0.16, $y + $h * 0.52),
+                    [System.Drawing.PointF]::new($x + $w * 0.42, $y + $h * 0.78),
+                    [System.Drawing.PointF]::new($x + $w * 0.86, $y + $h * 0.24)
+                ))
+            }
             'wifi' {
                 $cx = $x + $w * 0.5; $cy = $y + $h * 0.78
                 $r1 = $w * 0.44; $g.DrawArc($pen, $cx - $r1, $cy - $r1, $r1 * 2, $r1 * 2, 225, 90)
@@ -4232,9 +4247,9 @@ function New-CapsuleBtn {
         } elseif ($cp.Dropdown) {
             $bg = if ($cp.Hover) { $cHover } else { $cWhite }; $bd = if ($cp.Hover) { $cLineHover } else { $cLineStrong }; $fg = $cInk; $bw = 1.0
         } elseif ($cp.On) {
-            $bg = $cWhite; $bd = $cInk; $fg = $cInk; $bw = 1.2
+            $bg = if ($cp.Hover) { $cInk } else { $cInkDark }; $bd = $bg; $fg = $cWhite; $bw = 1.0
         } else {
-            $bg = if ($cp.Hover) { $cSoftHover } else { $cSoft }; $bd = [System.Drawing.Color]::Transparent; $fg = $cText2; $bw = 1.0
+            $bg = if ($cp.Hover) { $cHover } else { $cWhite }; $bd = if ($cp.Hover) { $cLineHover } else { $cLineStrong }; $fg = $cText2; $bw = 1.0
         }
         $sb = New-Object System.Drawing.SolidBrush($bg); $g.FillPath($sb, $path); $sb.Dispose()
         if ($bd -ne [System.Drawing.Color]::Transparent) {
@@ -4244,13 +4259,13 @@ function New-CapsuleBtn {
         $f = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5, $(if ($cp.On -and -not $cp.Dimmed) { [System.Drawing.FontStyle]::Bold } else { [System.Drawing.FontStyle]::Regular }))
         $tf = [System.Windows.Forms.TextFormatFlags]::HorizontalCenter -bor [System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::SingleLine
         if (-not $cp.Dropdown -and $cp.On) {
-            $dotSz = [float](6 * $s)
+            $icoSz = [float](10 * $s)
             $txSz = [System.Windows.Forms.TextRenderer]::MeasureText($g, $cp.Text, $f, $btn.ClientSize, $tf)
-            $gap = [float](5 * $s)
-            $sx = ($btn.ClientSize.Width - ($dotSz + $gap + $txSz.Width)) / 2.0
-            $db = New-Object System.Drawing.SolidBrush($(if ($cp.Dimmed) { $cBusySecText } else { $cGreen }))
-            $g.FillEllipse($db, $sx, ($btn.ClientSize.Height - $dotSz) / 2.0, $dotSz, $dotSz); $db.Dispose()
-            $tr = [System.Drawing.Rectangle]::new([int]($sx + $dotSz + $gap), 0, [int]([Math]::Ceiling($txSz.Width) + 4), $btn.ClientSize.Height)
+            $gap = [float](4 * $s)
+            $sx = ($btn.ClientSize.Width - ($icoSz + $gap + $txSz.Width)) / 2.0
+            $sy = ($btn.ClientSize.Height - $icoSz) / 2.0
+            Draw-Glyph $g 'check' ([System.Drawing.RectangleF]::new($sx, $sy, $icoSz, $icoSz)) $fg ([float](1.5 * $s))
+            $tr = [System.Drawing.Rectangle]::new([int]($sx + $icoSz + $gap), 0, [int]([Math]::Ceiling($txSz.Width) + 4), $btn.ClientSize.Height)
             [System.Windows.Forms.TextRenderer]::DrawText($g, $cp.Text, $f, $tr, $fg, ([System.Windows.Forms.TextFormatFlags]::Left -bor [System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::SingleLine))
         } else {
             [System.Windows.Forms.TextRenderer]::DrawText($g, $cp.Text, $f, $btn.ClientRectangle, $fg, $tf)
@@ -4670,10 +4685,10 @@ function Show-Settings {
             $g.FillPath($bg, $pill); $bg.Dispose()
             $bd = New-Object System.Drawing.Pen($cLine, 1.0)
             $g.DrawPath($bd, $pill); $bd.Dispose(); $pill.Dispose()
-            $red = New-Object System.Drawing.SolidBrush($cRed)
+            $accent = New-Object System.Drawing.SolidBrush($cInk)
             $inset = 8 * $script:dpiScale
             $barR = New-RoundedPath ([float]($r.Left + 4)) ([float]($r.Top + $inset)) ([float](3 * $script:dpiScale)) ([float]($r.Height - 2 * $inset)) ([float](1.5 * $script:dpiScale))
-            $g.FillPath($red, $barR); $red.Dispose(); $barR.Dispose()
+            $g.FillPath($accent, $barR); $accent.Dispose(); $barR.Dispose()
         }
         $fg = New-Object System.Drawing.SolidBrush($(if ($sel) { $cInk } else { $cText2 }))
         $f = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, $(if ($sel) { [System.Drawing.FontStyle]::Bold } else { [System.Drawing.FontStyle]::Regular }))
@@ -5022,9 +5037,11 @@ function Show-Settings {
         $capPreset.Text = "性能预设 · $currentPreset"
         foreach ($button in $presetButtons) {
             $selected = $button.Tag.Name -eq $currentPreset
-            $button.BackColor = if ($selected) { $cRedBg } else { $cWhite }
-            $button.ForeColor = if ($selected) { $cRedDark } else { $cInk }
-            $button.FlatAppearance.BorderColor = if ($selected) { $cRedBorder } else { $cLineStrong }
+            $button.BackColor = if ($selected) { $cInkDark } else { $cWhite }
+            $button.ForeColor = if ($selected) { $cWhite } else { $cInk }
+            $button.FlatAppearance.BorderColor = if ($selected) { $cInkDark } else { $cLineStrong }
+            $button.FlatAppearance.MouseOverBackColor = if ($selected) { $cInk } else { $cHover }
+            $button.Invalidate()
         }
     }
     foreach ($nud in @($nudSize, $nudFps, $nudBit)) { $nud.Add_ValueChanged($syncPreset) }
@@ -6225,7 +6242,7 @@ function Show-Shortcuts {
         Set-CardStyle $card 10 $cWhite $cLine
         $gt = New-Object System.Windows.Forms.Label
         $gt.Text = $g.Title; $gt.AutoSize = $true; $gt.Location = New-Object System.Drawing.Point(12, 9)
-        $gt.Font = $fTitle; $gt.ForeColor = $cRed
+        $gt.Font = $fTitle; $gt.ForeColor = $cText2
         $card.Controls.Add($gt)
         $ry = 30
         for ($i = 0; $i -lt $rows.Count; $i++) {
@@ -9094,7 +9111,7 @@ try {
     Set-DpiScale $form   # 高 DPI 清晰化：Load 时按真实 DPI 等比放大
     Enable-DoubleBuffer $form
     $form.Text = 'scrcpy 投屏助手'
-    $form.ClientSize = New-Object System.Drawing.Size(540, 428)
+    $form.ClientSize = New-Object System.Drawing.Size(540, 430)
     $form.FormBorderStyle = 'FixedSingle'
     $form.MaximizeBox = $false
     $form.BackColor = $cPaper
@@ -9133,10 +9150,10 @@ try {
     $form.Controls.AddRange(@($lblStatus, $lblDevInfo))
     $tt.SetToolTip($lblStatus, $statusTip)
 
-    # 首栏：朱砂印竖条 + 「当前设备」小节头（窗口标题仅保留在系统标题栏，不重复）
+    # 首栏：炭墨竖条 + 「当前设备」小节头（窗口标题仅保留在系统标题栏，不重复）
     $brand = New-Object System.Windows.Forms.Panel
     $brand.Size = New-Object System.Drawing.Size(3, 14); $brand.Location = New-Object System.Drawing.Point(20, 17)
-    $brand.BackColor = $cRed
+    $brand.BackColor = $cInk
     $form.Controls.Add($brand)
     $lblSection = New-Object System.Windows.Forms.Label
     $lblSection.Text = '当前设备'; $lblSection.AutoSize = $true
@@ -9151,7 +9168,7 @@ try {
 
     # 设备与运行态卡片
     $pnlDevCard = New-Object System.Windows.Forms.Panel
-    $pnlDevCard.Location = New-Object System.Drawing.Point(20, 44); $pnlDevCard.Size = New-Object System.Drawing.Size(500, 66)
+    $pnlDevCard.Location = New-Object System.Drawing.Point(20, 44); $pnlDevCard.Size = New-Object System.Drawing.Size(500, 68)
     Set-CardStyle $pnlDevCard 10 $cWhite $cLine
     $form.Controls.Add($pnlDevCard)
 
@@ -9240,48 +9257,69 @@ try {
     $devMenu = New-Object System.Windows.Forms.ContextMenuStrip
     $devMenu.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
 
-    # 未连接新手引导条（仅未连接时显示，左右留白避开卡片 10px 圆角）
+    # 未连接新手引导条（仅未连接时显示，圆角内嵌于设备卡内）
     $pnlGuide = New-Object System.Windows.Forms.Panel
-    $pnlGuide.Location = New-Object System.Drawing.Point(6, 62); $pnlGuide.Size = New-Object System.Drawing.Size(488, 36)
+    $pnlGuide.Location = New-Object System.Drawing.Point(8, 62); $pnlGuide.Size = New-Object System.Drawing.Size(484, 36)
     $pnlGuide.BackColor = $cHover; $pnlGuide.Visible = $false
     Enable-DoubleBuffer $pnlGuide
-    $guideLine = New-Object System.Windows.Forms.Panel; $guideLine.Location = New-Object System.Drawing.Point(0, 0); $guideLine.Size = New-Object System.Drawing.Size(488, 1); $guideLine.BackColor = $cLine
-    $btnGuidePair = New-SecondaryBtn '用配对码连接' 9 5 108 27; $btnGuidePair.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5)
-    $btnGuideIp   = New-SecondaryBtn '输入 IP 连接' 123 5 98 27; $btnGuideIp.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5)
-    $btnGuideHelp = New-LinkBtn '开启步骤 ?' 396 5 82; $btnGuideHelp.BackColor = $cHover
-    $pnlGuide.Controls.AddRange(@($guideLine, $btnGuidePair, $btnGuideIp, $btnGuideHelp))
+    $pnlGuide.Add_Paint({
+        param($p, $e)
+        $g = $e.Graphics; $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $g.Clear($cWhite)
+        $s = $script:dpiScale
+        $rect = [System.Drawing.RectangleF]::new(0.5, 0.5, ($p.ClientSize.Width - 1.5), ($p.ClientSize.Height - 1.5))
+        $path = New-RoundedPath $rect.X $rect.Y $rect.Width $rect.Height ([float](7 * $s))
+        $fb = New-Object System.Drawing.SolidBrush($cHover)
+        $bp = New-Object System.Drawing.Pen($cLine, 1.0)
+        $g.FillPath($fb, $path)
+        $g.DrawPath($bp, $path)
+        $fb.Dispose(); $bp.Dispose(); $path.Dispose()
+    })
+    $btnGuidePair = New-SecondaryBtn '用配对码连接' 7 5 108 27; $btnGuidePair.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5)
+    $btnGuideIp   = New-SecondaryBtn '输入 IP 连接' 121 5 98 27; $btnGuideIp.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5)
+    $btnGuideHelp = New-LinkBtn '开启步骤 ?' 395 5 82; $btnGuideHelp.BackColor = $cHover
+    $pnlGuide.Controls.AddRange(@($btnGuidePair, $btnGuideIp, $btnGuideHelp))
 
-    # 运行中会话条（有投屏 / 录屏 / 摄像头进程时展开，可直接停止）
+    # 运行中会话条（有投屏 / 录屏 / 摄像头进程时展开，圆角内嵌于设备卡内）
     $pnlSession = New-Object System.Windows.Forms.Panel
-    $pnlSession.Location = New-Object System.Drawing.Point(6, 62); $pnlSession.Size = New-Object System.Drawing.Size(488, 34)
-    $pnlSession.BackColor = $cRedStripBg; $pnlSession.Visible = $false
+    $pnlSession.Location = New-Object System.Drawing.Point(8, 62); $pnlSession.Size = New-Object System.Drawing.Size(484, 34)
+    $pnlSession.BackColor = $cGreenBg; $pnlSession.ForeColor = $cGreen; $pnlSession.Tag = 'live-play'; $pnlSession.Visible = $false
     Enable-DoubleBuffer $pnlSession
     $pnlSession.Add_Paint({
         param($p, $e)
         $g = $e.Graphics; $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $g.Clear($cWhite)
         $s = $script:dpiScale
-        $dotSz = [float](7 * $s)
-        $db = New-Object System.Drawing.SolidBrush($p.ForeColor)
-        $g.FillEllipse($db, [float](10 * $s), [float](($p.ClientSize.Height - $dotSz) / 2.0), $dotSz, $dotSz); $db.Dispose()
+        $rect = [System.Drawing.RectangleF]::new(0.5, 0.5, ($p.ClientSize.Width - 1.5), ($p.ClientSize.Height - 1.5))
+        $path = New-RoundedPath $rect.X $rect.Y $rect.Width $rect.Height ([float](7 * $s))
+        $fb = New-Object System.Drawing.SolidBrush($p.BackColor)
+        $borderColor = if ($p.ForeColor -eq $cRed) { $cRedBorder } else { $cGreenBorder }
+        $bp = New-Object System.Drawing.Pen($borderColor, 1.0)
+        $g.FillPath($fb, $path)
+        $g.DrawPath($bp, $path)
+        $fb.Dispose(); $bp.Dispose(); $path.Dispose()
+        $icoSz = [float](12 * $s)
+        $icoRect = [System.Drawing.RectangleF]::new([float](10 * $s), [float](($p.ClientSize.Height - $icoSz) / 2.0), $icoSz, $icoSz)
+        $glyph = if ($p.Tag) { [string]$p.Tag } else { 'live-play' }
+        Draw-Glyph $g $glyph $icoRect $p.ForeColor ([float](1.4 * $s))
     })
-    $sessLine = New-Object System.Windows.Forms.Panel; $sessLine.Location = New-Object System.Drawing.Point(0, 0); $sessLine.Size = New-Object System.Drawing.Size(488, 1); $sessLine.BackColor = $cLine
-    $lblSession = New-Lbl '' 25 8
-    $lblSession.AutoSize = $false; $lblSession.Size = New-Object System.Drawing.Size(374, 18)
+    $lblSession = New-Lbl '' 27 8
+    $lblSession.AutoSize = $false; $lblSession.Size = New-Object System.Drawing.Size(376, 18)
     $lblSession.AutoEllipsis = $true
     $lblSession.TextAlign = 'MiddleLeft'
-    $lblSession.ForeColor = $cRed; $lblSession.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5, [System.Drawing.FontStyle]::Bold)
-    $btnQuickStop = New-SecondaryBtn '■ 停止' 408 4 70 26
+    $lblSession.ForeColor = $cGreen; $lblSession.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5, [System.Drawing.FontStyle]::Bold)
+    $btnQuickStop = New-SecondaryBtn '■ 停止' 409 4 70 26
     $btnQuickStop.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5, [System.Drawing.FontStyle]::Bold)
     $btnQuickStop.ForeColor = $cRed
     $btnQuickStop.FlatAppearance.BorderColor = $cRedBorder
     $btnQuickStop.FlatAppearance.MouseOverBackColor = $cRedBg
-    $pnlSession.Controls.AddRange(@($sessLine, $lblSession, $btnQuickStop))
+    $pnlSession.Controls.AddRange(@($lblSession, $btnQuickStop))
 
     $pnlDevCard.Controls.AddRange(@($pnlDevTop, $pnlGuide, $pnlSession))
 
     # 主操作区：开始投屏 + 无线连接/切无线
-    $btnCastHero     = New-ActionCard '开始投屏' '连上手机后即可一键投屏' 'play' 20 122 294 68 -Primary
-    $btnWirelessHero = New-ActionCard '无线连接…' '配对码 / IP / 切无线' 'wifi' 326 122 194 68
+    $btnCastHero     = New-ActionCard '开始投屏' '连上手机后即可一键投屏' 'play' 20 124 294 68 -Primary
+    $btnWirelessHero = New-ActionCard '无线连接…' '配对码 / IP / 切无线' 'wifi' 326 124 194 68
     $form.Controls.AddRange(@($btnCastHero, $btnWirelessHero))
 
     Complete-SettingsLoad $settingsJob
@@ -9316,26 +9354,26 @@ try {
     }
 
     # 快捷偏好胶囊栏（与设置实时同步保存）
-    $btnCapAudio      = New-CapsuleBtn '传声音'       20  202 74 28 $settings.audioOn
-    $btnCapScreenOff  = New-CapsuleBtn '投屏息屏'     102 202 82 28 $settings.screenOff
-    $btnCapOnTop      = New-CapsuleBtn '窗口置顶'     192 202 82 28 $settings.onTop
-    $btnCapBorderless = New-CapsuleBtn '无边框'       282 202 74 28 $settings.borderless
+    $btnCapAudio      = New-CapsuleBtn '传声音'       20  204 74 28 $settings.audioOn
+    $btnCapScreenOff  = New-CapsuleBtn '投屏息屏'     101 204 84 28 $settings.screenOff
+    $btnCapOnTop      = New-CapsuleBtn '窗口置顶'     192 204 84 28 $settings.onTop
+    $btnCapBorderless = New-CapsuleBtn '无边框'       283 204 74 28 $settings.borderless
     $presetLabel = { "性能预设：$(Get-PerformancePresetName $settings.maxSize $settings.maxFps $settings.bitRate $settings.videoCodec) ▾" }
-    $btnCapRes        = New-CapsuleBtn (& $presetLabel) 376 202 144 28 $false -Dropdown
+    $btnCapRes        = New-CapsuleBtn (& $presetLabel) 376 204 144 28 $false -Dropdown
     $resMenu = New-Object System.Windows.Forms.ContextMenuStrip
     $resMenu.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
     $form.Controls.AddRange(@($btnCapAudio, $btnCapScreenOff, $btnCapOnTop, $btnCapBorderless, $btnCapRes))
 
     # 2x2 功能矩阵
-    $btnFiles  = New-ActionCard '文件管理'     '电脑与手机直连互传'     'folder' 20  242 244 64
-    $btnCamera = New-ActionCard '手机当摄像头' '配 OBS 当会议/直播镜头' 'camera' 276 242 244 64
-    $btnRecord = New-ActionCard '录制屏幕'     '边投边录或后台静默录'   'record' 20  316 244 64
-    $btnNd     = New-ActionCard '独立窗口'     '单开 App 手机照常用'    'window' 276 316 244 64
+    $btnFiles  = New-ActionCard '文件管理'     '电脑与手机直连互传'     'folder' 20  244 244 64
+    $btnCamera = New-ActionCard '手机当摄像头' '配 OBS 当会议/直播镜头' 'camera' 276 244 244 64
+    $btnRecord = New-ActionCard '录制屏幕'     '边投边录或后台静默录'   'record' 20  318 244 64
+    $btnNd     = New-ActionCard '独立窗口'     '单开 App 手机照常用'    'window' 276 318 244 64
     $form.Controls.AddRange(@($btnFiles, $btnCamera, $btnRecord, $btnNd))
 
     # 底部独立状态栏（不与按钮抢位，含设备统计与 GitHub 入口）
     $pnlFooter = New-Object System.Windows.Forms.Panel
-    $pnlFooter.Location = New-Object System.Drawing.Point(0, 394); $pnlFooter.Size = New-Object System.Drawing.Size(540, 34)
+    $pnlFooter.Location = New-Object System.Drawing.Point(0, 396); $pnlFooter.Size = New-Object System.Drawing.Size(540, 34)
     $pnlFooter.BackColor = $cFooterBg
     $footerLine = New-Object System.Windows.Forms.Panel; $footerLine.Location = New-Object System.Drawing.Point(0, 0); $footerLine.Size = New-Object System.Drawing.Size(540, 1); $footerLine.BackColor = $cLine
     $lblHint = New-Caption '首次连接请在手机点「允许 USB 调试」' 20 9
@@ -9373,7 +9411,7 @@ try {
         $extraY = $topH
         if ($pnlGuide.Visible) { $pnlGuide.Top = $extraY; $extraY += $pnlGuide.Height }
         if ($pnlSession.Visible) { $pnlSession.Top = $extraY; $extraY += $pnlSession.Height }
-        $pnlDevCard.Height = $extraY + [int][Math]::Round(4 * $s)
+        $pnlDevCard.Height = $extraY + [int][Math]::Round(6 * $s)
         $pnlDevCard.Invalidate()
 
         $heroY = $pnlDevCard.Bottom + $g12
@@ -9500,9 +9538,13 @@ try {
             $alert = $recCount -gt 0 -or $ringActive
             $pnlSession.BackColor = if ($alert) { $cRedStripBg } else { $cGreenBg }
             $pnlSession.ForeColor = if ($alert) { $cRed } else { $cGreen }
+            $lblSession.BackColor = $pnlSession.BackColor
             $lblSession.ForeColor = $pnlSession.ForeColor
             if ($activeProcs.Count -gt 0) {
                 $camCount = @($script:camSessions | Where-Object { -not $_.Stopped -and $_.Proc -and -not (Test-ProcessExited $_.Proc) }).Count
+                $pnlSession.Tag = if ($recCount -gt 0) { 'record' }
+                    elseif ($activeProcs.Count -eq 1 -and $camCount -gt 0) { 'camera' }
+                    else { 'live-play' }
                 $brief = @()
                 $details = @(foreach ($item in $activeProcs) {
                     $device = if ($item.Serial) { Get-FriendlyName $item.Serial -CachedOnly } else { '设备' }
@@ -9559,6 +9601,7 @@ try {
                 $btnQuickStop.Text = '■ 停止'
                 $btnQuickStop.Enabled = $true
             } else {
+                $pnlSession.Tag = 'bell'
                 $tt.SetToolTip($lblSession, '')
                 $lblSession.Text = if ($ringStopping) { "正在停止响铃 · $ringName" } else { "正在响铃 · $ringName" }
                 $btnQuickStop.Text = if ($ringStopping) { '停止中…' } else { '■ 停止' }
@@ -9571,6 +9614,7 @@ try {
             } else {
                 $tt.SetToolTip($btnQuickStop, '停止当前全部投屏、录制和摄像头会话。')
             }
+            if ($pnlSession.PSObject.Methods['Invalidate']) { $pnlSession.Invalidate() }
         } else {
             $btnQuickStop.Text = '■ 停止'
             $btnQuickStop.Enabled = $true
@@ -9751,6 +9795,21 @@ try {
         }
         $btnDevName.Cursor = if ($script:uiState.CanSwitch) { [System.Windows.Forms.Cursors]::Hand } else { [System.Windows.Forms.Cursors]::Default }
         $lblCardMeta.Text = $script:uiState.DevMeta
+        $baseHint = if ($devs.Count -gt 0) {
+            '投屏窗口按 Ctrl+Shift+F8 可用电脑输入法打字'
+        } elseif ($result -and $result.Success -and $result.UnavailableStates -contains 'unauthorized') {
+            '请在手机屏幕勾选「一律允许」并点确定'
+        } else {
+            '首次连接请在手机点「允许 USB 调试」'
+        }
+        if ($lblHint) {
+            if ($script:recTipActive) {
+                $script:recHintText = $baseHint
+            } else {
+                $lblHint.Text = $baseHint
+                $lblHint.ForeColor = $cMuted
+            }
+        }
         $pnlDevTop.Invalidate(); $btnDevName.Invalidate()
         $btnCastHero.Invalidate(); $btnWirelessHero.Invalidate()
         & $syncFindPhoneButton
