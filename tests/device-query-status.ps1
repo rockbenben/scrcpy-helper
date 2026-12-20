@@ -343,6 +343,7 @@ function Fm-ListDir {
     Check ($fixture.Mirror[1] -ceq $serial -and $fixture.Scans -eq 1) 'Successful switch did not launch wirelessly and request one fresh scan'
     & $fixture.Scan @{ Success=$true; Devices=$devices }
     Check ($script:uiState.SelectedSerial -ceq $serial -and $script:uiState.PillText -ceq 'Wi-Fi') 'The device card did not switch to Wi-Fi with USB still attached'
+    Check ($btnCastHero.CardData.Sub -ceq "投屏 $serial · Wi-Fi") 'Multi-device hero subtitle did not identify the selected device'
     Check ($settings.lastWirelessAddr -ceq $serial) 'The scan replaced the selected wireless address with the first wireless device'
 
     & (Get-ClickAction 'btnRecord')
@@ -548,6 +549,14 @@ foreach ($case in $results) {
     & $menuClick
     Check ($devMenu.Items[0].Text.EndsWith(' · 192.0.2.10:5555') -and $devMenu.Items[1].Text.EndsWith(' · 192.0.2.20:5555')) 'Duplicate device menu items were not disambiguated by serial'
     Check (-not $devMenu.Items[2].Text.Contains('usb-unique')) 'Unique device menu item needlessly included its serial'
+    function Test-ProcessExited { return $false }
+    $scrcpyProcs = @(
+        @{ Serial='192.0.2.10:5555'; Proc=@{ HasExited=$false }; Rec=$true; MirrorWindow=@{} },
+        @{ Serial='usb-unique'; Proc=@{ HasExited=$false }; Rec=$false; MirrorWindow=@{ Closed=$false } }
+    )
+    & $menuClick
+    Check ($devMenu.Items[0].Text.EndsWith(' · 录屏中') -and $devMenu.Items[2].Text.EndsWith(' · 投屏中')) 'Device menu did not show active recording/mirroring suffixes'
+    $scrcpyProcs = @()
 }
 
 & {

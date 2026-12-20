@@ -6678,11 +6678,12 @@ function Show-DeviceManager {
         $active = $sessions.Serials
         $mirroring = $sessions.Mirroring
         $backgroundRecordings = $sessions.Background
+        $recSerials = @($sessions.Recordings | Where-Object { $_.Serial } | ForEach-Object { $_.Serial })
         $bgStatus = @{}
         foreach ($rec in $sessions.Recordings) {
             if ($rec.RecBg -and $rec.RecordStatus) { $bgStatus[$rec.Serial] = $rec.RecordStatus }
         }
-        $statusKey = $bgStatus.Values -join [char]0
+        $statusKey = ($bgStatus.Values -join [char]0) + [char]1 + ($recSerials -join [char]0)
         if ($OnlyIfChanged -and $statusKey -ceq $state.BgStatusKey -and ($active -join "`n") -ceq ($state.Active -join "`n") -and
             ($mirroring -join "`n") -ceq ($state.Mirroring -join "`n") -and
             ($backgroundRecordings -join "`n") -ceq ($state.BackgroundRecordings -join "`n")) { return }
@@ -6711,7 +6712,8 @@ function Show-DeviceManager {
                     $groupName = Get-FriendlyName $resolved -CachedOnly
                     $defaultMark = if (-not $expanded -and $settings.defaultDevice -and ($group.Connections -contains $settings.defaultDevice)) { '  ★默认' } else { '' }
                     $parent = New-Object System.Windows.Forms.ListViewItem("$arrow  $groupName$defaultMark")
-                    $parent.Group = $grpConn; $parent.ForeColor = $cGreen
+                    $parent.Group = $grpConn
+                    $parent.ForeColor = if (@($group.Connections | Where-Object { $recSerials -contains $_ }).Count -gt 0) { $cRed } else { $cGreen }
                     $parent.Tag = @{ GroupKey = $group.Key }
                     $parent.ToolTipText = $groupTip
                     [void]$parent.SubItems.Add("$($group.Connections.Count) 条连接")
@@ -6739,7 +6741,8 @@ function Show-DeviceManager {
                         if ($name -ne $groupName -and $name -ne $s) { "　$type · $name" } else { "　$type" }
                     } else { "●  $name" }
                     $it = New-Object System.Windows.Forms.ListViewItem(($label + $tag))
-                    $it.Group = $grpConn; $it.ForeColor = $cGreen
+                    $it.Group = $grpConn
+                    $it.ForeColor = if ($recSerials -contains $s) { $cRed } else { $cGreen }
                     [void]$it.SubItems.Add($s)
                     $sys = if ($info.Ver -gt 0) { "Android $($info.Ver)" } else { '' }
                     $typ = $(if ($wl) { '无线' } else { 'USB' }) + $(if ($sys) { " · $sys" } else { '' })
@@ -9188,37 +9191,53 @@ try {
     })
 
     $btnDevName = New-Object System.Windows.Forms.Button
-    $btnDevName.Location = New-Object System.Drawing.Point(27, 7); $btnDevName.Size = New-Object System.Drawing.Size(330, 26)
+    $btnDevName.Location = New-Object System.Drawing.Point(23, 7); $btnDevName.Size = New-Object System.Drawing.Size(334, 26)
     $btnDevName.FlatStyle = 'Flat'; $btnDevName.FlatAppearance.BorderSize = 0
     $btnDevName.BackColor = $cWhite; $btnDevName.ForeColor = $cInk
     $btnDevName.Cursor = [System.Windows.Forms.Cursors]::Default
+    $btnDevName | Add-Member -NotePropertyName IsHover -NotePropertyValue $false -Force
     Enable-DoubleBuffer $btnDevName
+    $btnDevName.Add_MouseEnter({ $b = $args[0]; $b.IsHover = $true; $b.Invalidate() })
+    $btnDevName.Add_MouseLeave({ $b = $args[0]; $b.IsHover = $false; $b.Invalidate() })
     $btnDevName.Add_Paint({
         param($b, $e)
         $g = $e.Graphics
         $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
         $g.Clear($cWhite)
         $s = $script:dpiScale
+        $hovering = ($script:uiState.CanSwitch -and $b.IsHover)
+        if ($hovering) {
+            $hRect = [System.Drawing.RectangleF]::new(0.5, 0.5, ($b.ClientSize.Width - 1.5), ($b.ClientSize.Height - 1.5))
+            $hp = New-RoundedPath $hRect.X $hRect.Y $hRect.Width $hRect.Height ([float](6 * $s))
+            $hb = New-Object System.Drawing.SolidBrush($cHover); $g.FillPath($hb, $hp); $hb.Dispose()
+            $hpen = New-Object System.Drawing.Pen($cLine, 1.0); $g.DrawPath($hpen, $hp); $hpen.Dispose(); $hp.Dispose()
+        }
+        $padX = [int](4 * $s)
+        $pillTxt = [string]$script:uiState.PillText
+        $pillW = 0; $fp = $null
+        if ($pillTxt) {
+            $fp = New-Object System.Drawing.Font('Microsoft YaHei UI', 8, [System.Drawing.FontStyle]::Bold)
+            $psz = [System.Windows.Forms.TextRenderer]::MeasureText($g, $pillTxt, $fp)
+            $pillW = [int][Math]::Ceiling($psz.Width + 14 * $s)
+        }
+        $arrowW = if ($script:uiState.CanSwitch) { [int](18 * $s) } else { 0 }
         $f = New-Object System.Drawing.Font('Microsoft YaHei UI', 10.5, [System.Drawing.FontStyle]::Bold)
         $titleTxt = [string]$script:uiState.DevTitle
         $tf = [System.Windows.Forms.TextFormatFlags]::Left -bor [System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::SingleLine -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis
-        $pillTxt = [string]$script:uiState.PillText
-        $maxTitleW = $b.ClientSize.Width - $(if ($pillTxt) { [int](86 * $s) } else { [int](10 * $s) })
+        $maxTitleW = [Math]::Max([int](40 * $s), $b.ClientSize.Width - $pillW - $arrowW - $padX - [int](10 * $s))
         $sz = [System.Windows.Forms.TextRenderer]::MeasureText($g, $titleTxt, $f, [System.Drawing.Size]::new($maxTitleW, $b.ClientSize.Height), $tf)
         $tw = [Math]::Min($maxTitleW, [int]$sz.Width + 2)
-        [System.Windows.Forms.TextRenderer]::DrawText($g, $titleTxt, $f, [System.Drawing.Rectangle]::new(0, 0, $tw, $b.ClientSize.Height), $cInk, $tf)
+        [System.Windows.Forms.TextRenderer]::DrawText($g, $titleTxt, $f, [System.Drawing.Rectangle]::new($padX, 0, $tw, $b.ClientSize.Height), $cInk, $tf)
         $f.Dispose()
-        $cx = $tw + [int](4 * $s)
+        $cx = $padX + $tw + [int](4 * $s)
         if ($script:uiState.CanSwitch) {
             $fa = New-Object System.Drawing.Font('Microsoft YaHei UI', 8.5)
             [System.Windows.Forms.TextRenderer]::DrawText($g, '▾', $fa, [System.Drawing.Rectangle]::new($cx, 0, [int](14 * $s), $b.ClientSize.Height), $cMuted, $tf)
             $fa.Dispose()
             $cx += [int](16 * $s)
         }
-        if ($pillTxt) {
-            $fp = New-Object System.Drawing.Font('Microsoft YaHei UI', 8, [System.Drawing.FontStyle]::Bold)
-            $psz = [System.Windows.Forms.TextRenderer]::MeasureText($g, $pillTxt, $fp)
-            $pw = [float]($psz.Width + 14 * $s)
+        if ($pillTxt -and $fp) {
+            $pw = [float]$pillW
             $ph = [float](20 * $s)
             $py = ($b.ClientSize.Height - $ph) / 2.0
             $pp = New-RoundedPath ([float]$cx) $py $pw $ph ($ph / 2.0)
@@ -9314,6 +9333,10 @@ try {
     $btnQuickStop.FlatAppearance.BorderColor = $cRedBorder
     $btnQuickStop.FlatAppearance.MouseOverBackColor = $cRedBg
     $pnlSession.Controls.AddRange(@($lblSession, $btnQuickStop))
+
+    # 多会话按项停止菜单（点击会话条展开）
+    $sessMenu = New-Object System.Windows.Forms.ContextMenuStrip
+    $sessMenu.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
 
     $pnlDevCard.Controls.AddRange(@($pnlDevTop, $pnlGuide, $pnlSession))
 
@@ -9518,7 +9541,7 @@ try {
         $btnFindPhone.Invalidate()
     }
 
-    $script:recCardState = @{ Active = $false; Bg = $false }
+    $script:recCardState = @{ Active = $false; Bg = $false; RecCount = 0; Path = ''; Status = $null }
     $script:trayTextCache = ''
     $syncLiveSession = {
         Update-ProcessLifecycle
@@ -9534,16 +9557,20 @@ try {
         $ringStopping = ($ringActive -and $ring.Phase -eq 'stopping')
         $ringName = if ($ringActive -and $ring.DeviceName) { $ring.DeviceName } else { '手机' }
         $showSess = ($activeProcs.Count -gt 0 -or $ringActive)
+        $totalSessions = $activeProcs.Count + [int]$ringActive
+        $isMulti = ($totalSessions -gt 1)
         if ($showSess) {
             $alert = $recCount -gt 0 -or $ringActive
             $pnlSession.BackColor = if ($alert) { $cRedStripBg } else { $cGreenBg }
             $pnlSession.ForeColor = if ($alert) { $cRed } else { $cGreen }
             $lblSession.BackColor = $pnlSession.BackColor
             $lblSession.ForeColor = $pnlSession.ForeColor
+            if ($lblSession.PSObject.Properties['Cursor']) { $lblSession.Cursor = [System.Windows.Forms.Cursors]::Hand }
             if ($activeProcs.Count -gt 0) {
                 $camCount = @($script:camSessions | Where-Object { -not $_.Stopped -and $_.Proc -and -not (Test-ProcessExited $_.Proc) }).Count
                 $pnlSession.Tag = if ($recCount -gt 0) { 'record' }
-                    elseif ($activeProcs.Count -eq 1 -and $camCount -gt 0) { 'camera' }
+                    elseif ($ringActive) { 'bell' }
+                    elseif ($camCount -gt 0 -and $camCount -eq $activeProcs.Count) { 'camera' }
                     else { 'live-play' }
                 $brief = @()
                 $details = @(foreach ($item in $activeProcs) {
@@ -9596,9 +9623,11 @@ try {
                 if ($ringActive) {
                     $sessText += $(if ($ringStopping) { ' · 正在停止响铃' } else { ' · 正在响铃' })
                 }
-                $tt.SetToolTip($lblSession, ($details -join "`r`n"))
+                $tipText = $details -join "`r`n"
+                if ($activeProcs.Count -gt 1) { $tipText += "`r`n点击此栏可按会话单独停止" }
+                $tt.SetToolTip($lblSession, $tipText)
                 $lblSession.Text = $sessText
-                $btnQuickStop.Text = '■ 停止'
+                $btnQuickStop.Text = if ($isMulti) { '■ 全部停止' } else { '■ 停止' }
                 $btnQuickStop.Enabled = $true
             } else {
                 $pnlSession.Tag = 'bell'
@@ -9606,6 +9635,14 @@ try {
                 $lblSession.Text = if ($ringStopping) { "正在停止响铃 · $ringName" } else { "正在响铃 · $ringName" }
                 $btnQuickStop.Text = if ($ringStopping) { '停止中…' } else { '■ 停止' }
                 $btnQuickStop.Enabled = (-not $ringStopping)
+            }
+            if ($btnQuickStop.PSObject.Methods['SetBounds'] -and $lblSession.PSObject.Methods['SetBounds'] -and $pnlSession.PSObject.Properties['ClientSize']) {
+                $s = $script:dpiScale
+                $stopW = [int][Math]::Round($(if ($isMulti) { 92 } else { 70 }) * $s)
+                $padR = [int][Math]::Round(5 * $s)
+                $stopX = $pnlSession.ClientSize.Width - $stopW - $padR
+                $btnQuickStop.SetBounds($stopX, $btnQuickStop.Top, $stopW, $btnQuickStop.Height)
+                $lblSession.SetBounds($lblSession.Left, $lblSession.Top, [Math]::Max([int](40 * $s), $stopX - $lblSession.Left - [int][Math]::Round(6 * $s)), $lblSession.Height)
             }
             if ($ringActive -and $activeProcs.Count -eq 0) {
                 $tt.SetToolTip($btnQuickStop, "停止「$ringName」响铃并恢复原来的闹钟音量。")
@@ -9616,19 +9653,33 @@ try {
             }
             if ($pnlSession.PSObject.Methods['Invalidate']) { $pnlSession.Invalidate() }
         } else {
+            if ($lblSession.PSObject.Properties['Cursor']) { $lblSession.Cursor = [System.Windows.Forms.Cursors]::Default }
             $btnQuickStop.Text = '■ 停止'
             $btnQuickStop.Enabled = $true
+            if ($btnQuickStop.PSObject.Methods['SetBounds'] -and $lblSession.PSObject.Methods['SetBounds'] -and $pnlSession.PSObject.Properties['ClientSize']) {
+                $s = $script:dpiScale
+                $stopW = [int][Math]::Round(70 * $s)
+                $padR = [int][Math]::Round(5 * $s)
+                $stopX = $pnlSession.ClientSize.Width - $stopW - $padR
+                $btnQuickStop.SetBounds($stopX, $btnQuickStop.Top, $stopW, $btnQuickStop.Height)
+                $lblSession.SetBounds($lblSession.Left, $lblSession.Top, [Math]::Max([int](40 * $s), $stopX - $lblSession.Left - [int][Math]::Round(6 * $s)), $lblSession.Height)
+            }
             $tt.SetToolTip($btnQuickStop, '停止当前全部投屏、录制和摄像头会话。')
         }
         $recActive = ($recCount -gt 0)
-        if ($recActive -ne $script:recCardState.Active -or $hasBgRec -ne $script:recCardState.Bg -or $recStatus -ne $script:recCardState.Status) {
+        $firstRecPath = if ($recCount -eq 1 -and $sessions.Recordings[0].RecordPath) { [string]$sessions.Recordings[0].RecordPath } else { '' }
+        if ($recActive -ne $script:recCardState.Active -or $hasBgRec -ne $script:recCardState.Bg -or
+            $recStatus -ne $script:recCardState.Status -or $recCount -ne [int]$script:recCardState.RecCount -or
+            $firstRecPath -ne [string]$script:recCardState.Path) {
             $script:recCardState.Status = $recStatus
             $script:recCardState.Active = $recActive
             $script:recCardState.Bg = $hasBgRec
+            $script:recCardState.RecCount = $recCount
+            $script:recCardState.Path = $firstRecPath
             if ($recActive) {
                 $btnRecord.CardData.Title = '停止录制'
                 $btnRecord.CardData.Sub = if ($recCount -gt 1) { "仅停止 $recCount 路录屏" }
-                    elseif ($sessions.Recordings[0].RecordPath) { [IO.Path]::GetFileName($sessions.Recordings[0].RecordPath) }
+                    elseif ($firstRecPath) { [IO.Path]::GetFileName($firstRecPath) }
                     else { '仅停止录屏，不影响其他投屏' }
                 $btnRecord.CardData.Glyph = 'stop'
                 $btnRecord.CardData.Accent = $true
@@ -9732,7 +9783,9 @@ try {
             $lblFooterMeta.Text = "$($devs.Count) 台在线"
             $pnlGuide.Visible = $false
             $btnCastHero.CardData.Title = '开始投屏'
-            $btnCastHero.CardData.Sub   = if ($isWl) { "通过 Wi-Fi · $sel" } else { '通过数据线 · 低延迟最稳定' }
+            $btnCastHero.CardData.Sub   = if ($devs.Count -gt 1) {
+                "投屏 $(Get-FriendlyName $sel -CachedOnly) · $(if ($isWl) { 'Wi-Fi' } else { 'USB' })"
+            } elseif ($isWl) { "通过 Wi-Fi · $sel" } else { '通过数据线 · 低延迟最稳定' }
             $btnCastHero.CardData.Muted = $false
             if (-not $isWl) {
                 $btnWirelessHero.CardData.Title = '切到无线'
@@ -10019,8 +10072,13 @@ try {
         foreach ($entry in $entries) {
             $baseCounts[$entry.Base] = ([int]$baseCounts[$entry.Base]) + 1
         }
+        $sess = Get-SessionView
+        $recSerials = @($sess.Recordings | Where-Object { $_.Serial } | ForEach-Object { $_.Serial })
+        $activeSerials = @($sess.Active | Where-Object { $_.Serial } | ForEach-Object { $_.Serial })
         foreach ($entry in $entries) {
             $label = if ($baseCounts[$entry.Base] -gt 1) { "$($entry.Prefix)$($entry.Base) · $($entry.Serial)" } else { "$($entry.Prefix)$($entry.Base)" }
+            if ($recSerials -contains $entry.Serial) { $label += ' · 录屏中' }
+            elseif ($activeSerials -contains $entry.Serial) { $label += ' · 投屏中' }
             $mi = New-Object System.Windows.Forms.ToolStripMenuItem($label)
             $mi.Tag = $entry.Serial
             $mi.Add_Click({
@@ -10056,6 +10114,53 @@ try {
     $btnGuideHelp.Add_Click({ Invoke-MainFlow ({
         [void](Show-ResultDialog $form '如何开启 USB 调试' '三步开启调试权限' "1. 打开手机「设置 > 关于手机」，连续点击 7 次「版本号」开启开发者模式。`n2. 返回「设置 > 开发者选项」，打开「USB 调试」。`n3. 用支持数据传输的 USB 线连接电脑，并在手机弹窗点击「允许 USB 调试」。`n`n完整说明见同目录「使用说明.txt」第一节。" '' @('ok'))
     }) })
+
+    $lblSession.Add_Click({
+        Update-ProcessLifecycle
+        $activeProcs = (Get-SessionView).Active
+        $ring = $script:phoneRing
+        $ringActive = ($null -ne $ring -and -not $ring.Finished)
+        if ($activeProcs.Count -eq 0 -and -not $ringActive) { return }
+        $sessMenu.Items.Clear()
+        foreach ($item in $activeProcs) {
+            $device = if ($item.Serial) { Get-FriendlyName $item.Serial -CachedOnly } else { '设备' }
+            $kind = if ($item.RecBg) { '后台录屏' } elseif ($item.Rec) { '录屏预览' } elseif ($item.MirrorWindow) { '投屏' } else { '摄像头' }
+            $detail = ''
+            if ($item.Rec -and $item.RecordClock) {
+                $el = $item.RecordClock.Elapsed
+                $detail = ' · {0:00}:{1:00}:{2:00}' -f [Math]::Floor($el.TotalHours), $el.Minutes, $el.Seconds
+            } elseif ($item.Metrics -and $item.Metrics.FrameRate) {
+                $detail = " · $($item.Metrics.FrameRate)"
+            }
+            $mi = New-Object System.Windows.Forms.ToolStripMenuItem("■ 停止 $kind · $device$detail")
+            $mi.Tag = $item
+            $mi.Add_Click({
+                param($sender, $eventArgs)
+                $target = $sender.Tag
+                if (-not $target) { return }
+                Invoke-MainFlow ({
+                    $res = Stop-DevicesUi $form -Items @($target)
+                    & $syncLiveSession
+                    if ($res -and $res.Success) {
+                        & $script:showTempHint '已停止所选会话' $cGreen 4000
+                        $script:hintKeepAfterFlow = $true
+                    }
+                })
+            })
+            [void]$sessMenu.Items.Add($mi)
+        }
+        if ($ringActive) {
+            $ringName = if ($ring.DeviceName) { $ring.DeviceName } else { '手机' }
+            $miRing = New-Object System.Windows.Forms.ToolStripMenuItem("■ 停止响铃 · $ringName")
+            $miRing.Add_Click({ & $requestStopPhoneRing })
+            [void]$sessMenu.Items.Add($miRing)
+        }
+        [void]$sessMenu.Items.Add('-')
+        $miMgr = New-Object System.Windows.Forms.ToolStripMenuItem('在设备管理中查看…')
+        $miMgr.Add_Click($openDevices)
+        [void]$sessMenu.Items.Add($miMgr)
+        $sessMenu.Show($lblSession, 0, $lblSession.Height)
+    })
 
     $btnQuickStop.Add_Click({
         Update-ProcessLifecycle

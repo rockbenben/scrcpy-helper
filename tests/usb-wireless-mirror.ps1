@@ -44,6 +44,7 @@ $script:deviceNames = [ordered]@{ 'selected-usb' = 'Selected phone' }
 $script:devInfo = @{}
 $dlg = @{}
 $cGreen = [Drawing.Color]::Green
+$cRed = [Drawing.Color]::Red
 $cMuted = [Drawing.Color]::Gray
 $grpConn = New-Object System.Windows.Forms.ListViewGroup
 $grpKnown = New-Object System.Windows.Forms.ListViewGroup

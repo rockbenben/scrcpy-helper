@@ -398,7 +398,7 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
         Check ($pnlSession.Visible) 'Slow startup was mistaken for a closed mirror'
         $visibleId = $scrcpyProcs[0].Proc.Id
         & $syncLiveSession
-        Check ($pnlSession.Visible -and $lblSession.Text -like '投屏中*' -and $pnlSession.Tag -ceq 'live-play') 'Visible mirror or session glyph was missing'
+        Check ($pnlSession.Visible -and $lblSession.Text -like '投屏中*' -and $pnlSession.Tag -ceq 'live-play' -and $btnQuickStop.Text -ceq '■ 停止') 'Visible mirror, session glyph, or single-stop label was missing'
         $script:uiState = @{ SelectedSerial=$address }
         $scrcpyProcs[0] | Add-Member Metrics @{ Summary='暂无新帧 · 硬件解码'; FrameRate='暂无新帧'; Details='0 FPS' }
         & $syncLiveSession
@@ -414,8 +414,8 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
             }
             function Update-ProcessLifecycle {}
             & $syncLiveSession
-            Check ($lblSession.Text -like '3 个会话*Phone A 30 FPS*Phone B 30 FPS*') 'Multiple mirrors lost device names or per-device rates'
-            Check ($fixture.SessionTip -like '*Phone A*Phone B*usb-b*Phone B*usb-c*') 'Missing details for same-name devices'
+            Check ($lblSession.Text -like '3 个会话*Phone A 30 FPS*Phone B 30 FPS*' -and $btnQuickStop.Text -ceq '■ 全部停止') 'Multiple mirrors lost device names, per-device rates, or multi-stop label'
+            Check ($fixture.SessionTip -like '*Phone A*Phone B*usb-b*Phone B*usb-c*点击此栏可按会话单独停止*') 'Missing details or click hint for multi-session strip'
             $btnRecord = [pscustomobject]@{ CardData=@{}; Text='' }
             $btnRecord | Add-Member ScriptMethod Invalidate {}
             $rec = @{ Serial=$address; Proc=@{ Id=456; HasExited=$false }; Rec=$true; RecBg=$true
@@ -424,6 +424,24 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
             [void]$scrcpyProcs.Add($rec)
             & $syncLiveSession
             Check ($lblSession.Text -eq '正在启动录屏 · Phone A' -and $btnRecord.CardData.Sub -eq 'demo.mp4' -and $pnlSession.Tag -ceq 'record') 'Recording startup, name, or session glyph missing'
+            $rec2 = @{ Serial='usb-b'; Proc=@{ Id=789; HasExited=$false }; Rec=$true; RecBg=$true
+                RecordPath='C:\clips\demo2.mp4'; RecordStatus='正在启动录屏'; RecordClock=@{ Elapsed=[TimeSpan]::FromSeconds(12) } }
+            [void]$scrcpyProcs.Add($rec2)
+            & $syncLiveSession
+            Check ($btnRecord.CardData.Sub -ceq '仅停止 2 路录屏' -and $btnQuickStop.Text -ceq '■ 全部停止') 'Multi-way recording did not refresh record card count or multi-stop label'
+            [void]$scrcpyProcs.Remove($rec2)
+            & $syncLiveSession
+            Check ($btnRecord.CardData.Sub -ceq 'demo.mp4' -and $btnQuickStop.Text -ceq '■ 停止') 'Dropping back to one recording did not restore filename subtitle'
+            $mirrorItem = @{ Serial='usb-c'; Proc=@{ Id=999; HasExited=$false }; MirrorWindow=@{ Seen=$true } }
+            $scrcpyProcs.Clear()
+            [void]$scrcpyProcs.Add($mirrorItem)
+            $script:phoneRing = @{ Finished=$false; Phase='playing'; DeviceName='Phone C' }
+            & $syncLiveSession
+            Check ($pnlSession.Tag -ceq 'bell' -and $btnQuickStop.Text -ceq '■ 全部停止') 'Mixed mirror + ringing did not show bell glyph and multi-stop label'
+            $script:phoneRing = $null
+            $scrcpyProcs.Clear()
+            [void]$scrcpyProcs.Add($rec)
+            & $syncLiveSession
             $rec.RecordStatus = '录屏文件已有写入'
             & $syncLiveSession
             Check ($lblSession.Text -eq '后台录屏 · Phone A · 会话用时 01:02:03') 'Background session lost identity or time'
