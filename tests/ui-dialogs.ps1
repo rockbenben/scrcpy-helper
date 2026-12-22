@@ -463,6 +463,7 @@ try {
         }
     }
     $fixture.SettingsSaved = 0
+    $settings.ndDesktopMode = $true
     $fixture.OnShowDialog = {
         param($dlg)
         $nav = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.ListBox] } | Select-Object -First 1
@@ -496,32 +497,9 @@ try {
         $cbDisp.SelectedIndex = 2
         $nav.SelectedItem = '独立窗口'
         $nd = $panels[$nav.SelectedIndex]
-        $desktop = $nd.Controls | Where-Object { $_.Text -like '桌面模式*' }
+        Check (!($nd.Controls.Text -match '^(桌面模式|兼容浮窗模式)')) 'Duplicate mode choices in settings'
         $hideBars = $nd.Controls | Where-Object { $_.Text -ceq '隐藏独立窗口的系统栏' }
-        Check ($desktop -and !$desktop.Checked) 'Expected desktop mode to default to off'
-        $desktop.Checked = $true
         $hideBars.Checked = $true
-        Check (!$desktop.Checked) 'Hiding system bars did not disable desktop mode'
-        $desktop.Checked = $true
-        Check (!$hideBars.Checked) 'Desktop mode did not restore system bars'
-        $freeform = $nd.Controls | Where-Object { $_.Text -ceq '兼容浮窗模式' }
-        Check ($freeform -and !$freeform.Checked) 'Compatibility mode must be opt-in'
-        $freeform.Checked = $true
-        Check (!$desktop.Checked) 'Compatibility mode did not clear desktop mode'
-        $hideBars.Checked = $true
-        Check $freeform.Checked 'Compatibility mode should allow hidden system bars'
-        $desktop.Checked = $true
-        Check (!$freeform.Checked -and !$hideBars.Checked) 'Desktop mode retained incompatible options'
-        $hint = $nd.Controls | Where-Object { $_.Text -like '二选一*' }
-        foreach ($scale in @(1, 1.5)) {
-            $nd.Scale([Drawing.SizeF]::new($scale, $scale))
-            foreach ($item in @($desktop, $freeform, $hint)) {
-                Check ($item -and $nd.ClientRectangle.Contains($item.Bounds)) 'Desktop option outside settings panel'
-                foreach ($other in $nd.Controls) {
-                    Check ($item -eq $other -or !$item.Bounds.IntersectsWith($other.Bounds)) "Desktop option overlaps '$($other.Text)'"
-                }
-            }
-        }
         $txtVd.Text = '  WorkDisplay  '
         $btnSave.PerformClick()
     }
@@ -532,7 +510,8 @@ try {
         $fixture.OnShowDialog = $null
     }
     Check ($fixture.SettingsSaved -eq 1 -and $settings.displayId -ceq '2' -and $settings.vdName -ceq 'WorkDisplay') '5.1 settings did not save displayId or vdName'
-    Check ($settings.ndDesktopMode -and !$settings.ndFreeform -and !$settings.ndNoDecor) 'Desktop mode selection was not saved'
+    Check ($settings.ndDesktopMode -and !$settings.ndFreeform -and $settings.ndNoDecor) 'Global settings changed independent display mode'
+    $settings.ndNoDecor = $defaults.ndNoDecor
     $settings.ndDesktopMode = $defaults.ndDesktopMode
     $settings.displayId = $defaults.displayId
     $settings.vdName = $defaults.vdName
@@ -659,6 +638,21 @@ try {
             $_ -is [Windows.Forms.Panel] -and ($_.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Text -ceq '窗口与显示' })
         } | Select-Object -First 1
         Check ($null -ne $cardMode) 'Independent window cardMode was not rendered'
+        $display = $dlg.Controls | Where-Object { $_.Controls.Text -contains '应用显示方式' }
+        $choices = @($display.Controls | Where-Object { $_ -is [Windows.Forms.RadioButton] })
+        Check (($choices.Text -join '|') -ceq '普通窗口|原生桌面|兼容浮窗' -and $choices[0].Checked) 'Missing display choices or wrong default'
+        Check ($display.Bottom -lt $cardMode.Top) 'Display choices overlap size controls'
+        foreach ($radio in $choices) {
+            $radio.Checked = $true
+            Check (@($choices | Where-Object Checked).Count -eq 1) 'Mode choices were not exclusive'
+            Check ($display.Controls.Text -contains $radio.Tag) 'Display mode help was stale'
+            foreach ($item in $display.Controls) {
+                Check ($display.ClientRectangle.Contains($item.Bounds)) "Clipped display control $($item.Text)"
+                foreach ($other in $display.Controls) {
+                    Check ($item -eq $other -or !$item.Bounds.IntersectsWith($other.Bounds)) "Display controls overlap: $($item.Text)"
+                }
+            }
+        }
         $expected = if ($fixture.ResizableSupported) { '*拖动画面移动*' } else { '当前环境仅隐藏标题栏' }
         $capNdMove = $cardMode.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Text -like $expected } | Select-Object -First 1
         Check ($null -ne $capNdMove -and $capNdMove.MaximumSize.Width -gt 0) 'Card mode borderless hint lacked MaximumSize'
@@ -683,6 +677,7 @@ try {
         }
         try {
             [void](Show-NewDisplay $owner 'test-device')
+            Check (!$settings.ndDesktopMode -and !$settings.ndFreeform) 'Cancel saved a display choice'
         } finally {
             Dispose-ControlTree $fixture.Dialog
         }

@@ -45,7 +45,7 @@ pwsh -NoProfile -File tests/run-file-manager-regression.ps1
 
 ### 上游版本与包内容
 
-当前打包使用的上游版本以 [release.yml](.github/workflows/release.yml) 中的 `SCRCPY_VERSION` 为准。助手目前要求 scrcpy **5.1+**（依赖 `--vd-name`、附带 DPI/类型/名称的新版 `--list-displays` 输出，以及 `--flex-display`、`--keep-active`、VP8 / VP9、`--ignore-video-encoder-constraints`、`--hwdec` 等参数），「桌面模式」另需 scrcpy **5.2+**（`--vd-desktop-mode`）和 Android 17 及以上。打包请使用 5.2 或更高版本。
+当前打包使用的上游版本以 [release.yml](.github/workflows/release.yml) 中的 `SCRCPY_VERSION` 为准。助手目前要求 scrcpy **5.1+**（依赖 `--vd-name`、附带 DPI/类型/名称的新版 `--list-displays` 输出，以及 `--flex-display`、`--keep-active`、VP8 / VP9、`--ignore-video-encoder-constraints`、`--hwdec` 等参数），「原生桌面」另需 scrcpy **5.2+**（`--vd-desktop-mode`）和 Android 17 及以上。打包请使用 5.2 或更高版本。
 
 常规升级上游版本时，只需修改 [release.yml](.github/workflows/release.yml) 的 `SCRCPY_VERSION`，确认本地运行与回归通过，并在对应发版说明中记录所含 scrcpy 版本及主要变化；仅当助手的最低版本要求或上游组件与目录结构变化时，再同步更新本节或 [第三方组件声明](THIRD-PARTY-NOTICES.md)。
 

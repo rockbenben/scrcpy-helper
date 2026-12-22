@@ -2726,7 +2726,7 @@ function Get-NewDisplayArgs {
     $a = @($nd, '--display-ime-policy=local')
     # 固定分辨率时不加 --flex-display，避免调整电脑窗口大小时安卓应用重新排版。
     if (-not $fixed) { $a += '--flex-display' }
-    # scrcpy 拒绝同时启用桌面模式和隐藏系统栏，手改配置冲突时保留原有的隐藏选项。
+    # scrcpy 不接受同时开启原生桌面和隐藏系统栏。
     if ($noDecor) { $a += '--no-vd-system-decorations' }
     elseif ($desktopMode) { $a += '--vd-desktop-mode' }
     if ($borderless) { $a += '--window-borderless' }
@@ -4963,18 +4963,9 @@ function Show-Settings {
     $txtVdName.Text = [string]$settings.vdName
     $capVdName = New-Caption '不填=默认（scrcpy）；同时用于普通投屏与独立窗口' 110 249
     $capVdName.MaximumSize = New-Object System.Drawing.Size(294, 0)
-    $chkDesktopMode = New-Chk '桌面模式（Android 17+）' ($settings.ndDesktopMode -and !$settings.ndNoDecor) 14 289
-    $chkFreeform = New-Chk '兼容浮窗模式' ($settings.ndFreeform -and !$chkDesktopMode.Checked) 235 289
-    $chkDesktopMode.Add_CheckedChanged({
-        if ($chkDesktopMode.Checked) { $chkNoDecor.Checked = $false; $chkFreeform.Checked = $false }
-    })
-    $chkFreeform.Add_CheckedChanged({ if ($chkFreeform.Checked) { $chkDesktopMode.Checked = $false } })
-    $tt.SetToolTip($chkFreeform, '在普通虚拟屏上请求安卓浮窗，适合桌面模式打不开应用的手机。建议选横屏，部分应用仍会全屏。虚拟屏名称会替换空格等特殊字符，并附加临时编号。')
-    $chkNoDecor.Add_CheckedChanged({ if ($chkNoDecor.Checked) { $chkDesktopMode.Checked = $false } })
-    $tt.SetToolTip($chkDesktopMode, '需 scrcpy 5.2 及以上，不能同时隐藏系统栏。若应用无法打开，可改用「兼容浮窗模式」。')
     $tt.SetToolTip($cbNdSize, '一般选「自动」即可。需要指定尺寸时，可输入宽和高，例如 2560x1440。')
     $tt.SetToolTip($cbNdDpi, '调节独立窗口里的字和按钮大小。显示太大时选「小」。')
-    $tt.SetToolTip($chkNoDecor, '隐藏独立窗口里的时间、电量和底部导航栏。想恢复时，取消勾选并重开窗口。')
+    $tt.SetToolTip($chkNoDecor, '普通窗口和兼容浮窗可隐藏时间、电量和导航栏。原生桌面由系统管理这些栏。')
     $tt.SetToolTip($chkNdBorderlessSet, $ndBorderlessHelp.Tip)
     $tt.SetToolTip($txtVdName, '自定义 scrcpy 创建的虚拟屏名称（--vd-name），不填时默认叫 scrcpy。普通投屏、录屏和独立窗口均生效（需 scrcpy 5.1+）。')
     $tabNd.Controls.AddRange(@(
@@ -4983,7 +4974,7 @@ function Show-Settings {
         (New-Lbl '界面缩放：' 14 76), $cbNdDpi,
         $chkNoDecor, $chkNdBorderlessSet, $capNdBorderlessSet,
         (New-Lbl '虚拟屏名称：' 14 221), $txtVdName, $capVdName,
-        $chkDesktopMode, $chkFreeform, (New-Caption '二选一，均不选为普通窗口。部分应用仍会全屏。' 32 315)))
+        (New-Caption '应用显示方式请在打开「独立窗口」时选择。' 14 296)))
 
     # ===== 录制 =====
     $tabRec = New-Object System.Windows.Forms.Panel
@@ -5304,8 +5295,6 @@ function Show-Settings {
         $settings.minToTray  = $chkMinTray.Checked
         $settings.ndSize     = $ndSize
         $settings.ndDpi      = $cbNdDpi.Vals[$cbNdDpi.SelectedIndex]
-        $settings.ndDesktopMode = $chkDesktopMode.Checked
-        $settings.ndFreeform = $chkFreeform.Checked
         $settings.ndNoDecor  = $chkNoDecor.Checked
         $settings.ndBorderless = $chkNdBorderlessSet.Checked
         $settings.vdName     = Convert-SettingsValue 'vdName' $txtVdName.Text ''
@@ -6030,7 +6019,7 @@ function Start-FreeformWindow {
     $items = @($scrcpyProcs | Where-Object { [object]::ReferenceEquals($_.Proc,$proc) })
     if ($items.Count -and !$proc.HasExited) { [void](Stop-DevicesUi $Owner -Items $items) }
     if (!$result.Cancelled) {
-        $reason = if ($result.NoLauncher) { $result.Error } else { '请确认应用已安装，或在「设置 > 独立窗口」取消勾选「兼容浮窗模式」后重试。' }
+        $reason = if ($result.NoLauncher) { $result.Error } else { '请确认应用已安装，或重开「独立窗口」并改选「普通窗口」。' }
         $detail = if (!$result.NoLauncher) { $result.Error }
         [void](Show-ResultDialog $Owner '独立窗口' '兼容浮窗启动失败' $reason $detail @('ok'))
     }
@@ -6041,7 +6030,7 @@ function Show-NewDisplay {
     param($owner, $serial, $snapshot)
     $useCards = [bool](Get-Command Set-CardStyle -ErrorAction SilentlyContinue)
     $useSeg = [bool](Get-Command New-SegSwitch -ErrorAction SilentlyContinue)
-    $dlg = New-Dialog '独立窗口' 340 $(if ($useCards -and $useSeg) { 460 } else { 412 }) $owner
+    $dlg = New-Dialog '独立窗口' 340 $(if ($useCards -and $useSeg) { 568 } else { 520 }) $owner
     $dlgTip = New-Object System.Windows.Forms.ToolTip
     $dlgTip.AutoPopDelay = 12000
     $ndAudioState = @{ Val = $(if ($settings.ndAudio -in @('auto', 'on', 'off')) { [string]$settings.ndAudio } else { 'auto' }) }
@@ -6113,6 +6102,39 @@ function Show-NewDisplay {
     $customLabel = if ($settings.ndSize) { "自定义 $($settings.ndSize)" } else { '自定义…' }
     $cbMode = New-Combo @('竖屏·手机版面（推荐微信/QQ）', '横屏·平板版面', '跟随「设置」里的尺寸', $customLabel) @('portrait', 'landscape', 'settings', 'custom') $settings.ndMode 16 140 284
 
+    # 继续读写旧版的两个开关，确认打开时才把单选结果写回，取消不影响下次选择。
+    $displayIndex = if ($settings.ndDesktopMode) { 1 } elseif ($settings.ndFreeform) { 2 } else { 0 }
+    $displayLabels = @('普通窗口', '原生桌面', '兼容浮窗')
+    $displayHelp = @(
+        "日常推荐。应用在独立窗口内全屏显示。"
+        "由系统管理窗口和系统栏，需 Android 17+。`n若应用打不开，请改选「兼容浮窗」。"
+        "在普通窗口里尝试以浮窗打开应用。`n建议选横屏，部分应用仍会全屏显示。"
+    )
+    $cardDisplay = New-Object System.Windows.Forms.Panel
+    $cardDisplay.Location = New-Object System.Drawing.Point(16, 122)
+    $cardDisplay.Size = New-Object System.Drawing.Size(308, 98)
+    $lblDisplay = New-Lbl '应用显示方式' 12 10
+    $lblDisplay.ForeColor = $cText2
+    $lblDisplay.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
+    $capDisplay = New-Caption '' 12 56
+    $capDisplay.MaximumSize = New-Object System.Drawing.Size(284, 0)
+    $cardDisplay.Controls.AddRange(@($lblDisplay, $capDisplay))
+    $displayChoices = @(for ($i = 0; $i -lt $displayLabels.Count; $i++) {
+        $choice = New-Object System.Windows.Forms.RadioButton
+        $choice.Text = $displayLabels[$i]
+        $choice.AutoSize = $true
+        $choice.Location = New-Object System.Drawing.Point((12 + 100 * $i), 31)
+        $choice.Tag = $displayHelp[$i]
+        $choice.Add_CheckedChanged({
+            param($sender)
+            if ($sender.Checked) { $capDisplay.Text = $sender.Tag }
+        }.GetNewClosure())
+        $cardDisplay.Controls.Add($choice)
+        $choice
+    })
+    $dlgTip.SetToolTip($displayChoices[1], '需要 Android 17 和 scrcpy 5.2 及以上版本，较早版本将使用普通窗口。')
+    $displayChoices[$displayIndex].Checked = $true
+
     $chkNdBorderless = New-Chk '无边框窗口' $settings.ndBorderless 12 94
     $ndBorderlessHelp = Get-BorderlessWindowHelp -Independent
     $capNdMove = New-Caption $ndBorderlessHelp.Caption 30 119
@@ -6126,8 +6148,9 @@ function Show-NewDisplay {
         foreach ($button in @($btnMore, $btnManual)) { $button.BackColor = $cWhite }
         $cardApp.Controls.AddRange(@($lApp, $cb, $btnMore, $btnManual))
 
+        Set-CardStyle $cardDisplay 10 $cWhite $cLine
         $cardMode = New-Object System.Windows.Forms.Panel
-        $cardMode.Location = New-Object System.Drawing.Point(16, 122); $cardMode.Size = New-Object System.Drawing.Size(308, 146)
+        $cardMode.Location = New-Object System.Drawing.Point(16, 230); $cardMode.Size = New-Object System.Drawing.Size(308, 146)
         Set-CardStyle $cardMode 10 $cWhite $cLine
         $lblMode = New-Lbl '窗口与显示' 12 10; $lblMode.ForeColor = $cText2; $lblMode.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
         $cbMode.Location = New-Object System.Drawing.Point(12, 34); $cbMode.Size = New-Object System.Drawing.Size(284, 26)
@@ -6136,7 +6159,7 @@ function Show-NewDisplay {
         $cardMode.Controls.AddRange(@($lblMode, $cbMode, $chkFixed, $chkNdBorderless, $capNdMove))
 
         $cardAudio = New-Object System.Windows.Forms.Panel
-        $cardAudio.Location = New-Object System.Drawing.Point(16, 278); $cardAudio.Size = New-Object System.Drawing.Size(308, 72)
+        $cardAudio.Location = New-Object System.Drawing.Point(16, 386); $cardAudio.Size = New-Object System.Drawing.Size(308, 72)
         Set-CardStyle $cardAudio 10 $cWhite $cLine
         $lblAudio = New-Lbl '此窗口的声音' 12 10; $lblAudio.ForeColor = $cText2; $lblAudio.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
         $segAudio = New-SegSwitch @('自动', '强制播放', '静音') @('auto', 'on', 'off') $ndAudioState.Val 12 33 284 30 ({
@@ -6145,12 +6168,12 @@ function Show-NewDisplay {
         }.GetNewClosure())
         $cardAudio.Controls.AddRange(@($lblAudio, $segAudio))
 
-        $capMode = New-Caption "手机主屏照常用；打中文可按 Ctrl+Shift+F8 快捷输入。`n应用双开 / 分身若黑屏，请改用普通投屏打开。" 16 358
+        $capMode = New-Caption "手机主屏照常用；打中文可按 Ctrl+Shift+F8 快捷输入。`n应用双开 / 分身若黑屏，请改用普通投屏打开。" 16 466
         $capMode.MaximumSize = New-Object System.Drawing.Size(308, 0)
         $audioTt = '独立窗口播放手机的系统声音，需要 Android 11+。「自动」遵循声音总开关，并在已有窗口播放时静音。「强制播放」允许本窗口播放，即使总开关关闭。'
         $dlgTip.SetToolTip($segAudio, $audioTt); $dlgTip.SetToolTip($lblAudio, $audioTt)
-        $btnGo = New-PrimaryBtn '打开独立窗口' 16 404 308 40 11
-        $dlg.Controls.AddRange(@($cardApp, $cardMode, $cardAudio, $capMode, $btnGo))
+        $btnGo = New-PrimaryBtn '打开独立窗口' 16 512 308 40 11
+        $dlg.Controls.AddRange(@($cardApp, $cardDisplay, $cardMode, $cardAudio, $capMode, $btnGo))
     } else {
         $l1 = New-Lbl '在电脑上单开一块屏，运行下面这个 App：' 16 14
         $l2 = New-Lbl '需要 Android 11 或更新版本' 16 38; $l2.ForeColor = $cMuted
@@ -6167,8 +6190,10 @@ function Show-NewDisplay {
         $lblAudio = New-Lbl '声音' 16 317
         $cbAudio = New-Combo @('自动（同设备避免重音）', '播放（允许此窗口出声）', '静音（这扇窗不出声）') @('auto', 'on', 'off') $ndAudioState.Val 84 314 220
         $cbAudio.Add_SelectedIndexChanged({ $ndAudioState.Val = [string]$cbAudio.Vals[$cbAudio.SelectedIndex] }.GetNewClosure())
-        $btnGo = New-PrimaryBtn '打开独立窗口' 16 356 288 38 11
-        $dlg.Controls.AddRange(@($l1, $l2, $cb, $btnMore, $btnManual, $lblMode, $cbMode, $chkFixed, $chkNdBorderless, $capNdMove, $capMode, $lblAudio, $cbAudio, $btnGo))
+        $btnGo = New-PrimaryBtn '打开独立窗口' 16 464 288 38 11
+        $lowerControls = @($lblMode, $cbMode, $chkFixed, $chkNdBorderless, $capNdMove, $capMode, $lblAudio, $cbAudio)
+        foreach ($control in $lowerControls) { $control.Top += 108 }
+        $dlg.Controls.AddRange(@($l1, $l2, $cb, $btnMore, $btnManual, $cardDisplay) + $lowerControls + @($btnGo))
     }
 
     $dlgTip.SetToolTip($capMode, "打中文：先点手机输入框，按 Ctrl+Shift+F8 打开「快捷输入」，用 Windows 输入法打字，选词后按回车发送（文字会留在剪贴板）。`n手机软键盘：支持虚拟屏输入法的手机可直接调出；用「模拟实体键盘」若未弹出，按左 Alt+K 启用「显示屏幕键盘」。`n实体键盘组词：Android 15 及以上可到「设置 > 控制」选择「模拟实体键盘」，保存并重开独立窗口，电脑切英文直输、手机切中文（取决于输入法支持）。")
@@ -6229,6 +6254,8 @@ function Show-NewDisplay {
         if ($ndModeSel -eq 'custom' -and $state.CustomConfirmed) {
             $settings.ndSize = [string]$state.CustomSize; $settings.ndDpi = [string]$state.CustomDpi
         }
+        $settings.ndDesktopMode = $displayChoices[1].Checked
+        $settings.ndFreeform = $displayChoices[2].Checked
         $settings.ndMode = $ndModeSel; $settings.ndFixed = $chkFixed.Checked
         $settings.ndBorderless = $chkNdBorderless.Checked; $settings.ndAudio = $audioSel; Save-Settings
         $pre = if ($serial) { @('-s', $serial) } else { @() }
@@ -6243,14 +6270,16 @@ function Show-NewDisplay {
             if ($settings.mouse -eq 'uhid') { $inputArgs += '--mouse=uhid' }
         }
         $desktopMode = $false
-        if ($settings.ndDesktopMode -and !$settings.ndNoDecor) {
+        if ($settings.ndDesktopMode) {
             $android = (Get-DevInfo $serial -CachedOnly).Ver
             # 版本未知时交给 scrcpy 判断，切换到已知旧设备或旧版工具时沿用普通独立窗口。
             $desktopMode = (!$android -or $android -ge 17) -and (Get-ScrcpyVersion) -notmatch '^5\.[01](?!\d)'
         }
         if (!(Test-LaunchTarget $snapshot $serial)) { return }
-        $displayArgs = @(Get-NewDisplayArgs $ndSz $ndDpi $chkFixed.Checked $settings.ndNoDecor -borderless $chkNdBorderless.Checked -desktopMode $desktopMode)
-        if ($settings.ndFreeform -and (!$settings.ndDesktopMode -or $settings.ndNoDecor)) {
+        # 原生桌面必须保留系统栏，不改动普通窗口和兼容浮窗共用的隐藏偏好。
+        $hideBars = $settings.ndNoDecor -and !$desktopMode
+        $displayArgs = @(Get-NewDisplayArgs $ndSz $ndDpi $chkFixed.Checked $hideBars -borderless $chkNdBorderless.Checked -desktopMode $desktopMode)
+        if ($settings.ndFreeform) {
             Start-FreeformWindow $owner $serial $target ($pre + $displayArgs + $inputArgs + $titleArg) $effAudio $snapshot
             return
         }

@@ -29,7 +29,7 @@ $script:customApps = [ordered]@{}
 $script:hiddenBuiltInApps = @{}
 $script:appFavoriteOrder = [Collections.Generic.List[string]]::new()
 $script:phoneAppListCache = @{}
-$cMuted = [Drawing.Color]::Gray
+$cMuted = $cText2 = [Drawing.Color]::Gray
 $cWhite = [Drawing.Color]::White
 $form = @{}
 $btnNd = @{}
@@ -147,11 +147,36 @@ foreach ($ignoreLimits in @($false,$true)) {
     }
 }
 function Get-ScrcpyVersion { return $fixture.Version }
+# Start with the previous release's compatibility preference, then confirm two different choices.
+$settings = @{ ndMode='landscape'; ndFixed=$true; ndNoDecor=$true; ndFreeform=$true; ndAudio='off' }
+foreach ($transition in @(@('兼容浮窗','原生桌面'), @('原生桌面','普通窗口'))) {
+    $fixture = @{ Android=17; Version='5.2'; Starts=0; Saves=0; DialogActions=@{
+        '独立窗口' = {
+            param($window)
+            $panel = $window.Controls | Where-Object { $_.Controls.Text -contains '应用显示方式' }
+            $radios = @($panel.Controls | Where-Object { $_ -is [Windows.Forms.RadioButton] })
+            Check (($radios | Where-Object Checked).Text -ceq $transition[0]) 'Last display choice was lost'
+            ($radios | Where-Object Text -eq $transition[1]).PerformClick()
+            & $window.AcceptButton.Action
+        }
+    } }
+    try {
+        & $click
+        $native = $transition[1] -ceq '原生桌面'
+        Check ($fixture.Saves -eq 1 -and !$settings.ndFreeform -and $settings.ndDesktopMode -eq $native) 'Display choice was not saved'
+        Check ($settings.ndNoDecor -and ($fixture.Options -ccontains '--no-vd-system-decorations') -ne $native) 'Hidden bars preference did not resume'
+        Check (($fixture.Options -ccontains '--vd-desktop-mode') -eq $native) 'Display choice did not reach scrcpy'
+    } finally {
+        foreach ($control in $fixture.Picker.Controls) {
+            if ($control -is [Windows.Forms.Control]) { $control.Dispose() }
+        }
+    }
+}
 foreach ($inputMode in @(
     @{ Android=17; Version='5.2'; Keyboard='uhid'; Mouse='uhid'; Expected='--keyboard=uhid|--mouse=uhid'; Desktop=$true },
     @{ Android=17; Version='5.1'; Expected='' },
     @{ Android=17; Version='5.10'; Expected=''; Desktop=$true },
-    @{ Android=17; Version='5.2'; HideBars=$true; Expected='' },
+    @{ Android=17; Version='5.2'; HideBars=$true; Desktop=$true; Expected='' },
     @{ Android=15; Keyboard='uhid'; Mouse='uhid'; Expected='--keyboard=uhid|--mouse=uhid' },
     @{ Android=16; Keyboard='aoa'; Mouse='uhid'; Expected='--mouse=uhid' },
     @{ Android=15; Keyboard='uhid'; Mouse=''; Expected='--keyboard=uhid' },
@@ -167,7 +192,7 @@ foreach ($inputMode in @(
         & $click
         Check ($fixture.Starts -eq 1) 'Independent window did not launch with saved input settings'
         Check (($fixture.Options -ccontains '--vd-desktop-mode') -eq [bool]$inputMode.Desktop) 'Desktop mode ignored device, version or decoration constraints'
-        Check (($fixture.Options -ccontains '--no-vd-system-decorations') -eq [bool]$inputMode.HideBars) 'Desktop mode overrode hidden system bars'
+        Check ($fixture.Options -cnotcontains '--no-vd-system-decorations' -and $settings.ndNoDecor -eq [bool]$inputMode.HideBars) 'Native desktop changed the saved system bar preference'
         Check (@(Get-VideoArgs) -cnotcontains '--vd-desktop-mode') 'Desktop mode leaked into ordinary display capture'
         $actualInput = $fixture.Options -match '^--(keyboard|mouse)='
         Check (($actualInput -join '|') -ceq $inputMode.Expected) "Incorrect independent-window input options for Android $($inputMode.Android): $actualInput"
