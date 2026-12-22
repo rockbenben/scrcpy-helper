@@ -143,6 +143,11 @@ function New-EscCancel {
     Assert-CameraControls @('1920x1080', '1600x900') '1600x900' 1 8 4
     $onMouseClick = [Windows.Forms.Control].GetMethod('OnMouseClick', [Reflection.BindingFlags]'Instance,NonPublic')
     $frontClick = [Windows.Forms.MouseEventArgs]::new('Left', 1, $segFacing.Width - 1, 1, 0)
+    $onMouseClick.Invoke($segOrient, @($frontClick))
+    Check ($capPreview.Text -ceq '预览 900 × 1600 · 9:16') 'Portrait dimensions missing'
+    $cbRes.SelectedIndex = 0
+    Check ($capPreview.Text -ceq '预览 1080 × 1920 · 9:16' -and $cbRes.Text -like '*1080p*' -and $cbRes.Vals[0] -ceq '1920x1080') 'Resolution label changed capture size or failed to update preview'
+    $onMouseClick.Invoke($segOrient, @([Windows.Forms.MouseEventArgs]::new('Left', 1, 1, 1, 0)))
     $onMouseClick.Invoke($segFacing, @($frontClick))
     Check ($camState.Facing -ceq 'front') 'Camera selection did not change to front'
     Assert-CameraControls @('1280x720', '960x540') '960x540' 1.5 3 2
@@ -154,10 +159,12 @@ function New-EscCancel {
     $cameraDialog.Tag = $true
 }
 function Assert-CameraControls($Sizes, $Selected, $MinZoom, $MaxZoom, $Zoom) {
-    Check (($cbRes.Items -join '|') -ceq ($Sizes -join '|')) 'Camera resolution choices did not follow the lens'
+    Check (($cbRes.Vals -join '|') -ceq ($Sizes -join '|')) 'Camera resolution choices did not follow the lens'
     Check ($cbRes.Vals[$cbRes.SelectedIndex] -ceq $Selected) 'Camera resolution did not restore the lens preference'
     Check ($nudZoom.Minimum -eq $MinZoom -and $nudZoom.Maximum -eq $MaxZoom) 'Camera zoom bounds did not follow the lens'
     Check ($nudZoom.Value -eq $Zoom) 'Camera zoom did not restore the lens preference'
+    Check ($capZoom.Text -ceq "$(Format-Zoom $MinZoom)–$(Format-Zoom $MaxZoom)×") 'Lens zoom range label is stale'
+    Check ($capPreview.Text -ceq ('预览 ' + $Selected.Replace('x',' × ') + ' · 16:9')) 'Preview dimensions did not follow the lens'
 }
 
 $cameraClick = $ast.Find({ param($node)

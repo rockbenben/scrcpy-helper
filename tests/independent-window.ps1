@@ -227,9 +227,21 @@ foreach ($preset in @(
                 if ($fixture.Case -eq 'cancel') { $Control.Cancelled=$true }
                 if ($fixture.Case -eq 'closed') { $fixture.Proc.HasExited=$true }
             }
+        } elseif ($Arguments -contains 'resolve-activity') {
+            Check ($Arguments -join ' ' -ceq '-s test-device shell cmd package resolve-activity --brief --components --user current -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.example.app') 'Wrong launcher lookup'
+            $reply.Stdout = switch ($fixture.Case) {
+                'full' { 'com.example.app/org.example.Main' }
+                'missing' { 'No activity found' }
+                'foreign' { 'com.other.app/.Main' }
+                'invalid' { 'com.example.app/.Main;exit' }
+                'ambiguous' { "com.example.app/.One`ncom.example.app/.Two" }
+                'lateCancel' { $Control.Cancelled=$true; 'com.example.app/.Main' }
+                default { "com.example.app/.ui.Main`r`n" }
+            }
         } else {
             $fixture.Launches++
-            Check ($Arguments -join ' ' -ceq '-s test-device shell am start -W --display 8 --windowingMode 5 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.example.app') 'Wrong freeform launch command'
+            $expected = if ($fixture.Case -eq 'full') { 'com.example.app/org.example.Main' } else { 'com.example.app/.ui.Main' }
+            Check ($Arguments -join ' ' -ceq "-s test-device shell am start -W --user current --display 8 --windowingMode 5 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n $expected") 'Wrong freeform launch command'
             if ($fixture.Case -eq 'rejected') { $reply.Stdout='Error: Activity not started' }
         }
         return $reply
@@ -242,7 +254,7 @@ foreach ($preset in @(
     function Read-PhoneAppList {
         return @{ Apps=@{ 'com.example.app'='Test app'; 'com.example.other'='Test other' } }
     }
-    foreach ($case in 'ok','cancel','closed','duplicate','rejected') {
+    foreach ($case in 'ok','full','cancel','closed','duplicate','rejected','missing','foreign','invalid','ambiguous','lateCancel') {
         $settings = @{ ndMode='landscape'; ndFreeform=$true; ndFixed=$true; ndNoDecor=$false; vdName='Work Display'; ndAudio='off' }
         $fixture = @{ Case=$case; Proc=[pscustomobject]@{HasExited=$false}; Queries=0; Launches=0; Stopped=0; Starts=0 }
         $scrcpyProcs = @(@{Proc=$fixture.Proc},@{Proc=[pscustomobject]@{HasExited=$false}})
@@ -251,9 +263,9 @@ foreach ($preset in @(
             Check ($fixture.Starts -eq 1 -and $fixture.Queries -eq 2) 'Freeform display was not awaited'
             Check ($fixture.Options -clike '--vd-name=Work_Display-*' -and $settings.vdName -ceq 'Work Display') 'Session name was not isolated'
             Check ($fixture.Options -ccontains '--new-display=1920x1080/240' -and !($fixture.Options -cmatch '^--(start-app|vd-desktop-mode)')) 'Native launch flags leaked into compatibility mode'
-            Check ($fixture.Launches -eq [int]($case -in 'ok','rejected')) "Unexpected launch in $case"
-            Check ($fixture.Stopped -eq [int]($case -in 'cancel','duplicate','rejected')) "Unexpected cleanup in $case"
-            Check ([bool]$fixture.Heading -eq ($case -in 'duplicate','rejected')) "Wrong failure feedback in $case"
+            Check ($fixture.Launches -eq [int]($case -in 'ok','full','rejected')) "Unexpected launch in $case"
+            Check ($fixture.Stopped -eq [int]($case -notin 'ok','full','closed')) "Unexpected cleanup in $case"
+            Check ([bool]$fixture.Heading -eq ($case -notin 'ok','full','closed','cancel','lateCancel')) "Wrong failure feedback in $case"
         } finally {
             foreach ($control in $fixture.Picker.Controls) {
                 if ($control -is [Windows.Forms.Control]) { $control.Dispose() }

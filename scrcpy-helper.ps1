@@ -5974,9 +5974,22 @@ function Invoke-FreeformLaunch {
     } while ($clock.ElapsedMilliseconds -lt 6000)
     if (!$screens.Count) { return @{ Error='未找到本次创建的虚拟屏，请检查 scrcpy 版本和虚拟屏名称。' } }
     if ($Control.Cancelled -or $Session.Proc.HasExited) { return @{ Cancelled=$true } }
-    # 只传已经校验的包名和屏幕编号，避免把手动输入的应用名交给手机 shell。
-    $argv = $prefix + @('shell','am','start','-W','--display',$screens[0].Id,'--windowingMode','5',
-        '-a','android.intent.action.MAIN','-c','android.intent.category.LAUNCHER','-p',$Session.Package)
+    # 微信等应用的桌面入口没有 DEFAULT 类别。按当前用户查询 Launcher，再显式指定组件。
+    $launcher = @('-a','android.intent.action.MAIN','-c','android.intent.category.LAUNCHER')
+    $lookup = $prefix + @('shell','cmd','package','resolve-activity','--brief','--components','--user','current') +
+        $launcher + @('-p',$Session.Package)
+    $entry = Invoke-ShortCommand $Session.Adb $lookup 5000 $Control
+    if ($Control.Cancelled -or $entry.Cancelled -or $Session.Proc.HasExited) { return @{ Cancelled=$true } }
+    if (!(Test-CommandSuccess $entry)) { return @{ Error=(Get-CommandDetail $entry) } }
+    $component = $entry.Stdout.Trim()
+    # 只接受目标包的单个组件。类名可为相对名或完整名，内部类的 $ 不能让手机 shell 展开。
+    $pattern = '\A' + [regex]::Escape($Session.Package) + '/\.?[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*\z'
+    if ($component -cnotmatch $pattern) {
+        return @{ Error="未找到 $($Session.Package) 的启动入口，请确认当前用户已安装并启用该应用。"; NoLauncher=$true }
+    }
+    if ($component.Contains('$')) { $component = "'$component'" }
+    $argv = $prefix + @('shell','am','start','-W','--user','current','--display',$screens[0].Id,'--windowingMode','5') +
+        $launcher + @('-n',$component)
     $result = Invoke-ShortCommand $Session.Adb $argv 15000 $Control
     if (!(Test-CommandSuccess $result) -or $result.Stdout -notmatch '(?m)^Status:\s*ok\s*$') {
         return @{ Error=(Get-CommandDetail $result); Cancelled=$result.Cancelled }
@@ -6017,7 +6030,9 @@ function Start-FreeformWindow {
     $items = @($scrcpyProcs | Where-Object { [object]::ReferenceEquals($_.Proc,$proc) })
     if ($items.Count -and !$proc.HasExited) { [void](Stop-DevicesUi $Owner -Items $items) }
     if (!$result.Cancelled) {
-        [void](Show-ResultDialog $Owner '独立窗口' '兼容浮窗启动失败' '请确认应用已安装，或在「设置 > 独立窗口」取消勾选「兼容浮窗模式」后重试。' $result.Error @('ok'))
+        $reason = if ($result.NoLauncher) { $result.Error } else { '请确认应用已安装，或在「设置 > 独立窗口」取消勾选「兼容浮窗模式」后重试。' }
+        $detail = if (!$result.NoLauncher) { $result.Error }
+        [void](Show-ResultDialog $Owner '独立窗口' '兼容浮窗启动失败' $reason $detail @('ok'))
     }
 }
 
@@ -10733,13 +10748,31 @@ try {
         $cardOrient.Location = New-Object System.Drawing.Point(16, 94); $cardOrient.Size = New-Object System.Drawing.Size(284, 98)
         Set-CardStyle $cardOrient 10 $cWhite $cLine
         $lOrient = New-Lbl '画面方向' 12 10; $lOrient.ForeColor = $cText2; $lOrient.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
-        $segOrient = New-SegSwitch @('横屏', '竖屏') @('land', 'port') $camState.Orient 12 33 260 30 ({
+        $capPreview = New-Caption '' 94 10
+        # 分辨率按镜头的采集尺寸保存，方向只影响预览宽高，不能将交换后的值传给 --camera-size。
+        $syncPreview = {
+            if ($camState.Size -match '^(\d+)x(\d+)$') {
+                $w = $Matches[1]; $h = $Matches[2]
+                if ($camState.Orient -eq 'port') { $w, $h = $h, $w }
+                $ratio = if ($w -eq $h) { '1:1' }
+                    elseif ([int]$w * 3 -eq [int]$h * 4) { '4:3' }
+                    elseif ([int]$w * 4 -eq [int]$h * 3) { '3:4' }
+                    elseif ([int]$w * 9 -eq [int]$h * 16) { '16:9' }
+                    elseif ([int]$w * 16 -eq [int]$h * 9) { '9:16' }
+                $capPreview.Text = "预览 $w × $h"
+                if ($ratio) { $capPreview.Text += " · $ratio" }
+            } else {
+                $capPreview.Text = if ($camState.Orient -eq 'port') { '预览比例 9:16' } else { '预览比例 16:9' }
+            }
+        }.GetNewClosure()
+        $segOrient = New-SegSwitch @('横屏（宽画面）', '竖屏（高画面）') @('land', 'port') $camState.Orient 12 33 260 30 ({
             param($val)
             $camState.Orient = [string]$val
+            & $syncPreview
         }.GetNewClosure())
         $chkRotate180 = New-Chk '旋转 180°（手机倒置时修正）' $settings.camRotate180 12 69
         $dlgTip.SetToolTip($chkRotate180, '手机倒置时勾选，在横屏或竖屏基础上再旋转 180°，不是左右镜像。点「开始预览」后记住。')
-        $cardOrient.Controls.AddRange(@($lOrient, $segOrient, $chkRotate180))
+        $cardOrient.Controls.AddRange(@($lOrient, $capPreview, $segOrient, $chkRotate180))
 
         $cardParam = New-Object System.Windows.Forms.Panel
         $cardParam.Location = New-Object System.Drawing.Point(16, 202); $cardParam.Size = New-Object System.Drawing.Size(284, 120)
@@ -10752,22 +10785,40 @@ try {
         $nudZoom.DecimalPlaces = 1; $nudZoom.Increment = [decimal]0.1
         $nudZoom.Location = New-Object System.Drawing.Point(82, 45); $nudZoom.Size = New-Object System.Drawing.Size(96, 26)
         $nudZoom.BorderStyle = 'FixedSingle'; $nudZoom.BackColor = $cWhite
+        $capZoom = New-Caption '' 184 49
+        $capZoom.AutoSize = $false
+        $capZoom.Size = New-Object System.Drawing.Size(94, 22)
+        $capZoom.AutoEllipsis = $true
+        $dlgTip.SetToolTip($nudZoom, '1.0× 为默认视角。数值越大，画面放得越大。')
+        $cbRes.Add_SelectedIndexChanged({
+            if ($cbRes.SelectedIndex -lt 0) { return }
+            $camState.Size = $cbRes.Vals[$cbRes.SelectedIndex]
+            & $syncPreview
+        }.GetNewClosure())
         $capRes = New-Caption '' 12 77
         $capRes.MaximumSize = New-Object System.Drawing.Size(260, 0)
-        $cardParam.Controls.AddRange(@($lblRes, $cbRes, $lblZoom, $nudZoom, $capRes))
+        $cardParam.Controls.AddRange(@($lblRes, $cbRes, $lblZoom, $nudZoom, $capZoom, $capRes))
 
         $fillRes = {
             param($facing)
             $list = @($camSizes[$facing])
             $cbRes.Items.Clear()
             if ($list.Count -gt 0) {
-                $capRes.Text = '打不开可降一档分辨率；投屏中按 Alt + ↑ / ↓ 实时变焦'
-                foreach ($size in $list) { [void]$cbRes.Items.Add($size) }
+                $capRes.Text = "预览时按左 Alt + ↑ / ↓ 调整倍率。`n画面卡顿或打不开时，可降低分辨率。"
+                foreach ($size in $list) {
+                    $label = $size.Replace('x', ' × ')
+                    $label += switch ($size) {
+                        '3840x2160' { '（4K）' }
+                        '1920x1080' { '（1080p）' }
+                        '1280x720'  { '（720p）' }
+                    }
+                    [void]$cbRes.Items.Add($label)
+                }
                 $cbRes.Vals = [array]$list
             } else {
-                $capRes.Text = '暂读不到镜头分辨率，先试「中」档；Alt + ↑ / ↓ 可变焦'
+                $capRes.Text = '未读到镜头分辨率，建议先选「中」。'
                 [void]$cbRes.Items.Add('高（约 1080p，推荐）')
-                [void]$cbRes.Items.Add('中（更流畅）')
+                [void]$cbRes.Items.Add('中（约 720p，更流畅）')
                 [void]$cbRes.Items.Add('原始最高')
                 $cbRes.Vals = @('1920', '1280', '0')
             }
@@ -10788,6 +10839,8 @@ try {
             $rg = $camSizes.zoom[$facing]
             $lo = if ($rg) { [decimal]$rg[0] } else { [decimal]0.1 }
             $hi = if ($rg) { [decimal]$rg[1] } else { [decimal]100 }
+            $capZoom.Text = if ($rg) { "$(Format-Zoom $lo)–$(Format-Zoom $hi)×" } else { '范围未知' }
+            $dlgTip.SetToolTip($capZoom, "当前镜头的变焦范围为 $($capZoom.Text)")
             $nudZoom.Minimum = $lo; $nudZoom.Maximum = $hi
             $v = [decimal](Get-CamZoom $serial $facing)
             if ($v -lt $lo) { $v = $lo }; if ($v -gt $hi) { $v = $hi }
@@ -10798,7 +10851,7 @@ try {
         $cardCam.Location = New-Object System.Drawing.Point(16, 12); $cardCam.Size = New-Object System.Drawing.Size(284, 72)
         Set-CardStyle $cardCam 10 $cWhite $cLine
         $lCam = New-Lbl '摄像头' 12 10; $lCam.ForeColor = $cText2; $lCam.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
-        $lVer = New-Caption 'Android 12+' 206 11
+        $lVer = New-Caption 'Android 12+' 200 11
         # GetNewClosure 会捕获当时的变量值，先定义刷新函数才能让切换镜头时调用它们。
         $facingLabels = @(foreach ($f in $facings) { if ($f -eq 'back') { '后置镜头' } else { '前置镜头' } })
         $segFacing = New-SegSwitch $facingLabels $facings $camState.Facing 12 33 260 30 ({
@@ -10815,7 +10868,9 @@ try {
         $cardOpt.Location = New-Object System.Drawing.Point(16, 332); $cardOpt.Size = New-Object System.Drawing.Size(284, 62)
         Set-CardStyle $cardOpt 10 $cWhite $cLine
         $chkTorch = New-Chk '打开补光灯' $settings.camTorch 12 9
-        $chkMic = New-Chk '同时采集麦克风声音' $settings.camMic 12 34
+        $chkMic = New-Chk '同时采集手机麦克风声音' $settings.camMic 12 34
+        $dlgTip.SetToolTip($chkMic, '未勾选时只传画面。开启后请注意避免扬声器回声。')
+        $dlgTip.SetToolTip($chkTorch, '需要镜头支持补光灯。预览时按左 Alt + T 开灯，左 Alt + Shift + T 关灯。')
         $cardOpt.Controls.AddRange(@($chkTorch, $chkMic))
 
         $btnGo = New-PrimaryBtn '开始预览' 16 404 284 38 11
