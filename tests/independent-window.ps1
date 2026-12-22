@@ -60,7 +60,7 @@ function New-Dialog {
             $fixed.Checked = -not $fixed.Checked
         }
         if ($fixture.ToggleBorderless) {
-            $borderless = $this.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -ceq '无边框窗口' }
+            $borderless = $this.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -and $_.Text -ceq '隐藏电脑窗口标题栏' }
             Check ($borderless.Checked -eq $settings.ndBorderless) 'Independent borderless checkbox did not restore its setting'
             $borderless.Checked = -not $borderless.Checked
         }

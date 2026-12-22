@@ -3007,7 +3007,8 @@ function Get-BorderlessWindowHelp {
     param([switch]$Independent)
     if (-not (Test-ResizableBorderlessSupported)) {
         $caption = '当前环境仅隐藏标题栏'
-        return @{ Caption = $caption; Tip = "${caption}。关闭「无边框窗口」后重新打开，即可移动和缩放。" }
+        $option = if ($Independent) { '隐藏电脑窗口标题栏' } else { '无边框窗口' }
+        return @{ Caption = $caption; Tip = "${caption}。关闭「$option」后重新打开，即可移动和缩放。" }
     }
     $resize = if ($Independent) {
         '拖动窗口边缘或角落时，勾选「固定分辨率」会等比例缩放，取消勾选后安卓虚拟屏随窗口改变大小。'
@@ -4943,10 +4944,10 @@ function Show-Settings {
     $tabNd = New-Object System.Windows.Forms.Panel
     $cbNdSize = New-Object System.Windows.Forms.ComboBox
     $cbNdSize.DropDownStyle = 'DropDown'
-    $cbNdSize.Location = New-Object System.Drawing.Point(110, 15); $cbNdSize.Size = New-Object System.Drawing.Size(200, 26)
+    $cbNdSize.Location = New-Object System.Drawing.Point(144, 57); $cbNdSize.Size = New-Object System.Drawing.Size(146, 26)
     @('自动', '1280x720', '1600x900', '1920x1080') | ForEach-Object { [void]$cbNdSize.Items.Add($_) }
     $cbNdSize.Text = if ($settings.ndSize) { $settings.ndSize } else { '自动' }
-    $ndDpiLabels = @('自动', '小', '中', '大')
+    $ndDpiLabels = @('自动', '小（160 DPI）', '中（240 DPI）', '大（320 DPI）')
     $ndDpiValues = @('', '160', '240', '320')
     $ndDpiCurrent = [string]$settings.ndDpi
     # 自定义尺寸面板允许任意数字 DPI，保存其它设置时不能把它静默重置为预设的「自动」。
@@ -4954,27 +4955,35 @@ function Show-Settings {
         $ndDpiLabels += "自定义 $ndDpiCurrent"
         $ndDpiValues += $ndDpiCurrent
     }
-    $cbNdDpi = New-Combo $ndDpiLabels $ndDpiValues $ndDpiCurrent 110 73 110
-    $chkNoDecor = New-Chk '隐藏独立窗口的系统栏' $settings.ndNoDecor 14 110
-    $chkNdBorderlessSet = New-Chk '无边框窗口' $settings.ndBorderless 14 140
+    $cbNdDpi = New-Combo $ndDpiLabels $ndDpiValues $ndDpiCurrent 144 90 146
+    $chkNoDecor = New-Chk '隐藏手机状态栏和导航栏' $settings.ndNoDecor 14 154
+    $chkNdBorderlessSet = New-Chk '隐藏电脑窗口标题栏' $settings.ndBorderless 14 203
     $ndBorderlessHelp = Get-BorderlessWindowHelp -Independent
-    $capNdBorderlessSet = New-Caption $ndBorderlessHelp.Caption 32 165
-    $txtVdName = New-Txt 110 218 230
+    $txtVdName = New-Txt 158 283 232
     $txtVdName.Text = [string]$settings.vdName
-    $capVdName = New-Caption '不填=默认（scrcpy）；同时用于普通投屏与独立窗口' 110 249
-    $capVdName.MaximumSize = New-Object System.Drawing.Size(294, 0)
-    $tt.SetToolTip($cbNdSize, '一般选「自动」即可。需要指定尺寸时，可输入宽和高，例如 2560x1440。')
-    $tt.SetToolTip($cbNdDpi, '调节独立窗口里的字和按钮大小。显示太大时选「小」。')
-    $tt.SetToolTip($chkNoDecor, '普通窗口和兼容浮窗可隐藏时间、电量和导航栏。原生桌面由系统管理这些栏。')
+    $tt.SetToolTip($cbNdSize, '可输入宽和高，例如 2560x1440。不填=自动。取消「固定分辨率」后，尺寸会随电脑窗口改变。')
+    $tt.SetToolTip($cbNdDpi, '相同屏幕尺寸下，DPI 越大，独立窗口里的字和按钮越大。')
+    $tt.SetToolTip($chkNoDecor, '只隐藏独立窗口里的时间、电量和导航栏，手机主屏不变。')
     $tt.SetToolTip($chkNdBorderlessSet, $ndBorderlessHelp.Tip)
-    $tt.SetToolTip($txtVdName, '自定义 scrcpy 创建的虚拟屏名称（--vd-name），不填时默认叫 scrcpy。普通投屏、录屏和独立窗口均生效（需 scrcpy 5.1+）。')
+    $tt.SetToolTip($txtVdName, '供 Android 识别虚拟屏，电脑窗口标题不变。建议用字母、数字或下划线。兼容浮窗会自动追加临时编号。')
+    $pictureTitle = New-Lbl '画面设置' 14 7
+    $windowTitle = New-Lbl '窗口外观' 14 130
+    $advancedTitle = New-Lbl '高级设置' 14 258
+    foreach ($titleLabel in @($pictureTitle, $windowTitle, $advancedTitle)) {
+        $titleLabel.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
+    }
     $tabNd.Controls.AddRange(@(
-        (New-Lbl '分辨率：' 14 18), $cbNdSize,
-        (New-Caption '可直接输入，如 2560x1440。不填=自动。' 110 46),
-        (New-Lbl '界面缩放：' 14 76), $cbNdDpi,
-        $chkNoDecor, $chkNdBorderlessSet, $capNdBorderlessSet,
-        (New-Lbl '虚拟屏名称：' 14 221), $txtVdName, $capVdName,
-        (New-Caption '应用显示方式请在打开「独立窗口」时选择。' 14 296)))
+        $pictureTitle, (New-Caption '选“跟随「设置」里的尺寸”时使用，横竖屏预设不受影响。' 86 8),
+        (New-Caption '选「自定义」会带入以下两项，确认后同步更新这里的值。' 14 31),
+        (New-Lbl '自定义屏幕尺寸：' 14 60), $cbNdSize, (New-Caption '宽 x 高（像素）' 297 61),
+        (New-Lbl '手机界面大小：' 14 93), $cbNdDpi, (New-Caption '调整字和按钮' 297 94),
+        $windowTitle, (New-Caption '保存后，下次打开独立窗口时生效。' 86 131),
+        $chkNoDecor, (New-Caption '仅普通窗口和兼容浮窗可隐藏，原生桌面由系统管理。' 32 178),
+        $chkNdBorderlessSet, (New-Caption '三种显示方式通用' 218 206),
+        (New-Caption $ndBorderlessHelp.Caption 32 227),
+        $advancedTitle, (New-Caption '用于新开的普通投屏、录屏和独立窗口。' 86 259),
+        (New-Lbl '虚拟屏名称（高级）：' 14 286), $txtVdName,
+        (New-Caption '不填=默认（scrcpy）。此名称不会改变电脑窗口标题。' 14 316)))
 
     # ===== 录制 =====
     $tabRec = New-Object System.Windows.Forms.Panel
@@ -5249,7 +5258,7 @@ function Show-Settings {
         if ($ndText -eq '自动') { $ndText = '' }
         $ndSize = Convert-SettingsValue 'ndSize' $ndText $null
         if ($null -eq $ndSize -or ($ndText -and $ndText -notmatch '^[0-9]{3,4}x[0-9]{3,4}$')) {
-            [System.Windows.Forms.MessageBox]::Show('宽和高都应为 3 至 4 位正整数，例如 1920x1080。', '设置') | Out-Null
+            [System.Windows.Forms.MessageBox]::Show('「独立窗口」的自定义屏幕尺寸中，宽和高都应为 3 至 4 位正整数，例如 1920x1080。', '设置') | Out-Null
             return
         }
         $cropText = $txtCrop.Text.Trim()
@@ -5759,7 +5768,7 @@ function Show-CustomDisplaySize {
     $t2.Text = $dpi
     $c2 = New-Caption '不填=默认。常见 160~640' 150 122
     $e2 = New-ErrCaption 16 140
-    $c3 = New-Caption '相同分辨率下，DPI 越大字越大。' 150 158
+    $c3 = New-Caption 'DPI 越大字越大。确定后，尺寸和 DPI 会保存到设置。' 16 161
     $ok = New-PrimaryBtn '确定' 150 194 96 34 10
     $cancel = New-SecondaryBtn '取消' 254 194 86 34
     # 校验写进字段下方红字，不再弹 MessageBox 打断（设计稿问题编号 G8）：填错时窗不跳、已填内容不清空，光标送回出错那一格
@@ -6135,7 +6144,7 @@ function Show-NewDisplay {
     $dlgTip.SetToolTip($displayChoices[1], '需要 Android 17 和 scrcpy 5.2 及以上版本，较早版本将使用普通窗口。')
     $displayChoices[$displayIndex].Checked = $true
 
-    $chkNdBorderless = New-Chk '无边框窗口' $settings.ndBorderless 12 94
+    $chkNdBorderless = New-Chk '隐藏电脑窗口标题栏' $settings.ndBorderless 12 94
     $ndBorderlessHelp = Get-BorderlessWindowHelp -Independent
     $capNdMove = New-Caption $ndBorderlessHelp.Caption 30 119
     $dlgTip.SetToolTip($chkNdBorderless, $ndBorderlessHelp.Tip)

@@ -464,6 +464,8 @@ try {
     }
     $fixture.SettingsSaved = 0
     $settings.ndDesktopMode = $true
+    $settings.ndSize = '1440x900'
+    $settings.ndDpi = '280'
     $fixture.OnShowDialog = {
         param($dlg)
         $nav = $dlg.Controls | Where-Object { $_ -is [Windows.Forms.ListBox] } | Select-Object -First 1
@@ -498,7 +500,12 @@ try {
         $nav.SelectedItem = '独立窗口'
         $nd = $panels[$nav.SelectedIndex]
         Check (!($nd.Controls.Text -match '^(桌面模式|兼容浮窗模式)')) 'Duplicate mode choices in settings'
-        $hideBars = $nd.Controls | Where-Object { $_.Text -ceq '隐藏独立窗口的系统栏' }
+        foreach ($hint in @('*跟随「设置」里的尺寸*横竖屏预设*', '*自定义*同步更新*', '*原生桌面由系统管理*', '*三种显示方式通用*', '*普通投屏、录屏和独立窗口*')) {
+            Check ([bool]($nd.Controls.Text -like $hint)) "Missing independent window scope hint: $hint"
+        }
+        $picture = @($nd.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] } | Sort-Object Top)
+        Check ($picture[0].Text -ceq '1440x900' -and $picture[1].Text -ceq '自定义 280') 'Custom screen settings were not restored'
+        $hideBars = $nd.Controls | Where-Object { $_.Text -ceq '隐藏手机状态栏和导航栏' }
         $hideBars.Checked = $true
         $txtVd.Text = '  WorkDisplay  '
         $btnSave.PerformClick()
@@ -511,6 +518,9 @@ try {
     }
     Check ($fixture.SettingsSaved -eq 1 -and $settings.displayId -ceq '2' -and $settings.vdName -ceq 'WorkDisplay') '5.1 settings did not save displayId or vdName'
     Check ($settings.ndDesktopMode -and !$settings.ndFreeform -and $settings.ndNoDecor) 'Global settings changed independent display mode'
+    Check ($settings.ndSize -ceq '1440x900' -and $settings.ndDpi -ceq '280') 'Saving changed custom size or DPI'
+    $settings.ndSize = $defaults.ndSize
+    $settings.ndDpi = $defaults.ndDpi
     $settings.ndNoDecor = $defaults.ndNoDecor
     $settings.ndDesktopMode = $defaults.ndDesktopMode
     $settings.displayId = $defaults.displayId
@@ -673,7 +683,7 @@ try {
         if ($supported) {
             Check ($help.Tip -like '*拖动窗口边缘*' -and $help.Tip -like '*拖动画面移动*') 'Supported tooltip did not explain both gestures'
         } else {
-            Check ($help.Tip -ceq '当前环境仅隐藏标题栏。关闭「无边框窗口」后重新打开，即可移动和缩放。') 'Fallback tooltip did not explain how to recover move and resize'
+            Check ($help.Tip -ceq '当前环境仅隐藏标题栏。关闭「隐藏电脑窗口标题栏」后重新打开，即可移动和缩放。') 'Fallback tooltip did not explain how to recover move and resize'
         }
         try {
             [void](Show-NewDisplay $owner 'test-device')
