@@ -64,7 +64,7 @@ try {
     Reset-SettingsState
     Complete-SettingsLoad (Start-SettingsLoad)
     Check ($settings.ndMode -ceq 'portrait' -and $settings.ndFixed -eq $true) 'First launch did not default to a fixed portrait display'
-    Check ($settings.ndDesktopMode -eq $false) 'Desktop mode enabled on first launch'
+    Check ($settings.ndDesktopMode -eq $false -and $settings.ndFreeform -eq $false) 'Window modes enabled on first launch'
     Check ($settings.maxFps -eq 60) 'Fresh settings should cap at 60 fps'
     [IO.File]::WriteAllText($cfgPath, '{"maxFps":0}')
     Load-Settings
@@ -73,12 +73,22 @@ try {
     Load-Settings
     Check ($settings.ndSize -ceq '720x1280' -and $settings.ndDpi -ceq '240') 'Legacy display settings did not load as valid scrcpy arguments'
     Check ($settings.ndDesktopMode -eq $false) 'Desktop mode enabled after upgrade'
+    Check (!$settings.videoBuffer -and !$settings.customAudioBuffer -and !$settings.renderDriver) 'Legacy playback defaults changed'
     $settings.ndDesktopMode = $true
     Save-Settings
     Reset-SettingsState
     Load-Settings
-    Check ($settings.ndDesktopMode -eq $true) 'Desktop mode did not survive restart'
-    Check (!$settings.videoBuffer -and !$settings.customAudioBuffer -and !$settings.renderDriver) 'Legacy playback defaults changed'
+    Check ($settings.ndDesktopMode -eq $true -and !$settings.ndFreeform) 'Desktop mode did not survive restart'
+    [IO.File]::WriteAllText($cfgPath, '{"ndDesktopMode":true,"vdName":"Work Display"}')
+    Reset-SettingsState
+    Load-Settings
+    Check ($settings.ndDesktopMode -and $settings.ndFreeform -eq $false) 'Old desktop preference changed on upgrade'
+    $settings.ndDesktopMode = $false
+    $settings.ndFreeform = $true
+    Save-Settings
+    Reset-SettingsState
+    Load-Settings
+    Check ($settings.ndFreeform -and !$settings.ndDesktopMode -and $settings.vdName -ceq 'Work Display') 'Compatibility preference did not survive restart'
     [IO.File]::WriteAllText($cfgPath, '{"videoBuffer":-1,"audioBuffer":2001,"renderDriver":"invalid"}')
     Load-Settings
     Check ($settings.videoBuffer -eq 0 -and $settings.audioBuffer -eq 50 -and !$settings.renderDriver) 'Invalid playback settings accepted'

@@ -5,6 +5,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path $PSScriptRoot) 'scrcpy-helper.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors.Message -join "`n") }
 foreach ($name in @(
+    'Start-FreeformWindow','Invoke-FreeformLaunch','Test-CommandSuccess','Get-CommandDetail','Parse-DisplayList',
     'Test-LaunchTarget','Show-NewDisplay','Show-AppPicker','Read-PhoneAppList','Get-AppFavorites','Move-AppFavorite','Add-AppFavorite','Remove-AppFavorite',
     'Get-AppPickerEntries','Get-AppPickerEntryAtIndex','Get-AppPickerSelectionIndex','Get-NewDisplayArgs','Get-DisplayCompatibilityArgs','Get-HwDecArgs',
     'Get-VideoArgs','Get-ControlArgs','New-Lbl','New-Combo','New-Chk','New-Caption','New-Txt',
@@ -94,10 +95,11 @@ function Show-ResultDialog {
     return 'ok'
 }
 function Start-Scrcpy {
-    param([string[]]$Options, [string]$AudioMode)
+    param([string[]]$Options, [string]$AudioMode, [switch]$PassThru)
     $fixture.Starts++
     $fixture.Options = $Options
     $fixture.AudioMode = $AudioMode
+    if ($PassThru) { return $fixture.Proc }
 }
 
 foreach ($ignoreLimits in @($false,$true)) {
@@ -198,6 +200,73 @@ foreach ($preset in @(
             }
         }
     }
+}
+& {
+    # Simulate concurrent displays and run the real background launch logic with stub commands.
+    function Wait-UiTask {
+        param($Owner,$StatusText,$Inputs,$Functions,$Work)
+        $Control = @{ Cancelled=$false }
+        & $Work
+    }
+    function Invoke-ShortCommand {
+        param($Path,$Arguments,$TimeoutMs,$Control)
+        $reply = @{ Started=$true; ExitCode=0; Stdout='Status: ok' }
+        if ($Arguments -contains '--list-displays') {
+            $fixture.Queries++
+            $name = ($fixture.Options -clike '--vd-name=*') -replace '^--vd-name=', ''
+            $reply.Stdout = @"
+    [server] List of displays:
+        --display-id=0 (1080x1920, virtual, "$name")
+        --display-id=6 (1080x1920, external, "$name")
+        --display-id=77 (1080x1920, virtual, "Work_Display")
+"@
+            if ($fixture.Queries -gt 1) {
+                $line = "`n    --display-id=8 (1920x1080 240dpi, virtual, `"$name`")"
+                $reply.Stdout += $line
+                if ($fixture.Case -eq 'duplicate') { $reply.Stdout += $line.Replace('id=8','id=9') }
+                if ($fixture.Case -eq 'cancel') { $Control.Cancelled=$true }
+                if ($fixture.Case -eq 'closed') { $fixture.Proc.HasExited=$true }
+            }
+        } else {
+            $fixture.Launches++
+            Check ($Arguments -join ' ' -ceq '-s test-device shell am start -W --display 8 --windowingMode 5 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.example.app') 'Wrong freeform launch command'
+            if ($fixture.Case -eq 'rejected') { $reply.Stdout='Error: Activity not started' }
+        }
+        return $reply
+    }
+    function Stop-DevicesUi {
+        param($Owner,$Items)
+        Check ($Items.Count -eq 1 -and [object]::ReferenceEquals($Items[0].Proc,$fixture.Proc)) 'Wrong session stopped'
+        $fixture.Stopped++
+    }
+    function Read-PhoneAppList {
+        return @{ Apps=@{ 'com.example.app'='Test app'; 'com.example.other'='Test other' } }
+    }
+    foreach ($case in 'ok','cancel','closed','duplicate','rejected') {
+        $settings = @{ ndMode='landscape'; ndFreeform=$true; ndFixed=$true; ndNoDecor=$false; vdName='Work Display'; ndAudio='off' }
+        $fixture = @{ Case=$case; Proc=[pscustomobject]@{HasExited=$false}; Queries=0; Launches=0; Stopped=0; Starts=0 }
+        $scrcpyProcs = @(@{Proc=$fixture.Proc},@{Proc=[pscustomobject]@{HasExited=$false}})
+        try {
+            & $click
+            Check ($fixture.Starts -eq 1 -and $fixture.Queries -eq 2) 'Freeform display was not awaited'
+            Check ($fixture.Options -clike '--vd-name=Work_Display-*' -and $settings.vdName -ceq 'Work Display') 'Session name was not isolated'
+            Check ($fixture.Options -ccontains '--new-display=1920x1080/240' -and !($fixture.Options -cmatch '^--(start-app|vd-desktop-mode)')) 'Native launch flags leaked into compatibility mode'
+            Check ($fixture.Launches -eq [int]($case -in 'ok','rejected')) "Unexpected launch in $case"
+            Check ($fixture.Stopped -eq [int]($case -in 'cancel','duplicate','rejected')) "Unexpected cleanup in $case"
+            Check ([bool]$fixture.Heading -eq ($case -in 'duplicate','rejected')) "Wrong failure feedback in $case"
+        } finally {
+            foreach ($control in $fixture.Picker.Controls) {
+                if ($control -is [Windows.Forms.Control]) { $control.Dispose() }
+            }
+        }
+    }
+    $fixture = @{ Case='manual'; Proc=[pscustomobject]@{HasExited=$false}; Queries=0; Launches=0; Starts=0 }
+    foreach ($invalid in '+?Test','+com.example.app;exit') {
+        Start-FreeformWindow $form 'test-device' $invalid @() 'off' $null
+        Check ($fixture.Starts -eq 0 -and $fixture.Heading -eq '无法确定要打开的应用') 'Ambiguous or invalid target opened a window'
+    }
+    Start-FreeformWindow $form 'test-device' '+?test a' @() 'off' $null
+    Check ($fixture.Launches -eq 1) 'Unique manual app name did not resolve'
 }
 function Wait-UiTask {
     param($Owner, $StatusText, $Inputs, $Work)

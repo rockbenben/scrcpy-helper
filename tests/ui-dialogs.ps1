@@ -504,10 +504,18 @@ try {
         Check (!$desktop.Checked) 'Hiding system bars did not disable desktop mode'
         $desktop.Checked = $true
         Check (!$hideBars.Checked) 'Desktop mode did not restore system bars'
-        $hint = $nd.Controls | Where-Object { $_.Text -like '应用可能以浮窗打开*' }
+        $freeform = $nd.Controls | Where-Object { $_.Text -ceq '兼容浮窗模式' }
+        Check ($freeform -and !$freeform.Checked) 'Compatibility mode must be opt-in'
+        $freeform.Checked = $true
+        Check (!$desktop.Checked) 'Compatibility mode did not clear desktop mode'
+        $hideBars.Checked = $true
+        Check $freeform.Checked 'Compatibility mode should allow hidden system bars'
+        $desktop.Checked = $true
+        Check (!$freeform.Checked -and !$hideBars.Checked) 'Desktop mode retained incompatible options'
+        $hint = $nd.Controls | Where-Object { $_.Text -like '二选一*' }
         foreach ($scale in @(1, 1.5)) {
             $nd.Scale([Drawing.SizeF]::new($scale, $scale))
-            foreach ($item in @($desktop, $hint)) {
+            foreach ($item in @($desktop, $freeform, $hint)) {
                 Check ($item -and $nd.ClientRectangle.Contains($item.Bounds)) 'Desktop option outside settings panel'
                 foreach ($other in $nd.Controls) {
                     Check ($item -eq $other -or !$item.Bounds.IntersectsWith($other.Bounds)) "Desktop option overlaps '$($other.Text)'"
@@ -524,7 +532,7 @@ try {
         $fixture.OnShowDialog = $null
     }
     Check ($fixture.SettingsSaved -eq 1 -and $settings.displayId -ceq '2' -and $settings.vdName -ceq 'WorkDisplay') '5.1 settings did not save displayId or vdName'
-    Check ($settings.ndDesktopMode -and !$settings.ndNoDecor) 'Desktop mode selection was not saved'
+    Check ($settings.ndDesktopMode -and !$settings.ndFreeform -and !$settings.ndNoDecor) 'Desktop mode selection was not saved'
     $settings.ndDesktopMode = $defaults.ndDesktopMode
     $settings.displayId = $defaults.displayId
     $settings.vdName = $defaults.vdName

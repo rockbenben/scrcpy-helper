@@ -2289,7 +2289,7 @@ $defaults = [ordered]@{
     # 窗口
     fullscreen = $false; onTop = $false; borderless = $false; minToTray = $false
     # 独立窗口
-    ndSize = ''; ndDpi = ''; ndNoDecor = $false; ndDesktopMode = $false; ndMode = 'portrait'; ndFixed = $true; ndBorderless = $false; ndAudio = 'auto'; vdName = ''
+    ndSize = ''; ndDpi = ''; ndNoDecor = $false; ndDesktopMode = $false; ndFreeform = $false; ndMode = 'portrait'; ndFixed = $true; ndBorderless = $false; ndAudio = 'auto'; vdName = ''
     # 录制
     recFormat = 'mp4'; recTimeLimit = 0; recBackground = $false; recDir = ''; lastRecDir = ''
     # 通用
@@ -2604,11 +2604,12 @@ function Get-HwDecArgs {
     return @()
 }
 function Get-DisplayCompatibilityArgs {
+    param([string]$VdName = $settings.vdName)
     $a = @(Get-HwDecArgs)
     # 普通投屏与独立窗口都可能遇到机型上报的编码器分辨率限制不准。
     if ($settings.ignoreEncoderConstraints) { $a += '--ignore-video-encoder-constraints' }
     # scrcpy 5.1 起支持自定义虚拟屏名称；普通投屏、录屏和独立窗口均走显示采集，摄像头不经此函数。
-    if ($settings.vdName) { $a += "--vd-name=$($settings.vdName)" }
+    if ($VdName) { $a += "--vd-name=$VdName" }
     return @($a)
 }
 function Get-VideoEncoders {
@@ -4963,9 +4964,14 @@ function Show-Settings {
     $capVdName = New-Caption '不填=默认（scrcpy）；同时用于普通投屏与独立窗口' 110 249
     $capVdName.MaximumSize = New-Object System.Drawing.Size(294, 0)
     $chkDesktopMode = New-Chk '桌面模式（Android 17+）' ($settings.ndDesktopMode -and !$settings.ndNoDecor) 14 289
-    $chkDesktopMode.Add_CheckedChanged({ if ($chkDesktopMode.Checked) { $chkNoDecor.Checked = $false } })
+    $chkFreeform = New-Chk '兼容浮窗模式' ($settings.ndFreeform -and !$chkDesktopMode.Checked) 235 289
+    $chkDesktopMode.Add_CheckedChanged({
+        if ($chkDesktopMode.Checked) { $chkNoDecor.Checked = $false; $chkFreeform.Checked = $false }
+    })
+    $chkFreeform.Add_CheckedChanged({ if ($chkFreeform.Checked) { $chkDesktopMode.Checked = $false } })
+    $tt.SetToolTip($chkFreeform, '在普通虚拟屏上请求安卓浮窗，适合桌面模式打不开应用的手机。建议选横屏，部分应用仍会全屏。虚拟屏名称会替换空格等特殊字符，并附加临时编号。')
     $chkNoDecor.Add_CheckedChanged({ if ($chkNoDecor.Checked) { $chkDesktopMode.Checked = $false } })
-    $tt.SetToolTip($chkDesktopMode, '需 scrcpy 5.2 及以上，不能同时隐藏系统栏。若应用无法打开，请取消勾选后重开独立窗口。')
+    $tt.SetToolTip($chkDesktopMode, '需 scrcpy 5.2 及以上，不能同时隐藏系统栏。若应用无法打开，可改用「兼容浮窗模式」。')
     $tt.SetToolTip($cbNdSize, '一般选「自动」即可。需要指定尺寸时，可输入宽和高，例如 2560x1440。')
     $tt.SetToolTip($cbNdDpi, '调节独立窗口里的字和按钮大小。显示太大时选「小」。')
     $tt.SetToolTip($chkNoDecor, '隐藏独立窗口里的时间、电量和底部导航栏。想恢复时，取消勾选并重开窗口。')
@@ -4977,7 +4983,7 @@ function Show-Settings {
         (New-Lbl '界面缩放：' 14 76), $cbNdDpi,
         $chkNoDecor, $chkNdBorderlessSet, $capNdBorderlessSet,
         (New-Lbl '虚拟屏名称：' 14 221), $txtVdName, $capVdName,
-        $chkDesktopMode, (New-Caption '应用可能以浮窗打开。开启后会取消隐藏系统栏。' 32 315)))
+        $chkDesktopMode, $chkFreeform, (New-Caption '二选一，均不选为普通窗口。部分应用仍会全屏。' 32 315)))
 
     # ===== 录制 =====
     $tabRec = New-Object System.Windows.Forms.Panel
@@ -5297,6 +5303,7 @@ function Show-Settings {
         $settings.ndSize     = $ndSize
         $settings.ndDpi      = $cbNdDpi.Vals[$cbNdDpi.SelectedIndex]
         $settings.ndDesktopMode = $chkDesktopMode.Checked
+        $settings.ndFreeform = $chkFreeform.Checked
         $settings.ndNoDecor  = $chkNoDecor.Checked
         $settings.ndBorderless = $chkNdBorderlessSet.Checked
         $settings.vdName     = Convert-SettingsValue 'vdName' $txtVdName.Text ''
@@ -5462,7 +5469,7 @@ function Read-PhoneAppList {
         elseif ($command.TimedOut) { '读取手机应用列表超时。' }
         else { '读取手机应用列表失败。' }
     $lastApps = if ($cached) { $cached.Apps } else { @{} }
-    return @{ Apps=$lastApps; Status=$status; Detail=(Get-CommandDetail $command) }
+    return @{ Apps=$lastApps; Status=$status; Detail=(Get-CommandDetail $command); Cancelled=$command.Cancelled }
 }
 
 # ---------------- 从手机已装 App 和常用应用里挑一个（可搜索） ----------------
@@ -5948,6 +5955,70 @@ function New-SegSwitch {
     return $wrap
 }
 
+# 兼容浮窗依赖普通虚拟屏。用本次随机命名的屏幕定位，不能按最大编号猜测或退回主屏。
+function Invoke-FreeformLaunch {
+    param($Session, $Control)
+    $prefix = @('-s', $Session.Serial)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($Control.Cancelled -or $Session.Proc.HasExited) { return @{ Cancelled=$true } }
+        $query = Invoke-ShortCommand $Session.Exe ($prefix + '--list-displays') 5000 $Control
+        if (!(Test-CommandSuccess $query)) { return @{ Error=(Get-CommandDetail $query); Cancelled=$query.Cancelled } }
+        $list = Parse-DisplayList ($query.Stdout + [Environment]::NewLine + $query.Stderr)
+        $screens = @($list.Displays | Where-Object { $_.Name -ceq $Session.Name -and $_.Type -eq 'virtual' -and $_.Id -match '^[1-9][0-9]*$' })
+        if ($screens.Count -gt 1) { return @{ Error='发现多个同名虚拟屏，已停止启动应用。' } }
+        if ($screens.Count -eq 1) { break }
+        Start-Sleep -Milliseconds 200
+    } while ($clock.ElapsedMilliseconds -lt 6000)
+    if (!$screens.Count) { return @{ Error='未找到本次创建的虚拟屏，请检查 scrcpy 版本和虚拟屏名称。' } }
+    if ($Control.Cancelled -or $Session.Proc.HasExited) { return @{ Cancelled=$true } }
+    # 只传已经校验的包名和屏幕编号，避免把手动输入的应用名交给手机 shell。
+    $argv = $prefix + @('shell','am','start','-W','--display',$screens[0].Id,'--windowingMode','5',
+        '-a','android.intent.action.MAIN','-c','android.intent.category.LAUNCHER','-p',$Session.Package)
+    $result = Invoke-ShortCommand $Session.Adb $argv 15000 $Control
+    if (!(Test-CommandSuccess $result) -or $result.Stdout -notmatch '(?m)^Status:\s*ok\s*$') {
+        return @{ Error=(Get-CommandDetail $result); Cancelled=$result.Cancelled }
+    }
+    return @{ Success=$true }
+}
+
+function Start-FreeformWindow {
+    param($Owner, $Serial, $Target, [string[]]$Options, $AudioMode, $Snapshot)
+    $package = $Target.TrimStart('+')
+    if ($package.StartsWith('?')) {
+        $name = $package.Substring(1)
+        $list = Read-PhoneAppList $Owner $Serial
+        if ($list.Status) {
+            if (!$list.Cancelled) { [void](Show-ResultDialog $Owner '独立窗口' $list.Status '请改用完整包名，或从「更多应用」选择应用。' $list.Detail @('ok')) }
+            return
+        }
+        $found = @($list.Apps.Keys | Where-Object { $list.Apps[$_].StartsWith($name, [StringComparison]::OrdinalIgnoreCase) })
+        $package = if ($found.Count -eq 1) { $found[0] } else { '' }
+    }
+    if ($package -cnotmatch '\A[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+\z') {
+        [void](Show-ResultDialog $Owner '独立窗口' '无法确定要打开的应用' '请从「更多应用」选择应用，或手动输入完整包名。' '' @('ok'))
+        return
+    }
+    if (!(Test-LaunchTarget $Snapshot $Serial)) { return }
+    $base = if ($settings.vdName) { $settings.vdName } else { 'scrcpy' }
+    # scrcpy 会拒绝包含空格或 shell 特殊字符的服务端参数，只处理本次临时名称。
+    $base = $base -replace '[^\p{L}\p{N}_.-]', '_'
+    $name = "$base-$([guid]::NewGuid().ToString('N').Substring(0,12))"
+    $proc = Start-Scrcpy ($Options + @(Get-DisplayCompatibilityArgs $name)) -AudioMode $AudioMode -PassThru
+    if (!$proc -or $proc.HasExited) { return }
+    $session = @{ Exe=$exe; Adb=$adb; Serial=$Serial; Proc=$proc; Name=$name; Package=$package }
+    $result = Wait-UiTask -Owner $Owner -StatusText '正在打开兼容浮窗…' -Inputs $session -Functions @(
+        'Invoke-FreeformLaunch','Parse-DisplayList','Test-CommandSuccess','Get-CommandDetail'
+    ) -Work { Invoke-FreeformLaunch $Inputs $Control }
+    if ($result.Success) { return }
+    # 取消或失败只收回本次新建的空窗口，保留同设备上的其他会话。
+    $items = @($scrcpyProcs | Where-Object { [object]::ReferenceEquals($_.Proc,$proc) })
+    if ($items.Count -and !$proc.HasExited) { [void](Stop-DevicesUi $Owner -Items $items) }
+    if (!$result.Cancelled) {
+        [void](Show-ResultDialog $Owner '独立窗口' '兼容浮窗启动失败' '请确认应用已安装，或在「设置 > 独立窗口」取消勾选「兼容浮窗模式」后重试。' $result.Error @('ok'))
+    }
+}
+
 # ---------------- 独立窗口：选 App ----------------
 function Show-NewDisplay {
     param($owner, $serial, $snapshot)
@@ -6162,6 +6233,10 @@ function Show-NewDisplay {
         }
         if (!(Test-LaunchTarget $snapshot $serial)) { return }
         $displayArgs = @(Get-NewDisplayArgs $ndSz $ndDpi $chkFixed.Checked $settings.ndNoDecor -borderless $chkNdBorderless.Checked -desktopMode $desktopMode)
+        if ($settings.ndFreeform -and (!$settings.ndDesktopMode -or $settings.ndNoDecor)) {
+            Start-FreeformWindow $owner $serial $target ($pre + $displayArgs + $inputArgs + $titleArg) $effAudio $snapshot
+            return
+        }
         Start-Scrcpy ($pre + @(Get-DisplayCompatibilityArgs) + $displayArgs + $inputArgs + $titleArg + "--start-app=$target") -AudioMode $effAudio
     }
 }
