@@ -607,6 +607,13 @@ try {
             $auto.Checked = $true
             $auto.Checked = $false
             Check ($buffers[1].Enabled -and $buffers[1].Value -eq 0) 'Manual zero was lost'
+            foreach ($choice in @(@('OpenGL ES 2','opengles2'), @('Vulkan','vulkan'), @('GPU','gpu'))) {
+                $renderer.SelectedItem = $choice[0]
+                Check ($renderer.Vals[$renderer.SelectedIndex] -ceq $choice[1]) "Wrong driver for $($choice[0])"
+                $nav.SelectedItem = '常用'
+                Check ($common.Controls.Text -contains "电脑播放 · $($choice[0])") 'Renderer summary stale'
+                $nav.SelectedItem = '播放'
+            }
             $renderer.SelectedItem = 'OpenGL'
             $nav.SelectedItem = '常用'
             Check ($common.Controls.Text -contains '电脑播放 · OpenGL' -and $common.Controls.Text -like '*80 毫秒*0 毫秒*') 'Playback summary stale'

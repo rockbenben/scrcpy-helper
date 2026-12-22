@@ -2380,7 +2380,7 @@ function Convert-SettingsValue {
         'quickStart' { if ($Value -cnotin @('off','cast','record')) { return $Default } }
         'videoEncoder' { if ($Value -notmatch '^[a-z0-9_.:+-]*\z') { return $Default } }
         'encoderCodec' { if ($Value -cnotin @('','h264','h265','av1','vp8','vp9')) { return $Default } }
-        'renderDriver' { if ($Value -cnotin @('','direct3d11','direct3d12','direct3d','opengl','software')) { return $Default } }
+        'renderDriver' { if ($Value -cnotin @('','direct3d11','direct3d12','direct3d','opengl','opengles2','vulkan','gpu','software')) { return $Default } }
         'recFormat' { if ($Value -cnotin @('mp4','mkv')) { return $Default } }
         'ndAudio' { if ($Value -cnotin @('auto','on','off')) { return $Default } }
     }
@@ -5179,7 +5179,9 @@ function Show-Settings {
     $tabPlayback = New-Object System.Windows.Forms.Panel
     $cbHwDec = New-Combo @('自动（推荐）', '软件解码') @('', 'disabled') $settings.hwDec 110 10 275
     $tt.SetToolTip($cbHwDec, '平时选「自动」即可。遇到花屏、偏色或黑屏时，可换「软件解码」再试。')
-    $cbRenderer = New-Combo @('自动（推荐）','Direct3D 11','Direct3D 12','Direct3D 9','OpenGL','软件渲染') @('','direct3d11','direct3d12','direct3d','opengl','software') $settings.renderDriver 110 46 275
+    $cbRenderer = New-Combo @('自动（推荐）','Direct3D 11','Direct3D 12','Direct3D 9','OpenGL','OpenGL ES 2','Vulkan','GPU','软件渲染') @(
+        '','direct3d11','direct3d12','direct3d','opengl','opengles2','vulkan','gpu','software'
+    ) $settings.renderDriver 110 46 275
     $cbASrc = New-Combo @('手机正在播放的声音', '手机麦克风') @('', 'mic') $settings.audioSource 110 210 275
     $cbACodec = New-Combo @('默认（Opus）', 'AAC（兼容）', 'FLAC（无损）', '原始 PCM') @('', 'aac', 'flac', 'raw') $settings.audioCodec 110 246 275
     $chkAudio = New-Chk '把手机声音也传到电脑' $settings.audioOn 14 155
@@ -5207,7 +5209,7 @@ function Show-Settings {
     $chkAutoBuffer.Add_CheckedChanged($syncBuffer)
     $cbACodec.Add_SelectedIndexChanged($syncBuffer)
     & $syncBuffer
-    $tt.SetToolTip($cbRenderer, '硬件解码建议选「自动」或 Direct3D 11。系统可能改用其他后端，开启性能监控后可悬停在会话栏查看。')
+    $tt.SetToolTip($cbRenderer, 'GPU 是渲染后端，硬件解码建议选「自动」或 Direct3D 11。开启性能监控后，悬停在会话栏可查看实际后端和解码方式。')
     $tt.SetToolTip($nudVideoBuffer, '无线画面抖动时可先试 50 毫秒。增大缓冲会增加播放延迟，不改变录制文件。')
     $tt.SetToolTip($chkAutoBuffer, '自动时一般为 50 毫秒，FLAC 为 120 毫秒。取消勾选可手动调节。')
     $playLine = New-Object System.Windows.Forms.Panel

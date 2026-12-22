@@ -374,6 +374,11 @@ $json = ConvertTo-Json -InputObject @{ Arguments=$argv } -Compress
     }
     $settings.videoBuffer = 0
     $settings.customAudioBuffer = $false
+    foreach ($driver in 'opengles2','vulkan','gpu') {
+        $settings.renderDriver = $driver
+        Start-Scrcpy @('-s','usb-1','--no-audio')
+        Assert-Arguments @($fixture.Actual -match '^--render-driver') @("--render-driver=$driver") "Renderer $driver"
+    }
     $settings.renderDriver = ''
 
     & {

@@ -92,6 +92,13 @@ try {
     [IO.File]::WriteAllText($cfgPath, '{"videoBuffer":-1,"audioBuffer":2001,"renderDriver":"invalid"}')
     Load-Settings
     Check ($settings.videoBuffer -eq 0 -and $settings.audioBuffer -eq 50 -and !$settings.renderDriver) 'Invalid playback settings accepted'
+    foreach ($driver in 'opengles2','vulkan','gpu','software') {
+        $settings.renderDriver = $driver
+        Save-Settings
+        Reset-SettingsState
+        Complete-SettingsLoad (Start-SettingsLoad)
+        Check ($settings.renderDriver -ceq $driver) "Renderer $driver was lost after restart"
+    }
     [IO.File]::WriteAllText($cfgPath, '{"ndSize":"1080x000","ndDpi":"0"}')
     Load-Settings
     Check ($settings.ndSize -ceq $defaults.ndSize -and $settings.ndDpi -ceq $defaults.ndDpi) 'Invalid saved display values did not fall back to automatic'
