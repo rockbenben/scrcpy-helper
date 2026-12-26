@@ -174,9 +174,10 @@ jobs:
         run: |
           
           $zip = "scrcpy-helper-${env:RELEASE_VERSION}-windows.zip"
-          Get-FileHash $zip -Algorithm SHA256 |
-            ForEach-Object { "{0}  {1}" -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) } |
-            Set-Content SHA256SUMS.txt -Encoding ascii
+          $sum = Get-FileHash $zip -Algorithm SHA256
+          # 固定 LF：Linux/macOS 的校验工具可直接读取，不把 CR 算入文件名。
+          $line = "{0}  {1}" -f $sum.Hash.ToLower(), (Split-Path $sum.Path -Leaf)
+          [IO.File]::WriteAllText((Join-Path $PWD 'SHA256SUMS.txt'), ($line + "`n"), [Text.Encoding]::ASCII)
           Get-Content SHA256SUMS.txt
 
       # 来源证明，比 SHA256SUMS 强一档：sums 和资产同在 release 页，能替换资产的攻击者同样能替换 sums；
